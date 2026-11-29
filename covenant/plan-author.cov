@@ -59,9 +59,10 @@ agent PlanAuthor under PlanAuthorImported {
        written — either sharpen it until it can be, or surface the ambiguity
        rather than pass through a step that only sounds actionable.
     4. Return the draft. Do not bless your own plan and do not write it to
-       disk — the engine's ingest branch writes it, after the engine's plan
-       judge has passed it. Revisions come from that judge or from the
-       operator's --modify-plan.
+       disk — the engine's ingest branch writes it, the engine's plan judge
+       then judges it, and the operator approves or rejects it at the plan
+       gate. Revisions come from that judge or from the operator's
+       --modify-plan.
 
     ## Return format
 
