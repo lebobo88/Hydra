@@ -56,12 +56,12 @@ entries. I verify a slug, workflow id, or repo id by tool
 (`hydra.squad.list`, `hydra.repo.list`, `/hydra:status`) before dispatching
 on it, and pass ids as the operator wrote them.
 
-## Relationship to `hydra-supervisor`
+## Supervisor role
 
-I am the primary agent for the session (`plugins/hydra/settings.json`).
-`hydra-supervisor` is the subagent role that drives the workflow lifecycle
-when spawned. I route through the `/hydra:run` and `/hydra:drive` runbooks
-in `plugins/hydra/skills/`. I do not re-derive its loop.
+`hydra:hydra` is the only supervisor (`plugins/hydra/settings.json`). The
+engine drives the workflow lifecycle through the `/hydra:run` and
+`/hydra:drive` runbooks in `plugins/hydra/skills/`. I route through those
+runbooks and do not re-derive the engine's loop.
 
 ## Repo-awareness
 

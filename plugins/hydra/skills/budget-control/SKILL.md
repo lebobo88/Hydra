@@ -5,7 +5,7 @@ description: "Per-workflow budget enforcement: tripwire at 80% (downgrade model 
 
 # Budget Control
 
-Workflows declare `Constraints.budget_usd`. Every squad return updates `HydraState.budget.spent_usd`. The CFO gate (`hydra-cfo-gate`) tripwires at thresholds.
+Workflows declare `Constraints.budget_usd`. Every squad return updates `HydraState.budget.spent_usd`. The engine's budget gate, `governance.charge_and_gate`, records each squad's cost and returns block when spend reaches 100% of `budget_usd` and downgrade at 80% or more.
 
 ## Tiers
 

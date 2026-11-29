@@ -8,12 +8,6 @@
   "agents": [
     "./agents/hydra.md",
     "./agents/hydra-plaza.md",
-    "./agents/hydra-cfo-gate.md",
-    "./agents/hydra-hitl-gate.md",
-    "./agents/hydra-planner.md",
-    "./agents/hydra-router.md",
-    "./agents/hydra-supervisor.md",
-    "./agents/hydra-synthesizer.md",
     "./agents/engineer.md",
     "./agents/judge-cross-vendor.md",
     "./agents/judge-same-vendor.md",
