@@ -1,6 +1,6 @@
 ---
 name: plan
-description: "The planning squad's own runbook: Pyrrha (plan-author) → Momus (plan-critic) → Theseus (plan-scribe) gate a PLAN artifact before any squad is dispatched. Read this before touching squads/planning/ or before wiring the engine to seed a planning task (P5)."
+description: "The planning squad's own runbook: Pyrrha (plan-author) drafts a PLAN, and the engine's ingest PLAN branch and node_plan_judge write and judge it before any squad is dispatched. Read this before touching squads/planning/ or the engine's planning task."
 ---
 
 # Plan
@@ -31,9 +31,9 @@ off mid-flight from releasing a barrier over unplanned work. See the
 Unchanged, and the reason this skill exists: do not treat any of this as
 license to hand-author a plan artifact inline — from this skill, from
 `/hydra:run`, or from anywhere else. The whole point of a dedicated
-`plan-scribe` gate (below) is that nothing else writes the plan file. A plan
-reaches disk through the ingest PLAN branch and `write_repo_artifact`, or it
-does not exist.
+single-writer rule is that nothing else writes the plan file. A plan
+reaches disk through the engine's ingest PLAN branch and `write_repo_artifact`,
+or it does not exist.
 
 ## Why `claude-native`
 
@@ -48,26 +48,22 @@ downstream task and HITL gate, a fabricated one is the worst available
 failure. `claude-native` cannot take that path: with no attended host it
 returns `status="deferred_to_host"` honestly instead.
 
-## The three-head pipeline
+## The author and the engine
 
 1. **Pyrrha (`plan-author`, gatekeeper)** — decomposes the routed goal into a
    draft PLAN: steps, each with an owner (squad) and a success statement
    phrased as a test. Refuses to decompose a goal whose success cannot be
-   stated as a test.
-2. **Momus (`plan-critic`, gatekeeper)** — reads the draft for the seam that
-   will not hold: a step with no owner, no acceptance criterion, or
-   insufficient dependency accounting. Blesses forward or returns the plan
-   to plan-author with the fault named. Refuses to bless a plan whose steps
-   have no owner or no acceptance criterion.
-3. **Theseus (`plan-scribe`, execute)** — renders the approved PLAN through
-   `hydra_core.artifact_store.write_repo_artifact` (P2) against the TARGET
-   repo, not Hydra's own tree. Diffs the render against the approved
-   envelope before writing; refuses to write a plan file that disagrees with
-   the envelope it came from.
+   stated as a test. Read-only on code; it returns the PLAN in
+   `emitted_envelopes` and writes nothing.
+2. **The engine's ingest PLAN branch** — validates the envelope and renders
+   it through `hydra_core.artifact_store.write_repo_artifact` against the
+   TARGET repo, not Hydra's own tree. It is the only writer of the plan file.
+3. **`node_plan_judge`** — judges the written plan (owners, checkable
+   acceptance, sufficient dependencies) and parks at `plan_gate`. Revisions
+   come from this judge or from the operator's `--modify-plan`.
 
-No head in this pipeline blesses its own work: plan-author does not
-self-approve, plan-critic does not rewrite in place, plan-scribe does not
-add or soften content the critic did not see.
+plan-author does not bless its own work: the engine judges the plan it
+drafts, and the operator approves or rejects it.
 
 ## The two landmines this pack must never trip
 
@@ -98,10 +94,10 @@ per guard.
 ## Reference
 
 - `squads/planning/squad.yaml`, `squads/planning/heads.yaml`
-- `plugins/hydra/agents/plan-author.md`, `plan-critic.md`, `plan-scribe.md`
-  (generated from `covenant/plan-*.cov` by `npm run build` in `covenant/`, which copies
-  the emitted files into `agents/`; edit the `.cov` sources, not these files, and see
+- `plugins/hydra/agents/plan-author.md`
+  (generated from `covenant/plan-author.cov` by `npm run build` in `covenant/`, which
+  copies the emitted file into `agents/`; edit the `.cov` source, not this file, and see
   `docs/covenant-pilot.md`)
 - `hydra_core/native_packs.py` (`NATIVE_PACKS["planning"]`)
 - `hydra_core/plan_artifact.py`, `hydra_core/artifact_store.py` (P2 — the
-  writer this pack's plan-scribe will call once P5 wires dispatch)
+  writer the engine's ingest PLAN branch calls)
