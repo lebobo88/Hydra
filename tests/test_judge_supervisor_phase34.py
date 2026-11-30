@@ -139,7 +139,7 @@ def test_synthesis_preserves_dissents_and_marks_unsealed_on_conflict():
     sealed=False when mutually-exclusive verdicts exist on the same squad
     (engineering 'pass' + security 'fail' is the canonical case). The
     enriched synthesis was wired into the supervisor after the R3-tail
-    hydra-synthesizer subagent dropped mid-action."""
+    synthesis subagent (since removed; the node now does the work) dropped mid-action."""
     from hydra_core.supervisor import build_supervisor
 
     # Force a revise verdict on the per-squad pass so the dissent flows

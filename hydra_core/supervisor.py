@@ -3840,8 +3840,8 @@ def build_supervisor(
     def node_synthesis(state: HydraState) -> dict:
         """Synthesize the workflow into a DecisionRecord.
 
-        R3-tail post-mortem Fix 2.2 (2026-05-21): the `hydra-synthesizer`
-        Claude Code subagent (described in `plugins/hydra/agents/hydra-synthesizer.md`)
+        R3-tail post-mortem Fix 2.2 (2026-05-21): the synthesis contract
+        (this node now does that work in Python, in the engine)
         was previously not wired into the LangGraph — `node_synthesis` emitted
         a minimal boilerplate DecisionRecord and `node_judge_synthesis`
         validated against it. When the subagent dropped mid-action (R3-tail
@@ -4026,9 +4026,9 @@ def build_supervisor(
                     dissents.append(f"{repo_prefix}{d}")
 
         # Conflict detection: mutually-exclusive verdicts at the synthesis
-        # stage = NOT sealed. Per hydra-synthesizer.md "When to Surface
-        # Instead of Decide": if engineering says ship and security says
-        # block, the synthesizer does NOT pick.
+        # stage = NOT sealed. Per the synthesis contract this node implements
+        # ("surface instead of decide"): if engineering says ship and security
+        # says block, the synthesis node does NOT pick.
         has_mutually_exclusive = False
         outcomes_by_squad: dict[str, set[str]] = {}
         for v in state.verdicts:

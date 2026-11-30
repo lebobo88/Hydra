@@ -304,6 +304,91 @@ def _doctor_head_lines(
     return lines, fails
 
 
+def _doctor_agent_file_lines(agents_dir, records) -> tuple[list[str], int]:
+    """Doctor check (a): every agent file is a known spawnable. Pure."""
+    from .spawnable_agents import ENGINE_AGENT_TYPES, ORCHESTRATOR_AGENTS
+
+    agents_dir = Path(agents_dir)
+    allowed = set(ORCHESTRATOR_AGENTS) | set(ENGINE_AGENT_TYPES)
+    try:
+        here = agents_dir.resolve()
+    except OSError:
+        here = agents_dir
+    for rec in records:
+        if rec.rule == "unresolved" or rec.agent_path is None:
+            continue
+        try:
+            if Path(rec.agent_path).resolve().parent == here:
+                allowed.add(rec.agent_name)
+        except OSError:
+            continue
+    lines: list[str] = []
+    fails = 0
+    files = sorted(agents_dir.glob("*.md"))
+    for f in files:
+        if f.stem not in allowed:
+            fails += 1
+            lines.append(f"FAIL: agent file {f.name} is not a registry-resolved "
+                         f"head, an engine agent type, or the orchestrator")
+    if not fails:
+        lines.append(f"OK:   agent files  {len(files)} file(s) in {agents_dir.name} "
+                     f"all registry-resolved, engine types, or orchestrator")
+    return lines, fails
+
+
+def _doctor_spawnable_block_lines(paths, records, packs=None) -> tuple[list[str], int]:
+    """Doctor check (b): spawnable-agents blocks match the registry. Pure.
+
+    Degrades open like ``_doctor_head_lines``: an unavailable pack checkout is
+    a WARN and the comparison is skipped.
+    """
+    from . import spawnable_agents as sa
+
+    records = list(records)
+    missing = sa.unavailable_packs(records, packs)
+    if missing:
+        return [f"WARN: spawnable-agents block not compared; pack checkout "
+                f"unavailable: {', '.join(missing)}"], 0
+    block = sa.render_block(sa.spawnable_names(records))
+    offenders = sa.check_files(paths, block)
+    if offenders:
+        return [f"FAIL: spawnable-agents block {o}" for o in offenders], len(offenders)
+    return [f"OK:   spawnable-agents block  {len(list(paths))} file(s) match "
+            "the resolved heads"], 0
+
+
+def _cmd_spawnable_agents(args, *, records=None, paths=None, packs=None) -> int:
+    """``hydra spawnable-agents --write|--check`` (records/paths injectable)."""
+    from . import spawnable_agents as sa
+
+    if records is None:
+        from .head_registry import resolve_all_heads
+        packs = discover_squads(Path(__file__).resolve().parents[1])
+        records = resolve_all_heads(packs)
+    records = list(records)
+    paths = list(paths) if paths is not None else sa.default_persona_paths()
+    missing = sa.unavailable_packs(records, packs)
+    if args.write:
+        if missing:
+            print("FAIL: refusing to write; pack checkout unavailable: "
+                  + ", ".join(missing))
+            return 1
+        sa.write_files(paths, sa.render_block(sa.spawnable_names(records)))
+        print(f"OK:   wrote spawnable-agents block to {len(paths)} file(s)")
+        return 0
+    if missing:
+        print("WARN: spawnable-agents block not compared; pack checkout "
+              "unavailable: " + ", ".join(missing))
+        return 2
+    offenders = sa.check_files(paths, sa.render_block(sa.spawnable_names(records)))
+    for o in offenders:
+        print(f"FAIL: {o}")
+    if offenders:
+        return 1
+    print(f"OK:   spawnable-agents block matches in {len(paths)} file(s)")
+    return 0
+
+
 def _cmd_doctor(args) -> int:
     project = Path(args.project) if args.project else Path.cwd()
     fail_count = 0
@@ -428,6 +513,22 @@ def _cmd_doctor(args) -> int:
     for _line in _head_lines:
         print(_line)
     fail_count += _head_fails
+
+    # --- spawnable agents (full doctor only) --------------------------------
+    try:
+        from .head_registry import resolve_all_heads
+        from .spawnable_agents import default_agents_dir, default_persona_paths
+        _records = list(resolve_all_heads(packs))
+        for _fn, _arg, _extra in ((_doctor_agent_file_lines, default_agents_dir(), ()),
+                                  (_doctor_spawnable_block_lines, default_persona_paths(),
+                                   (packs,))):
+            _sp_lines, _sp_fails = _fn(_arg, _records, *_extra)
+            for _line in _sp_lines:
+                print(_line)
+            fail_count += _sp_fails
+    except Exception as _sp_exc:  # noqa: BLE001 -- doctor must show bugs
+        print(f"FAIL: spawnable-agents check raised {type(_sp_exc).__name__}: {_sp_exc}")
+        fail_count += 1
 
     # --- runtime deps -------------------------------------------------------
     try:
@@ -8933,6 +9034,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--project", help="Project root (defaults to cwd)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    sp = sub.add_parser("spawnable-agents")
+    _sp_mode = sp.add_mutually_exclusive_group(required=True)
+    _sp_mode.add_argument("--write", action="store_true",
+                          help="Regenerate the block in hydra.md / hydra-plaza.md")
+    _sp_mode.add_argument("--check", action="store_true",
+                          help="Exit 0 match, 1 mismatch, 2 pack checkout unavailable")
+
     dp = sub.add_parser("doctor")
     dp.add_argument(
         "--quick",
@@ -9303,6 +9411,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dispatch = {
         "doctor": _cmd_doctor,
+        "spawnable-agents": _cmd_spawnable_agents,
         "verify": _cmd_verify,
         "squads": _cmd_squads,
         "run": _cmd_run,

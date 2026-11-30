@@ -4,8 +4,8 @@ deprecated_after: null
 description: >
   The planning squad decomposes a routed goal into a typed PLAN artifact
   before any downstream squad is dispatched: Pyrrha (plan-author) decomposes,
-  Momus (plan-critic) blesses or revises, Theseus (plan-scribe) renders the
-  artifact through write_repo_artifact. P4 of the planning-phase build:
+  and the engine's ingest branch renders the artifact through
+  write_repo_artifact. P4 of the planning-phase build:
   the pack is discovered and its heads/agents/skill exist, but nothing in the
   engine seeds a planning task, selects this squad, or authors a plan yet
   (that is P5). This file and its containment guards exist so the pack is
@@ -58,24 +58,6 @@ agents:
     agent_file: plugins/hydra/agents/plan-author.md
     hitl_trigger: false
     notes: "Decomposes the routed goal into a typed PLAN. Never authors a plan whose steps have no testable success statement."
-
-  - slug: plan-critic
-    mythic: Momus
-    role: "Plan Critic"
-    authority: gatekeeper
-    model_tier: opus
-    agent_file: plugins/hydra/agents/plan-critic.md
-    hitl_trigger: false
-    notes: "Blesses or revises the draft plan. Never blesses a plan whose steps have no owner or no acceptance criterion."
-
-  - slug: plan-scribe
-    mythic: Theseus
-    role: "Plan Scribe"
-    authority: execute
-    model_tier: sonnet
-    agent_file: plugins/hydra/agents/plan-scribe.md
-    hitl_trigger: false
-    notes: "Renders the approved PLAN envelope to disk. Never writes a plan file that disagrees with the envelope it came from."
 
 # Every gate below sets hitl_required: false EXPLICITLY -- do not omit it and
 # do not add a gate without it. _task_is_high_risk (hydra_core/supervisor.py)

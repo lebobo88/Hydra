@@ -48,8 +48,6 @@ BARE_GOVERNED: frozenset[str] = frozenset({
     "judge-cross-vendor",
     "judge-same-vendor",
     "plan-author",
-    "plan-critic",
-    "plan-scribe",
 })
 
 # Mirrors {p.qualified_lead_agent for p in native_packs.NATIVE_PACKS.values()}.

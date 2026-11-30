@@ -68,12 +68,28 @@ def test_claude_native_review_skill_is_read_only_and_governed() -> None:
     assert "pair-programmer engineering stage" in skill
 
 
-def test_router_prompt_matches_the_active_squad_registry() -> None:
-    router = (PLUGIN_ROOT / "agents" / "hydra-router.md").read_text(encoding="utf-8")
+REMOVED_HOST_AGENTS = (
+    "hydra-supervisor",
+    "hydra-router",
+    "hydra-planner",
+    "hydra-synthesizer",
+    "hydra-hitl-gate",
+    "hydra-cfo-gate",
+)
 
-    assert "→ `garland`" in router
-    assert "`legal-compliance` (stub" not in router
-    assert "`customer-support` (stub" not in router
+
+def test_removed_host_agents_are_absent_from_disk_and_manifest() -> None:
+    manifest = json.loads((PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+
+    for name in REMOVED_HOST_AGENTS:
+        assert not (PLUGIN_ROOT / "agents" / f"{name}.md").exists(), name
+        assert f"./agents/{name}.md" not in manifest["agents"], name
+
+
+def test_primary_agents_do_not_reference_the_removed_supervisor() -> None:
+    for name in ("hydra.md", "hydra-plaza.md"):
+        body = (PLUGIN_ROOT / "agents" / name).read_text(encoding="utf-8")
+        assert "hydra-supervisor" not in body, name
 
 
 def test_scoped_rules_preserve_hydra_authority_and_content_boundaries() -> None:
@@ -106,10 +122,13 @@ def test_native_host_skills_are_read_only_and_do_not_replace_hydra() -> None:
 
 def test_host_agents_have_structured_authority_and_evidence_contracts() -> None:
     agents = PLUGIN_ROOT / "agents"
-    for name in ("hydra-router.md", "hydra-planner.md", "hydra-synthesizer.md"):
+    for name in ("engineer.md", "plan-author.md"):
         body = (agents / name).read_text(encoding="utf-8")
-        assert "<authority_boundary>" in body or "<evidence_policy>" in body
-    assert "<output_contract>" in (agents / "hydra-planner.md").read_text(encoding="utf-8")
+        assert "<authority_boundary>" in body, name
+        assert "<untrusted_content>" in body, name
+    for name in ("judge-cross-vendor.md", "judge-same-vendor.md"):
+        body = (agents / name).read_text(encoding="utf-8")
+        assert "<evidence_policy>" in body, name
 
 
 def test_native_operator_commands_delegate_to_hydra_authority() -> None:
@@ -141,8 +160,7 @@ def test_plugin_and_project_contexts_have_documented_activation_boundary() -> No
     assert manifest["version"] == "0.1.7"
     assert manifest["author"]["name"] == "rob"
     assert "hooks" not in manifest
-    # 3 planning agents (plan-author, plan-critic, plan-scribe) were added in the planning phase
-    assert len(manifest["agents"]) == 14
+    assert len(manifest["agents"]) == 6
     assert "### Activation contexts" in readme
     assert "consumer projects" in readme
 

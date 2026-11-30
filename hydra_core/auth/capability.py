@@ -636,7 +636,7 @@ def apply_approval(state: Any, operator: str, *, ttl_seconds: int = 900) -> Any:
 
     This is the canonical Python seam invoked by:
       - hydra_core/cli.py _cmd_resume_locked on action="approve"
-      - The hydra-hitl-gate agent on /hydra:approve
+      - The /hydra:approve skill, through the hydra.workflow.resume tool
 
     Side-effect-free beyond mutating state — no network calls, no MCP, no LLM.
 

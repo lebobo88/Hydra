@@ -143,7 +143,7 @@ _GOVERNED_TABLE = [
     ("executive-suite:boardroom", True, "executive-suite:boardroom"),
     ("boardroom", False, None),
     ("general-purpose", False, None),
-    ("hydra:hydra-router", False, None),
+    ("hydra:hydra-plaza", False, None),
 ]
 
 
@@ -913,6 +913,9 @@ def test_pin_native_leads():
 
 def test_pin_bare_governed_agents_exist():
     hook = _load_hook_module()
+    from hydra_core.spawnable_agents import ENGINE_AGENT_TYPES
+
+    assert hook.BARE_GOVERNED == set(ENGINE_AGENT_TYPES)
     agents_dir = HOOK_PATH.resolve().parents[1] / "agents"
     for name in hook.BARE_GOVERNED:
         assert (agents_dir / f"{name}.md").exists(), f"missing agents/{name}.md"

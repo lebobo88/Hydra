@@ -17,7 +17,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "covenant" / "scripts" / "sync-agents.mjs"
 AGENTS = REPO / "plugins" / "hydra" / "agents"
-NAMES = ["plan-author.md", "plan-critic.md", "plan-scribe.md"]
+NAMES = ["plan-author.md"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 
@@ -67,10 +67,10 @@ def test_changed_agent_is_drift(tmp_path: Path) -> None:
     emitted = _emitted_from_installed(tmp_path)
     inst = tmp_path / "inst"
     shutil.copytree(emitted, inst)
-    with (inst / "plan-critic.md").open("ab") as fh:
+    with (inst / "plan-author.md").open("ab") as fh:
         fh.write(b"extra\n")
     problems = _compare(emitted, inst)
-    assert len(problems) == 1 and "plan-critic.md" in problems[0]
+    assert len(problems) == 1 and "plan-author.md" in problems[0]
 
 
 STUB_BIN = """\
@@ -128,6 +128,6 @@ def test_missing_agent_is_drift(tmp_path: Path) -> None:
     emitted = _emitted_from_installed(tmp_path)
     inst = tmp_path / "inst"
     shutil.copytree(emitted, inst)
-    (inst / "plan-scribe.md").unlink()
+    (inst / "plan-author.md").unlink()
     problems = _compare(emitted, inst)
     assert len(problems) == 1 and "missing" in problems[0]
