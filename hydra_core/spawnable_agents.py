@@ -9,7 +9,7 @@ head the head registry resolves.  It is rendered between marker comments in
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 # Types host_bridge.py emits as ``agent_type`` (engineer, the two judges) and
 # the planning lead named in native_packs.py.
@@ -50,12 +50,37 @@ def spawnable_names(resolutions: Iterable[Any]) -> list[str]:
     return sorted(names)
 
 
-def unavailable_packs(resolutions: Iterable[Any]) -> list[str]:
-    """Squad slugs whose records carry the 'pack checkout unavailable' error."""
+def absent_packs(packs: Mapping[str, Any], expected: Iterable[str] | None = None) -> list[str]:
+    """Expected claude-native slugs with no discovered pack, sorted.
+
+    expected defaults to the NATIVE_PACKS slugs.  A pack that discovery
+    never saw yields no resolution record at all, so it must be reconciled here.
+    """
+    if expected is None:
+        from .native_packs import NATIVE_PACKS
+        expected = NATIVE_PACKS
+    return sorted(s for s in set(expected) if s not in packs)
+
+
+def unavailable_packs(
+    resolutions: Iterable[Any],
+    packs: Mapping[str, Any] | None = None,
+    expected: Iterable[str] | None = None,
+) -> list[str]:
+    """Squad slugs that are unavailable.
+
+    Slugs whose records carry the 'pack checkout unavailable' error, plus (when
+    the discovered packs mapping is given) every expected slug absent from
+    it.  Without packs only the record errors count.
+    """
     out: list[str] = []
     for rec in resolutions:
         if (rec.error or "").startswith(UNAVAILABLE_PREFIX) and rec.squad not in out:
             out.append(rec.squad)
+    if packs is not None:
+        for slug in absent_packs(packs, expected):
+            if slug not in out:
+                out.append(slug)
     return out
 
 

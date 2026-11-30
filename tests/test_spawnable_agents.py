@@ -36,13 +36,20 @@ def _unavailable(squad="sq", plugin="plug") -> HeadResolution:
                 error="pack checkout unavailable: no such repo")
 
 
+def _without(*slugs: str) -> dict:
+    """Discovered-pack mapping holding every expected slug except slugs."""
+    from hydra_core.native_packs import NATIVE_PACKS
+    return {k: object() for k in NATIVE_PACKS if k not in slugs}
+
+
 SYNTH = [_rec("alpha"), _rec("beta", plugin="other"), _rec("alpha", squad="sq2")]
 
 
 @pytest.fixture(scope="module")
 def real_records():
-    recs = resolve_all_heads(discover_squads(REPO_ROOT))
-    missing = sa.unavailable_packs(recs)
+    packs = discover_squads(REPO_ROOT)
+    recs = resolve_all_heads(packs)
+    missing = sa.unavailable_packs(recs, packs)
     if missing:
         pytest.skip(f"pack checkout unavailable: {', '.join(missing)}")
     return recs
@@ -148,6 +155,14 @@ def test_block_check_warns_and_skips_when_pack_unavailable(tmp_path):
     assert len(lines) == 1 and lines[0].startswith("WARN:") and "zed" in lines[0]
 
 
+def test_block_check_warns_and_skips_when_expected_pack_absent(tmp_path):
+    paths = _tmp_personas(tmp_path)
+    lines, fails = cli._doctor_spawnable_block_lines(
+        paths, SYNTH, packs=_without("marketing-ops"))
+    assert fails == 0
+    assert len(lines) == 1 and lines[0].startswith("WARN:") and "marketing-ops" in lines[0]
+
+
 # --- CLI -----------------------------------------------------------------
 
 def test_cli_check_exit_codes(tmp_path, real_records, capsys):
@@ -173,6 +188,35 @@ def test_cli_write_refuses_with_unavailable_pack(tmp_path, capsys):
     assert rc != 0
     assert "zed" in out
     assert [p.read_bytes() for p in paths] == before
+
+
+def test_cli_write_refuses_when_expected_pack_absent_from_discovery(tmp_path, capsys):
+    paths = _tmp_personas(tmp_path)
+    before = [p.read_bytes() for p in paths]
+    rc = cli._cmd_spawnable_agents(
+        _args(write=True), records=SYNTH, paths=paths,
+        packs=_without("marketing-ops", "marketing-creative"))
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "marketing-ops" in out and "marketing-creative" in out
+    assert [p.read_bytes() for p in paths] == before
+
+
+def test_cli_check_exits_2_when_expected_pack_absent_from_discovery(tmp_path, capsys):
+    paths = _tmp_personas(tmp_path)
+    rc = cli._cmd_spawnable_agents(
+        _args(check=True), records=SYNTH, paths=paths,
+        packs=_without("marketing-ops"))
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert any(ln.startswith("WARN:") and "marketing-ops" in ln for ln in out.splitlines())
+
+
+def test_absent_packs_defaults_to_native_packs_and_is_pure():
+    from hydra_core.native_packs import NATIVE_PACKS
+    assert sa.absent_packs(_without()) == []
+    assert sa.absent_packs({}) == sorted(NATIVE_PACKS)
+    assert sa.absent_packs({"a": 1}, expected=["a", "b"]) == ["b"]
 
 
 def test_cli_check_exits_2_with_unavailable_pack(tmp_path, capsys):
@@ -223,27 +267,32 @@ def test_doctor_quick_skips_spawnable_checks(monkeypatch, tmp_path, capsys):
     assert "agent files" not in out and "spawnable-agents" not in out
 
 
-def test_doctor_full_adds_spawnable_fails(monkeypatch, tmp_path, capsys):
+def _run_doctor_full(monkeypatch, tmp_path, fails: int) -> int:
     from hydra_core import squad_loader
     monkeypatch.setattr(squad_loader, "USER_SQUAD_DIR", tmp_path)
-    monkeypatch.setattr(cli, "_doctor_agent_file_lines",
-                        lambda d, r: (["FAIL: agent file x.md stub"], 1))
+    line = "FAIL: stub" if fails else "OK:   stub"
+    monkeypatch.setattr(cli, "_doctor_agent_file_lines", lambda d, r: ([line], fails))
     monkeypatch.setattr(cli, "_doctor_spawnable_block_lines",
-                        lambda p, r: (["FAIL: spawnable-agents block stub"], 1))
+                        lambda p, r, packs=None: ([line], fails))
     import builtins
     real_import = builtins.__import__
 
-    class _Stop(Exception):
-        pass
-
     def fake_import(name, *a, **k):
-        if name == "langgraph":
-            raise _Stop()
+        # No langgraph, and stop before the daemon probes: _cmd_doctor then
+        # returns its fail_count verdict without touching any MCP server.
+        if name in ("langgraph", "dispatcher"):
+            raise ImportError(name)
         return real_import(name, *a, **k)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
-    with pytest.raises(_Stop):
-        cli._cmd_doctor(argparse.Namespace(project=str(REPO_ROOT), quick=False))
+    return cli._cmd_doctor(argparse.Namespace(project=str(REPO_ROOT), quick=False))
+
+
+def test_doctor_full_adds_spawnable_fails(monkeypatch, tmp_path, capsys):
+    baseline = _run_doctor_full(monkeypatch, tmp_path, 0)
+    capsys.readouterr()
+    assert baseline == 0, "baseline doctor must pass for the increment to be observable"
+    rc = _run_doctor_full(monkeypatch, tmp_path, 1)
     out = capsys.readouterr().out
-    assert "FAIL: agent file x.md stub" in out
-    assert "FAIL: spawnable-agents block stub" in out
+    assert "FAIL: stub" in out
+    assert rc == 1

@@ -336,7 +336,7 @@ def _doctor_agent_file_lines(agents_dir, records) -> tuple[list[str], int]:
     return lines, fails
 
 
-def _doctor_spawnable_block_lines(paths, records) -> tuple[list[str], int]:
+def _doctor_spawnable_block_lines(paths, records, packs=None) -> tuple[list[str], int]:
     """Doctor check (b): spawnable-agents blocks match the registry. Pure.
 
     Degrades open like ``_doctor_head_lines``: an unavailable pack checkout is
@@ -345,7 +345,7 @@ def _doctor_spawnable_block_lines(paths, records) -> tuple[list[str], int]:
     from . import spawnable_agents as sa
 
     records = list(records)
-    missing = sa.unavailable_packs(records)
+    missing = sa.unavailable_packs(records, packs)
     if missing:
         return [f"WARN: spawnable-agents block not compared; pack checkout "
                 f"unavailable: {', '.join(missing)}"], 0
@@ -357,16 +357,17 @@ def _doctor_spawnable_block_lines(paths, records) -> tuple[list[str], int]:
             "the resolved heads"], 0
 
 
-def _cmd_spawnable_agents(args, *, records=None, paths=None) -> int:
+def _cmd_spawnable_agents(args, *, records=None, paths=None, packs=None) -> int:
     """``hydra spawnable-agents --write|--check`` (records/paths injectable)."""
     from . import spawnable_agents as sa
 
     if records is None:
         from .head_registry import resolve_all_heads
-        records = resolve_all_heads(discover_squads(Path(__file__).resolve().parents[1]))
+        packs = discover_squads(Path(__file__).resolve().parents[1])
+        records = resolve_all_heads(packs)
     records = list(records)
     paths = list(paths) if paths is not None else sa.default_persona_paths()
-    missing = sa.unavailable_packs(records)
+    missing = sa.unavailable_packs(records, packs)
     if args.write:
         if missing:
             print("FAIL: refusing to write; pack checkout unavailable: "
@@ -518,9 +519,10 @@ def _cmd_doctor(args) -> int:
         from .head_registry import resolve_all_heads
         from .spawnable_agents import default_agents_dir, default_persona_paths
         _records = list(resolve_all_heads(packs))
-        for _fn, _arg in ((_doctor_agent_file_lines, default_agents_dir()),
-                          (_doctor_spawnable_block_lines, default_persona_paths())):
-            _sp_lines, _sp_fails = _fn(_arg, _records)
+        for _fn, _arg, _extra in ((_doctor_agent_file_lines, default_agents_dir(), ()),
+                                  (_doctor_spawnable_block_lines, default_persona_paths(),
+                                   (packs,))):
+            _sp_lines, _sp_fails = _fn(_arg, _records, *_extra)
             for _line in _sp_lines:
                 print(_line)
             fail_count += _sp_fails
