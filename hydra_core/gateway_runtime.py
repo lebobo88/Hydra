@@ -92,18 +92,10 @@ def _emit(ctx: GatewayCallContext, name: str, server: str, tool: str, **extra: A
         pass
 
 
-# Identity audit events (W3.2) use this import-time binding of telemetry.emit,
-# NOT a module-attribute lookup: the frozen W3.1 parity suite replaces
-# ``telemetry.emit`` and asserts exactly one event per governed call, which an
-# identity event on an unstamped call would otherwise break. Tests of the
-# identity events substitute ``_IDENTITY_EMIT`` instead.
-_IDENTITY_EMIT = telemetry.emit
-
-
 def emit_event(ctx: GatewayCallContext, name: str, payload: Mapping[str, Any]) -> None:
     """One fail-soft identity-event emission attempt with an exact payload."""
     try:
-        _IDENTITY_EMIT(ctx.project_root, ctx.workflow_id, name, dict(payload))
+        telemetry.emit(ctx.project_root, ctx.workflow_id, name, dict(payload))
     except BaseException:  # noqa: BLE001 - same fail-soft contract as _emit
         pass
 

@@ -48,11 +48,13 @@ BACKEND_ROUTES = ("catalogued", "fallback")
 
 class SpyPool(FakePool):
     order: list | None = None
+    probe_inputs: list = []
     server_names = ["s1", "s2"]
 
     async def list_tools(self, server):
         if SpyPool.order is not None:
             SpyPool.order.append(("probe", server))
+            SpyPool.probe_inputs.append(server)
         return []
 
     async def health(self):
@@ -125,14 +127,13 @@ class Harness:
 
         self.order: list = []
         SpyPool.order = self.order
+        SpyPool.probe_inputs = []
         self.events: list = []
 
         def rec(root, wid, name, payload=None, *a, **k):
             self.events.append((name, payload))
             self.order.append(("event", name))
         monkeypatch.setattr(telemetry, "emit", rec)
-        # identity events use the import-time binding (see gateway_runtime)
-        monkeypatch.setattr(gr, "_IDENTITY_EMIT", rec)
 
         shed = build_default_shed()
         self.shed = shed
@@ -561,6 +562,17 @@ def test_identity_telemetry_carries_child_session(monkeypatch, tmp_path, route, 
         assert results[("a", case)] == results[("b", case)]
 
 
+@pytest.mark.parametrize("route", BACKEND_ROUTES)
+def test_unstamped_audit_patching_only_telemetry_emit(monkeypatch, tmp_path, route):
+    """Regression: only telemetry.emit is patched; identity + outcome both seen."""
+    h = Harness(monkeypatch, tmp_path, mode="audit")
+    name, args = h.route(route)
+    h.invoke(name, dict(args))
+    kinds = [n for n, _ in h.events]
+    assert kinds.count("gateway.identity.missing") == 1
+    assert len([k for k in kinds if k.startswith("gateway.call.")]) == 1
+
+
 def test_meta_discover_identity_covered(monkeypatch, tmp_path):
     h = Harness(monkeypatch, tmp_path)
     name = "gateway.discover"
@@ -572,7 +584,9 @@ def test_meta_discover_identity_covered(monkeypatch, tmp_path):
     probes = [i for i, (k, _) in enumerate(kinds) if k == "probe"]
     assert probes and first_mismatch < min(probes)
     assert len(h.meta_args) == 1 and "_hydra_ctx" not in h.meta_args[0][1]
-    assert not any("_hydra_ctx" in str(p) for p in probes)
+    assert SpyPool.probe_inputs, "probe must have been recorded"
+    assert not any("_hydra_ctx" in json.dumps(p, default=str)
+                   for p in SpyPool.probe_inputs)
 
 
 def test_no_meta_tool_calls_backend_call_tool(monkeypatch, tmp_path):

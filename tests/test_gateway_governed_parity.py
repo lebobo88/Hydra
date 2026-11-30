@@ -142,6 +142,9 @@ class Harness:
 
 
 def _assert_one_event_each(g_events, d_events, name):
+    # W3.2 / OD4: count only gateway.call.* events (identity events are separate)
+    g_events = [e for e in g_events if e[0].startswith("gateway.call.")]
+    d_events = [e for e in d_events if e[0].startswith("gateway.call.")]
     assert len(g_events) == 1 and len(d_events) == 1
     assert g_events[0][0] == d_events[0][0] == name
 
