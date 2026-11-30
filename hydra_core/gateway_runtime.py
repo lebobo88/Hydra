@@ -82,7 +82,7 @@ def _emit(ctx: GatewayCallContext, name: str, server: str, tool: str, **extra: A
         telemetry.emit(ctx.project_root, ctx.workflow_id, name,
                        {"server": server, "tool": tool,
                         "squad_id": ctx.squad_id, **extra})
-    except Exception:  # noqa: BLE001 - telemetry must never mask the outcome
+    except BaseException:  # noqa: BLE001 - telemetry must never mask the outcome; BaseException so a CancelledError from emit cannot reach governed_call's outer handler (no second emission, no outcome change)
         pass
 
 

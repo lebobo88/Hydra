@@ -262,6 +262,34 @@ def test_emit_failure_is_fail_soft(live, monkeypatch):
     assert len(attempts) == 1
 
 
+def test_emit_cancelled_error_is_swallowed_once(live, monkeypatch):
+    attempts = []
+
+    def cancelling_emit(*a, **k):
+        attempts.append(1)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(telemetry, "emit", cancelling_emit)
+
+    # (i) success path: result unchanged, exactly one attempt
+    res = {"ok": True, "result": 1}
+    assert run(make_ctx(Backend(result=res))) is res
+    assert len(attempts) == 1
+
+    # (ii) refusal path: refusal payload unchanged, exactly one attempt
+    attempts.clear()
+    assert_shape(run(make_ctx(Backend()), tool="nope"), "gateway.catalog_refused")
+    assert len(attempts) == 1
+
+    # (iii) backend exception: original exception re-raised, one attempt
+    attempts.clear()
+    exc = RuntimeError("orig")
+    with pytest.raises(RuntimeError) as ei:
+        run(make_ctx(Backend(exc=exc)))
+    assert ei.value is exc
+    assert len(attempts) == 1
+
+
 def test_all_codes_share_shape():
     for code in (gr.CATALOG_REFUSED, gr.RBAC_DENIED, gr.VENOM_REFUSED, gr.NO_DAEMONS):
         assert_shape(gr.refusal(code, SERVER, TOOL, "r"), code)
