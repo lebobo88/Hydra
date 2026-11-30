@@ -43,6 +43,7 @@ EVENT_ALLOW = "gateway.call.allow"
 EVENT_DENY = "gateway.call.deny"
 EVENT_REFUSE = "gateway.call.refuse"
 EVENT_ERROR = "gateway.call.error"
+EVENT_WOULD_DENY = "gateway.identity.would_deny"
 
 BackendFn = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -60,6 +61,11 @@ class GatewayCallContext:
     call_mcp: Callable[..., dict[str, Any]] | None = None
     project_root: Path = field(default_factory=lambda: Path("."))
     workflow_id: str = "gateway"
+    # W3.2 (Hydra#95): 'shadow' reports an RBAC deny as gateway.identity.would_deny
+    # and continues; 'enforce' (default) denies as before.
+    rbac_mode: str = "enforce"
+    # Unused until W3.2 step 5.
+    identity_denial: str | None = None
 
 
 def refusal(code: str, server: str, tool: str, reason: str) -> dict[str, Any]:
@@ -86,6 +92,14 @@ def _emit(ctx: GatewayCallContext, name: str, server: str, tool: str, **extra: A
         pass
 
 
+def emit_event(ctx: GatewayCallContext, name: str, payload: Mapping[str, Any]) -> None:
+    """One fail-soft identity-event emission attempt with an exact payload."""
+    try:
+        telemetry.emit(ctx.project_root, ctx.workflow_id, name, dict(payload))
+    except BaseException:  # noqa: BLE001 - same fail-soft contract as _emit
+        pass
+
+
 async def governed_call(
     server: str, tool: str, args: dict[str, Any], ctx: GatewayCallContext,
 ) -> dict[str, Any]:
@@ -101,9 +115,14 @@ async def governed_call(
             packs=ctx.packs, handoffs=ctx.handoffs, strict=False,
         )
         if reason is not None:
-            out = refusal(RBAC_DENIED, server, tool, reason)
-            _emit(ctx, EVENT_DENY, server, tool, code=RBAC_DENIED)
-            return out
+            if ctx.rbac_mode == "shadow":
+                emit_event(ctx, EVENT_WOULD_DENY, {
+                    "server": server, "tool": tool,
+                    "squad_id": ctx.squad_id, "reason": reason})
+            else:
+                out = refusal(RBAC_DENIED, server, tool, reason)
+                _emit(ctx, EVENT_DENY, server, tool, code=RBAC_DENIED)
+                return out
 
         rejection = boundary.venom_gate(
             server=server, tool=tool, args=args, call_mcp=ctx.call_mcp,

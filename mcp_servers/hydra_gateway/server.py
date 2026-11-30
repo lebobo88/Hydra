@@ -18,10 +18,14 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import copy
+import dataclasses
 import json
 import logging
 import os
 import sys
+import threading
+import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
@@ -40,7 +44,8 @@ from hydra_core.control_plane_timeouts import (  # noqa: E402
     finalize_timeout_s,
 )
 from hydra_core.dispatcher import BACKEND_REGISTRY, _load_backend_registry, _strip_comments  # noqa: E402
-from hydra_core.gateway_runtime import GatewayCallContext, governed_call  # noqa: E402
+from hydra_core import gateway_identity  # noqa: E402
+from hydra_core.gateway_runtime import GatewayCallContext, emit_event, governed_call  # noqa: E402
 from hydra_core.toolshed import build_default_shed, ProgressiveDisclosureTree  # noqa: E402
 from hydra_core.squad_loader import discover_squads  # noqa: E402
 from hydra_core.router import compute_tool_scope  # noqa: E402
@@ -831,6 +836,80 @@ def _gateway_call_ctx(
     )
 
 
+_IDENTITY_VERIFIER: Any = None
+_IDENTITY_VERIFIER_LOCK = threading.Lock()
+
+
+def _identity_verifier() -> Any:
+    """Process-wide StampVerifier, built lazily; the key is created on first need."""
+    global _IDENTITY_VERIFIER
+    with _IDENTITY_VERIFIER_LOCK:
+        if _IDENTITY_VERIFIER is None:
+            try:
+                gateway_identity.ensure_key(gateway_identity.key_path(os.environ))
+            except (OSError, ValueError):
+                pass  # load_key reports the problem on each verify
+            _IDENTITY_VERIFIER = gateway_identity.StampVerifier(
+                lambda: gateway_identity.load_key(gateway_identity.key_path(os.environ)),
+                environ=os.environ)
+        return _IDENTITY_VERIFIER
+
+
+def _advertised_schema(schema: Any) -> Any:
+    """Deep copy of ``schema`` for list_tools. A top-level additionalProperties:false
+    schema gets an optional ``_hydra_ctx`` object property so the SDK's input
+    validation accepts the stamp. The routing copy and catalog are untouched."""
+    out = copy.deepcopy(schema)
+    if isinstance(out, dict) and out.get("additionalProperties") is False:
+        props = out.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+            out["properties"] = props
+        props.setdefault(gateway_identity.STAMP_FIELD, {"type": "object"})
+    return out
+
+
+def _resolve_call_identity(
+    name: str, raw_stamp: Any, clean_args: Any, gctx: GatewayCallContext,
+    server_name: str | None, tool_name: str | None,
+    packs: Any, project_root: Path,
+) -> GatewayCallContext:
+    """Audit-mode identity resolution; returns the per-call ctx. Never raises
+    (other than cancellation) and never changes a call outcome."""
+    try:
+        if gateway_identity.identity_mode(os.environ) == "off":
+            return gctx
+        check = None
+        if raw_stamp is not None:
+            check = _identity_verifier().verify(raw_stamp, name, clean_args)
+        else:
+            _identity_verifier()
+        res = gateway_identity.resolve_identity(
+            check,
+            gateway_identity.ticket_root(os.environ, project_root),
+            time.time(), set(packs),
+            gateway_identity.main_agent_types(
+                project_root / "plugins" / "hydra" / "settings.json"))
+        if res.kind == "orchestrator":
+            return gctx
+        if res.kind == "verified":
+            emit_event(gctx, "gateway.identity.verified", {
+                "server": server_name, "tool": tool_name,
+                "squad_id": res.squad_id, "agent_id": res.agent_id,
+                "child_session": res.child_session})
+            return dataclasses.replace(gctx, squad_id=res.squad_id, rbac_mode="shadow")
+        if res.kind == "missing":
+            emit_event(gctx, "gateway.identity.missing", {"child_session": None})
+        else:
+            emit_event(gctx, "gateway.identity.mismatch", {
+                "reason": res.reason, "ticket_id": res.ticket_id,
+                "child_session": res.child_session})
+        return gctx
+    except Exception:  # noqa: BLE001 - identity audit must never change an outcome
+        logger.warning("gateway identity audit failed for %s", name, exc_info=True)
+        return gctx
+
+
 def main() -> None:
     try:
         from mcp.server import Server
@@ -884,7 +963,7 @@ def main() -> None:
             t.Tool(
                 name=pt["name"],
                 description=pt["description"],
-                inputSchema=pt.get("inputSchema", {"type": "object"}),
+                inputSchema=_advertised_schema(pt.get("inputSchema", {"type": "object"})),
             )
             for pt in cached_tools
         ]
@@ -892,16 +971,20 @@ def main() -> None:
             tools.append(t.Tool(
                 name=name,
                 description=schema["description"],
-                inputSchema=schema["inputSchema"],
+                inputSchema=_advertised_schema(schema["inputSchema"]),
             ))
         return tools
 
     @server.call_tool()
     async def _call_tool(name: str, arguments: dict):
+        # W3.2: the stamp never reaches a backend or meta-tool; strip it first.
+        clean_args, raw_stamp = gateway_identity.strip_stamp(arguments)
         if name in META_TOOL_SCHEMAS:
             try:
+                _resolve_call_identity(name, raw_stamp, clean_args, gctx,
+                                       "gateway", name, packs, project_root)
                 result = await _handle_meta_tool(
-                    name, arguments, pool, shed, packs, tree)
+                    name, clean_args, pool, shed, packs, tree)
             except (asyncio.CancelledError, Exception) as exc:
                 logger.error("meta-tool %s failed: %s", name, exc, exc_info=True)
                 result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
@@ -922,11 +1005,14 @@ def main() -> None:
             route = _tool_routing.get(name)
             if route:
                 backend_server, backend_tool = route
+                call_ctx = _resolve_call_identity(
+                    name, raw_stamp, clean_args, gctx,
+                    backend_server, backend_tool, packs, project_root)
                 # Defensive coercion: cast string scalars to the advertised type
                 # so numeric/boolean params survive even if a caller sent a string.
-                arguments = _coerce_args_to_schema(arguments, _tool_schemas.get(name))
+                arguments = _coerce_args_to_schema(clean_args, _tool_schemas.get(name))
                 result = await governed_call(
-                    backend_server, backend_tool, arguments, gctx)
+                    backend_server, backend_tool, arguments, call_ctx)
                 from hydra_core.strict_json import dumps_tool_response_safe
                 return [t.TextContent(
                     type="text",
@@ -937,10 +1023,13 @@ def main() -> None:
             if "__" in name:
                 parts = name.split("__", 1)
                 if len(parts) == 2:
+                    call_ctx = _resolve_call_identity(
+                        name, raw_stamp, clean_args, gctx,
+                        parts[0], parts[1], packs, project_root)
                     # W3.1: the fallback is governed too -- an uncatalogued
                     # server__tool is refused (gateway.catalog_refused).
                     result = await governed_call(
-                        parts[0], parts[1], arguments, gctx)
+                        parts[0], parts[1], clean_args, call_ctx)
                     from hydra_core.strict_json import dumps_tool_response_safe
                     return [t.TextContent(
                         type="text",
