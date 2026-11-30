@@ -47,10 +47,10 @@ def live(monkeypatch):
 
 
 @pytest.fixture
-def venom_registered():
+def venom_registered(monkeypatch):
+    # Isolated registry: other tests may leave payment.charge registered.
+    monkeypatch.setattr(venom, "_REGISTRY", {})
     venom.register_venom(VENOM_NAME, owner_squad="t", refusal_patterns=["charge card"])
-    yield
-    venom.unregister_venom(VENOM_NAME)
 
 
 def make_ctx(backend, **kw):
@@ -224,19 +224,17 @@ def test_at_most_one_event(monkeypatch, events, name):
     elif name == "deny":
         ctx, expect = deny_ctx(be), "gateway.call.deny"
     elif name == "venom":
+        monkeypatch.setattr(venom, "_REGISTRY", {})
         venom.register_venom(VENOM_NAME, owner_squad="t", refusal_patterns=["charge card"])
         args, expect = VENOM_ARGS, "gateway.call.refuse"
     else:
         monkeypatch.setenv("HYDRA_TEST_NO_DAEMONS", "1")
         expect = "gateway.call.refuse"
-    try:
-        if exc_t:
-            with pytest.raises(exc_t):
-                run(ctx, args=args, tool=tool)
-        else:
+    if exc_t:
+        with pytest.raises(exc_t):
             run(ctx, args=args, tool=tool)
-    finally:
-        venom.unregister_venom(VENOM_NAME)
+    else:
+        run(ctx, args=args, tool=tool)
     assert len(events) == 1
     assert events[0][0] == expect
 
