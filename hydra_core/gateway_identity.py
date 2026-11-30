@@ -266,12 +266,37 @@ def expected_tool_names(name: str) -> tuple[str, ...]:
     return (raw,) if sanitised == raw else (raw, sanitised)
 
 
+_REQUIRED_KEYS = ("v", "caller", "ticket_id", "agent_type", "agent_id",
+                  "child_session", "tool", "args_sha256", "iat", "nonce", "sig")
+DEFAULT_SKEW_S = 120
+
+
+def effective_skew(skew_s: int | None = None,
+                   environ: Mapping[str, str] | None = None) -> int:
+    """Explicit positive int argument, then SKEW_ENV, then 120. Invalid or
+    non-positive values fall back to the next source / the default."""
+    if isinstance(skew_s, int) and not isinstance(skew_s, bool) and skew_s > 0:
+        return skew_s
+    env = os.environ if environ is None else environ
+    raw = env.get(SKEW_ENV)
+    if isinstance(raw, str):
+        try:
+            v = int(raw.strip())
+        except ValueError:
+            return DEFAULT_SKEW_S
+        if v > 0:
+            return v
+    return DEFAULT_SKEW_S
+
+
 def _opt_str(v: Any) -> bool:
     return v is None or isinstance(v, str)
 
 
 def _well_formed(s: Any) -> bool:
     if not isinstance(s, dict):
+        return False
+    if not all(k in s for k in _REQUIRED_KEYS):
         return False
     if s.get("v") != STAMP_VERSION or isinstance(s.get("v"), bool):
         return False
@@ -299,10 +324,11 @@ class StampVerifier:
     """Verifies stamps in the D1 order. Thread-safe."""
 
     def __init__(self, key_loader: Callable[[], tuple[bytes | None, str | None]],
-                 skew_s: int = 120, max_nonces: int = 65536,
-                 clock: Callable[[], float] = time.time) -> None:
+                 skew_s: int | None = None, max_nonces: int = 65536,
+                 clock: Callable[[], float] = time.time,
+                 environ: Mapping[str, str] | None = None) -> None:
         self._key_loader = key_loader
-        self._skew = skew_s
+        self._skew = effective_skew(skew_s, environ)
         self._max = max_nonces
         self._clock = clock
         self._nonces: "OrderedDict[str, float]" = OrderedDict()  # nonce -> expiry

@@ -253,6 +253,69 @@ def test_verify_rejections(case):
     assert v.nonce_count() == 0
 
 
+_REQUIRED = ("v", "caller", "ticket_id", "agent_type", "agent_id",
+             "child_session", "tool", "args_sha256", "iat", "nonce", "sig")
+
+
+@pytest.mark.parametrize("field", _REQUIRED)
+def test_verify_missing_field_is_malformed_not_raise(field):
+    v = _verifier()
+    s = _stamp()
+    s.pop(field)
+    r = v.verify(s, TOOL_NAME, ARGS)
+    assert not r.ok and r.reason == "malformed_stamp"
+    assert v.nonce_count() == 0
+
+
+@pytest.mark.parametrize("field", _REQUIRED)
+def test_verify_wrong_type_field_is_malformed_not_raise(field):
+    v = _verifier()
+    r = v.verify(_flip(_stamp(), **{field: ["x"]}), TOOL_NAME, ARGS)
+    assert not r.ok and r.reason == "malformed_stamp"
+    assert v.nonce_count() == 0
+
+
+@pytest.mark.parametrize("bad", [None, "stamp", 5, ["a"], (), 1.5, True])
+def test_verify_non_dict_stamp_is_malformed(bad):
+    r = _verifier().verify(bad, TOOL_NAME, ARGS)
+    assert not r.ok and r.reason == "malformed_stamp"
+
+
+def test_skew_env_rejects_two_second_old_stamp():
+    env = {gi.SKEW_ENV: "1"}
+    v = _verifier(environ=env)
+    r = v.verify(_stamp(iat=NOW0 - 2), TOOL_NAME, ARGS)
+    assert not r.ok and r.reason == "stale"
+
+
+@pytest.mark.parametrize("bad", ["abc", "", "0", "-5", "1.5"])
+def test_skew_env_invalid_falls_back_to_120(bad):
+    assert gi.effective_skew(None, {gi.SKEW_ENV: bad}) == 120
+    v = _verifier(environ={gi.SKEW_ENV: bad})
+    assert v.verify(_stamp(iat=NOW0 - 100), TOOL_NAME, ARGS).ok
+    assert v.verify(_stamp(iat=NOW0 - 121), TOOL_NAME, ARGS).reason == "stale"
+
+
+def test_skew_default_without_env(monkeypatch):
+    monkeypatch.delenv(gi.SKEW_ENV, raising=False)
+    assert gi.effective_skew() == 120
+
+
+def test_skew_explicit_argument_beats_env():
+    v = _verifier(skew_s=300, environ={gi.SKEW_ENV: "1"})
+    assert v.verify(_stamp(iat=NOW0 - 200), TOOL_NAME, ARGS).ok
+
+
+def test_nonce_retention_follows_effective_skew():
+    now = [float(NOW0)]
+    v = _verifier(clock=lambda: now[0], max_nonces=1, environ={gi.SKEW_ENV: "5"})
+    assert v.verify(_stamp(iat=NOW0), TOOL_NAME, ARGS).ok
+    now[0] = float(NOW0 + 5)  # expiry NOW0 + 5, not yet evicted
+    assert v.verify(_stamp(iat=NOW0 + 5), TOOL_NAME, ARGS).reason == "nonce_cache_full"
+    now[0] = float(NOW0 + 6)  # evicted well before the 120 s default
+    assert v.verify(_stamp(iat=NOW0 + 6), TOOL_NAME, ARGS).ok
+
+
 def test_verify_replay_and_full_cache():
     v = _verifier()
     s = _stamp()
