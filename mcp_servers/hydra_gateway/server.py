@@ -45,6 +45,7 @@ from hydra_core.control_plane_timeouts import (  # noqa: E402
 )
 from hydra_core.dispatcher import BACKEND_REGISTRY, _load_backend_registry, _strip_comments  # noqa: E402
 from hydra_core import gateway_identity  # noqa: E402
+from hydra_core import gateway_runtime  # noqa: E402
 from hydra_core.gateway_runtime import GatewayCallContext, emit_event, governed_call  # noqa: E402
 from hydra_core.toolshed import build_default_shed, ProgressiveDisclosureTree  # noqa: E402
 from hydra_core.squad_loader import discover_squads  # noqa: E402
@@ -874,10 +875,16 @@ def _resolve_call_identity(
     server_name: str | None, tool_name: str | None,
     packs: Any, project_root: Path,
 ) -> GatewayCallContext:
-    """Audit-mode identity resolution; returns the per-call ctx. Never raises
-    (other than cancellation) and never changes a call outcome."""
+    """Identity resolution; returns the per-call ctx. ``off`` and ``audit``
+    never change a call outcome. ``enforce`` (read per call) sets
+    ``identity_denial`` for a missing/mismatched stamp, switches a verified
+    squad to ``rbac_mode='enforce'``, and never refuses an orchestrator stamp
+    (D8: ``child_session`` is reported, never acted on). Cancellation passes
+    through."""
+    mode = "audit"
     try:
-        if gateway_identity.identity_mode(os.environ) == "off":
+        mode = gateway_identity.identity_mode(os.environ)
+        if mode == "off":
             return gctx
         check = None
         if raw_stamp is not None:
@@ -897,16 +904,24 @@ def _resolve_call_identity(
                 "server": server_name, "tool": tool_name,
                 "squad_id": res.squad_id, "agent_id": res.agent_id,
                 "child_session": res.child_session})
-            return dataclasses.replace(gctx, squad_id=res.squad_id, rbac_mode="shadow")
+            return dataclasses.replace(
+                gctx, squad_id=res.squad_id,
+                rbac_mode="enforce" if mode == "enforce" else "shadow")
         if res.kind == "missing":
             emit_event(gctx, "gateway.identity.missing", {"child_session": None})
+            reason = "missing"
         else:
             emit_event(gctx, "gateway.identity.mismatch", {
                 "reason": res.reason, "ticket_id": res.ticket_id,
                 "child_session": res.child_session})
+            reason = res.reason or "bad_signature"
+        if mode == "enforce":
+            return dataclasses.replace(gctx, identity_denial=reason)
         return gctx
-    except Exception:  # noqa: BLE001 - identity audit must never change an outcome
-        logger.warning("gateway identity audit failed for %s", name, exc_info=True)
+    except Exception:  # noqa: BLE001 - audit never changes an outcome; enforce fails closed
+        logger.warning("gateway identity resolution failed for %s", name, exc_info=True)
+        if mode == "enforce":
+            return dataclasses.replace(gctx, identity_denial="identity_error")
         return gctx
 
 
@@ -981,10 +996,17 @@ def main() -> None:
         clean_args, raw_stamp = gateway_identity.strip_stamp(arguments)
         if name in META_TOOL_SCHEMAS:
             try:
-                _resolve_call_identity(name, raw_stamp, clean_args, gctx,
-                                       "gateway", name, packs, project_root)
-                result = await _handle_meta_tool(
-                    name, clean_args, pool, shed, packs, tree)
+                meta_ctx = _resolve_call_identity(
+                    name, raw_stamp, clean_args, gctx,
+                    "gateway", name, packs, project_root)
+                if meta_ctx.identity_denial is not None:
+                    result = gateway_runtime.identity_refusal(
+                        "gateway", name, meta_ctx.identity_denial,
+                        gateway_runtime.identity_denial_message(
+                            meta_ctx.identity_denial), meta_ctx)
+                else:
+                    result = await _handle_meta_tool(
+                        name, clean_args, pool, shed, packs, tree)
             except (asyncio.CancelledError, Exception) as exc:
                 logger.error("meta-tool %s failed: %s", name, exc, exc_info=True)
                 result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
