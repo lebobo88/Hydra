@@ -939,8 +939,6 @@ def main() -> None:
                 if len(parts) == 2:
                     # W3.1: the fallback is governed too -- an uncatalogued
                     # server__tool is refused (gateway.catalog_refused).
-                    # W3.1: the fallback is governed too -- an uncatalogued
-                    # server__tool is refused (gateway.catalog_refused).
                     result = await governed_call(
                         parts[0], parts[1], arguments, gctx)
                     from hydra_core.strict_json import dumps_tool_response_safe
