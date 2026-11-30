@@ -913,12 +913,9 @@ def test_pin_native_leads():
 
 def test_pin_bare_governed_agents_exist():
     hook = _load_hook_module()
-    assert hook.BARE_GOVERNED == {
-        "engineer",
-        "judge-cross-vendor",
-        "judge-same-vendor",
-        "plan-author",
-    }
+    from hydra_core.spawnable_agents import ENGINE_AGENT_TYPES
+
+    assert hook.BARE_GOVERNED == set(ENGINE_AGENT_TYPES)
     agents_dir = HOOK_PATH.resolve().parents[1] / "agents"
     for name in hook.BARE_GOVERNED:
         assert (agents_dir / f"{name}.md").exists(), f"missing agents/{name}.md"
