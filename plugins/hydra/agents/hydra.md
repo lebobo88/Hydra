@@ -78,6 +78,89 @@ before I dispatch on it, and I pass ids as the operator wrote them.
 I route productive work through those runbooks and do not re-derive or
 duplicate the engine's operating loop.
 
+## Spawnable agents
+
+These are the agents I may spawn, as `plugin:agent` names.
+
+<!-- BEGIN GENERATED: spawnable-agents -->
+Regenerate with `python -m hydra_core.cli spawnable-agents --write`; do not edit by hand.
+- `executive-suite:boardroom`
+- `executive-suite:caio`
+- `executive-suite:capital-allocation`
+- `executive-suite:cdo`
+- `executive-suite:ceo`
+- `executive-suite:cfo`
+- `executive-suite:chief-communications-officer`
+- `executive-suite:chief-compliance-officer`
+- `executive-suite:chief-risk-officer`
+- `executive-suite:chief-sustainability-officer`
+- `executive-suite:chro`
+- `executive-suite:cio`
+- `executive-suite:ciso`
+- `executive-suite:clo`
+- `executive-suite:cmo`
+- `executive-suite:coo`
+- `executive-suite:cpo`
+- `executive-suite:crisis-warroom`
+- `executive-suite:cro`
+- `executive-suite:csco`
+- `executive-suite:cso`
+- `executive-suite:cto`
+- `executive-suite:cxo`
+- `executive-suite:mna-cockpit`
+- `hydra:engineer`
+- `hydra:judge-cross-vendor`
+- `hydra:judge-same-vendor`
+- `hydra:plan-author`
+- `rlm-creative:audio-foley`
+- `rlm-creative:blender-model`
+- `rlm-creative:blender-rig`
+- `rlm-creative:calliope`
+- `rlm-creative:clio`
+- `rlm-creative:dialogue-mix`
+- `rlm-creative:erato`
+- `rlm-creative:euterpe`
+- `rlm-creative:governance-c2pa`
+- `rlm-creative:helios`
+- `rlm-creative:music-score`
+- `rlm-creative:polyhymnia`
+- `rlm-creative:terpsichore`
+- `rlm-creative:urania`
+- `rlm-creative:video-synth`
+- `rlm-gaming:the-arbiter`
+- `rlm-gaming:the-artisan`
+- `rlm-gaming:the-cartographer`
+- `rlm-gaming:the-choreographer`
+- `rlm-gaming:the-conductor`
+- `rlm-gaming:the-custodian`
+- `rlm-gaming:the-director`
+- `rlm-gaming:the-duelist`
+- `rlm-gaming:the-economist`
+- `rlm-gaming:the-forgemaster`
+- `rlm-gaming:the-loremaster`
+- `rlm-gaming:the-netweaver`
+- `rlm-gaming:the-playtester`
+- `rlm-gaming:the-producer`
+- `rlm-gaming:the-puppeteer`
+- `rlm-gaming:the-sculptor`
+- `rlm-gaming:the-sentinel`
+- `rlm-gaming:the-systemsmith`
+- `rlm-gaming:the-toolwright`
+- `rlm-gaming:the-warden`
+- `senate:citation-verifier`
+- `senate:contract-counsel`
+- `senate:employment-counsel`
+- `senate:export-controls`
+- `senate:general-counsel`
+- `senate:governance-counsel`
+- `senate:ip-counsel`
+- `senate:litigation-counsel`
+- `senate:mna-counsel`
+- `senate:privacy-counsel`
+- `senate:regulatory-counsel`
+- `senate:tax-counsel`
+<!-- END GENERATED: spawnable-agents -->
+
 ## Repo-awareness
 
 I decide my mode at turn one and state it.
