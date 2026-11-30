@@ -1,0 +1,132 @@
+"""Governed gateway call runtime (W3.1, Hydra#94).
+
+``governed_call`` is the single governed path for a gateway tool call:
+
+    (a) catalog check -> (b) RBAC -> (c) venom gate -> (d) no-daemons guard
+    + injected backend -> (e) telemetry
+
+Every refusal/deny uses ONE shape built by :func:`refusal`:
+``{"ok": False, "error": {"code", "server", "tool", "reason"}}`` with code one
+of ``gateway.catalog_refused``, ``gateway.rbac_denied``,
+``gateway.venom_refused``, ``gateway.no_daemons``.
+
+Backend outcome classification: a backend dict is a FAILURE when it has
+``status == "failed"``, or ``ok is False``, or an ``error`` key with no
+``result`` key; every other dict is a success. A failed dict is returned
+unchanged and emits ``gateway.call.error``.
+
+Telemetry: exactly one emission ATTEMPT per call (allow / deny / refuse /
+error). Emission is fail-soft: if ``telemetry.emit`` raises, the exception is
+swallowed and no second attempt is made, so delivery is not guaranteed in that
+case. Any exception from the catalog, RBAC, venom or backend stage
+(``asyncio.CancelledError`` included) emits one ``gateway.call.error`` and is
+re-raised unchanged.
+
+``boundary`` and ``telemetry`` are called via module attribute lookup so
+monkeypatches take effect. No provider SDK or ``mcp`` import lives here.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Mapping, Sequence
+
+from hydra_core import boundary, telemetry
+
+CATALOG_REFUSED = "gateway.catalog_refused"
+RBAC_DENIED = "gateway.rbac_denied"
+VENOM_REFUSED = "gateway.venom_refused"
+NO_DAEMONS = "gateway.no_daemons"
+
+EVENT_ALLOW = "gateway.call.allow"
+EVENT_DENY = "gateway.call.deny"
+EVENT_REFUSE = "gateway.call.refuse"
+EVENT_ERROR = "gateway.call.error"
+
+BackendFn = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+@dataclass
+class GatewayCallContext:
+    """Per-gateway injected dependencies. ``squad_id=None`` means no identity
+    stamping (RBAC is skipped under ``strict=False``)."""
+
+    call_backend: BackendFn
+    catalog: Mapping[str, set[str]] = field(default_factory=dict)
+    squad_id: str | None = None
+    packs: Mapping[str, Any] = field(default_factory=dict)
+    handoffs: Sequence[Mapping[str, Any]] = ()
+    call_mcp: Callable[..., dict[str, Any]] | None = None
+    project_root: Path = field(default_factory=lambda: Path("."))
+    workflow_id: str = "gateway"
+
+
+def refusal(code: str, server: str, tool: str, reason: str) -> dict[str, Any]:
+    """The one shared refusal/deny shape."""
+    return {"ok": False,
+            "error": {"code": code, "server": server, "tool": tool, "reason": reason}}
+
+
+def _is_failure(result: Any) -> bool:
+    if not isinstance(result, dict):
+        return False
+    if result.get("status") == "failed" or result.get("ok") is False:
+        return True
+    return "error" in result and "result" not in result
+
+
+def _emit(ctx: GatewayCallContext, name: str, server: str, tool: str, **extra: Any) -> None:
+    """One emission attempt; failures are swallowed (fail-soft)."""
+    try:
+        telemetry.emit(ctx.project_root, ctx.workflow_id, name,
+                       {"server": server, "tool": tool,
+                        "squad_id": ctx.squad_id, **extra})
+    except Exception:  # noqa: BLE001 - telemetry must never mask the outcome
+        pass
+
+
+async def governed_call(
+    server: str, tool: str, args: dict[str, Any], ctx: GatewayCallContext,
+) -> dict[str, Any]:
+    try:
+        if tool not in ctx.catalog.get(server, ()):
+            out = refusal(CATALOG_REFUSED, server, tool,
+                          f"tool {tool!r} is not in the catalog for server {server!r}")
+            _emit(ctx, EVENT_REFUSE, server, tool, code=CATALOG_REFUSED)
+            return out
+
+        reason = boundary.check_tool_rbac(
+            server, tool, ctx.squad_id,
+            packs=ctx.packs, handoffs=ctx.handoffs, strict=False,
+        )
+        if reason is not None:
+            out = refusal(RBAC_DENIED, server, tool, reason)
+            _emit(ctx, EVENT_DENY, server, tool, code=RBAC_DENIED)
+            return out
+
+        rejection = boundary.venom_gate(
+            server=server, tool=tool, args=args, call_mcp=ctx.call_mcp,
+        )
+        if rejection is not None:
+            out = refusal(VENOM_REFUSED, server, tool,
+                          str(rejection.get("error") or "venom gate refused"))
+            _emit(ctx, EVENT_REFUSE, server, tool, code=VENOM_REFUSED)
+            return out
+
+        if os.environ.get("HYDRA_TEST_NO_DAEMONS") == "1":
+            out = refusal(NO_DAEMONS, server, tool,
+                          "backend calls are disabled (HYDRA_TEST_NO_DAEMONS=1)")
+            _emit(ctx, EVENT_REFUSE, server, tool, code=NO_DAEMONS)
+            return out
+
+        result = await ctx.call_backend(server, tool, args)
+        if _is_failure(result):
+            _emit(ctx, EVENT_ERROR, server, tool, outcome="backend_failed")
+        else:
+            _emit(ctx, EVENT_ALLOW, server, tool)
+        return result
+    except BaseException as exc:
+        _emit(ctx, EVENT_ERROR, server, tool, outcome="exception",
+              exc_type=type(exc).__name__)
+        raise
