@@ -40,6 +40,7 @@ from hydra_core.control_plane_timeouts import (  # noqa: E402
     finalize_timeout_s,
 )
 from hydra_core.dispatcher import BACKEND_REGISTRY, _load_backend_registry, _strip_comments  # noqa: E402
+from hydra_core.gateway_runtime import GatewayCallContext, governed_call  # noqa: E402
 from hydra_core.toolshed import build_default_shed, ProgressiveDisclosureTree  # noqa: E402
 from hydra_core.squad_loader import discover_squads  # noqa: E402
 from hydra_core.router import compute_tool_scope  # noqa: E402
@@ -813,6 +814,23 @@ def _build_static_tool_list(
     return tools
 
 
+def _gateway_call_ctx(
+    shed: Any, packs: Any, call_backend: Any, project_root: Path,
+) -> GatewayCallContext:
+    """Build the governed-call context for this gateway.
+
+    Catalog = the full static ToolShed catalog (server -> {entry.name}).
+    ``squad_id`` is None (no caller-identity stamping) so RBAC is skipped under
+    strict=False. Module-level so tests can substitute a ctx.
+    """
+    catalog = {server: {e.name for e in entries}
+               for server, entries in shed._catalog.items()}
+    return GatewayCallContext(
+        call_backend=call_backend, catalog=catalog, squad_id=None,
+        packs=packs, project_root=project_root,
+    )
+
+
 def main() -> None:
     try:
         from mcp.server import Server
@@ -853,6 +871,10 @@ def main() -> None:
 
     # The pool handles on-demand connections for call_tool proxying.
     pool = AsyncBackendPool(specs)
+    # W3.1: every backend call goes through governed_call (catalog -> RBAC ->
+    # venom -> backend). The backend proxy (timeouts, cancel handling) is the
+    # unchanged pool.call_tool.
+    gctx = _gateway_call_ctx(shed, packs, pool.call_tool, project_root)
 
     server = Server("hydra-gateway")
 
@@ -903,7 +925,8 @@ def main() -> None:
                 # Defensive coercion: cast string scalars to the advertised type
                 # so numeric/boolean params survive even if a caller sent a string.
                 arguments = _coerce_args_to_schema(arguments, _tool_schemas.get(name))
-                result = await pool.call_tool(backend_server, backend_tool, arguments)
+                result = await governed_call(
+                    backend_server, backend_tool, arguments, gctx)
                 from hydra_core.strict_json import dumps_tool_response_safe
                 return [t.TextContent(
                     type="text",
@@ -914,7 +937,10 @@ def main() -> None:
             if "__" in name:
                 parts = name.split("__", 1)
                 if len(parts) == 2:
-                    result = await pool.call_tool(parts[0], parts[1], arguments)
+                    # W3.1: the fallback is governed too -- an uncatalogued
+                    # server__tool is refused (gateway.catalog_refused).
+                    result = await governed_call(
+                        parts[0], parts[1], arguments, gctx)
                     from hydra_core.strict_json import dumps_tool_response_safe
                     return [t.TextContent(
                         type="text",

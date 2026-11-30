@@ -759,6 +759,48 @@ def test_meta_tool_schemas_count():
     )
 
 
+def test_gateway_fallback_branch_is_governed():
+    """W3.1: the fallback branch routes through governed_call, never the pool directly."""
+    text = GATEWAY_SERVER.read_text(encoding="utf-8")
+    assert "pool.call_tool(parts[0]" not in text
+    start = text.index('if "__" in name:')
+    end = text.index("except (asyncio.CancelledError, Exception) as exc:", start)
+    assert "governed_call(" in text[start:end]
+
+
+def test_gateway_refusal_shape_same_for_rbac_deny_and_venom_refuse(monkeypatch):
+    """W3.1: RBAC deny and venom refuse share one {ok, error{code,server,tool,reason}} shape."""
+    import asyncio
+    from types import SimpleNamespace
+    from hydra_core import gateway_runtime as gr, telemetry, venom
+
+    monkeypatch.delenv("HYDRA_TEST_NO_DAEMONS", raising=False)
+    monkeypatch.setattr(telemetry, "emit", lambda *a, **k: None)
+    monkeypatch.setattr(venom, "_REGISTRY", {})
+    venom.register_venom("payment.charge", owner_squad="t",
+                         refusal_patterns=["charge card"])
+
+    async def backend(server, tool, args):
+        raise AssertionError("backend must not be reached")
+
+    pack = SimpleNamespace(entrypoint="mcp", tools=())
+    rbac_ctx = gr.GatewayCallContext(
+        call_backend=backend, catalog={"srv": {"do.thing"}},
+        squad_id="sq", packs={"sq": pack}, handoffs=[])
+    venom_ctx = gr.GatewayCallContext(
+        call_backend=backend, catalog={"srv": {"do.thing"}})
+    rbac = asyncio.run(gr.governed_call("srv", "do.thing", {}, rbac_ctx))
+    ven = asyncio.run(gr.governed_call(
+        "srv", "do.thing", {"note": "please charge card now"}, venom_ctx))
+    assert rbac["error"]["code"] == "gateway.rbac_denied"
+    assert ven["error"]["code"] == "gateway.venom_refused"
+    for out in (rbac, ven):
+        assert set(out) == {"ok", "error"} and out["ok"] is False
+        assert set(out["error"]) == {"code", "server", "tool", "reason"}
+    assert set(rbac) == set(ven)
+    assert set(rbac["error"]) == set(ven["error"])
+
+
 # ---------------------------------------------------------------------------
 # M1 — hydra-session-contract.ps1 scaffold opt-out
 # ---------------------------------------------------------------------------
