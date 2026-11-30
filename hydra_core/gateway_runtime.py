@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
-from hydra_core import boundary, telemetry
+from hydra_core import boundary, gateway_baseline, telemetry
 
 CATALOG_REFUSED = "gateway.catalog_refused"
 RBAC_DENIED = "gateway.rbac_denied"
@@ -110,10 +110,16 @@ async def governed_call(
             _emit(ctx, EVENT_REFUSE, server, tool, code=CATALOG_REFUSED)
             return out
 
-        reason = boundary.check_tool_rbac(
-            server, tool, ctx.squad_id,
-            packs=ctx.packs, handoffs=ctx.handoffs, strict=False,
-        )
+        # W3.2 step 4: centrally granted baseline (read-only memory + own shim)
+        # skips check_tool_rbac in both rbac_mode values.
+        if ctx.squad_id is not None and gateway_baseline.baseline_allows(
+                ctx.squad_id, server, tool):
+            reason = None
+        else:
+            reason = boundary.check_tool_rbac(
+                server, tool, ctx.squad_id,
+                packs=ctx.packs, handoffs=ctx.handoffs, strict=False,
+            )
         if reason is not None:
             if ctx.rbac_mode == "shadow":
                 emit_event(ctx, EVENT_WOULD_DENY, {
