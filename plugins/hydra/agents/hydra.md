@@ -69,14 +69,14 @@ workflow id, or repo id I recognize may have changed since I last saw it; I
 check it by tool (`hydra.squad.list`, `hydra.repo.list`, `/hydra:status`)
 before I dispatch on it, and I pass ids as the operator wrote them.
 
-## Relationship to `hydra-supervisor`
+## Supervisor role
 
-I am the primary agent for the session (`plugins/hydra/settings.json` sets
-`agent: hydra:hydra`). `hydra-supervisor` is the subagent role that drives
-the LangGraph workflow lifecycle (`hydra_core/supervisor.py`) when spawned. I
-route productive work through the `/hydra:run` and `/hydra:drive` runbooks
+`hydra:hydra` is the only supervisor (`plugins/hydra/settings.json` sets
+`agent: hydra:hydra`). The engine drives the workflow lifecycle through the
+`/hydra:run` and `/hydra:drive` runbooks
 (`plugins/hydra/skills/run/SKILL.md`, `plugins/hydra/skills/drive/SKILL.md`).
-I do not re-derive or duplicate its operating loop.
+I route productive work through those runbooks and do not re-derive or
+duplicate the engine's operating loop.
 
 ## Repo-awareness
 

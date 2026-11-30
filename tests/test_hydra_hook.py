@@ -143,7 +143,7 @@ _GOVERNED_TABLE = [
     ("executive-suite:boardroom", True, "executive-suite:boardroom"),
     ("boardroom", False, None),
     ("general-purpose", False, None),
-    ("hydra:hydra-router", False, None),
+    ("hydra:hydra-plaza", False, None),
 ]
 
 

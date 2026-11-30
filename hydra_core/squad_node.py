@@ -4799,6 +4799,8 @@ def _mcp_call_safe(
     / emit telemetry. The supervisor wires this to
     `state.error_counters["mcp_failure:<server>"]` so postcheck can surface
     mcp_disconnect:<server> at the configured threshold.
+
+    Do not widen the swallow path; to ignore a failure for one call pass on_error=None explicitly so the intent is auditable.
     """
     attempts = (1, 2) if idempotent else (1,)
     for attempt in attempts:

@@ -1,7 +1,7 @@
 """Regression tests for `_mcp_call_safe` retry + observability.
 
 Verifies the silent-MCP-degradation guard documented in
-`plugins/hydra/agents/hydra-supervisor.md` (Silent-MCP-Degradation Guard section).
+`hydra_core/squad_node.py::_mcp_call_safe` (Silent-MCP-Degradation Guard, kept in its docstring).
 
 No network, no LLMs.
 """
@@ -13,6 +13,12 @@ import pytest
 
 from hydra_core.squad_node import _mcp_call_safe, _record_mcp_failure
 from hydra_core.state import HydraState
+
+
+def test_mcp_call_safe_docstring_carries_the_degradation_guard() -> None:
+    doc = _mcp_call_safe.__doc__ or ""
+    assert "mcp_disconnect" in doc
+    assert "on_error=None" in doc
 
 
 class _RaisingDispatcher:
