@@ -36,18 +36,21 @@ if [ "${1:-}" = "--launcher-root" ]; then
   exit 0
 fi
 
-_PROBE='import sys; sys.exit(0 if sys.version_info[:2] >= (3, 11) else 1)'
+# An interpreter is accepted only if it RUNS the probe and prints the sentinel
+# (a stub that merely exits 0, e.g. the Windows Store python3 shim, is rejected).
+_PROBE="import sys; sys.exit(1) if sys.version_info[:2] < (3, 11) else print('HYDRA_PY_OK')"
+_is_py311() { [ "$("$@" -c "$_PROBE" 2>/dev/null | tr -d '\r')" = "HYDRA_PY_OK" ]; }
 PY=()
 if [ -n "${HYDRA_PYTHON:-}" ]; then
   PY=("$HYDRA_PYTHON")
 else
   for _c in python python3; do
-    if command -v "$_c" >/dev/null 2>&1 && "$_c" -c "$_PROBE" >/dev/null 2>&1; then
+    if command -v "$_c" >/dev/null 2>&1 && _is_py311 "$_c"; then
       PY=("$_c")
       break
     fi
   done
-  if [ "${#PY[@]}" -eq 0 ] && command -v py >/dev/null 2>&1 && py -3 -c "$_PROBE" >/dev/null 2>&1; then
+  if [ "${#PY[@]}" -eq 0 ] && command -v py >/dev/null 2>&1 && _is_py311 py -3; then
     PY=(py -3)
   fi
 fi

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -122,6 +124,172 @@ def test_bash_writes_hook_allows_tool_call(tmp_path: Path) -> None:
     res = subprocess.run([_PWSH, "-NoProfile", "-File", str(HOOK)], input=json.dumps(payload),
                          capture_output=True, text=True, env=env, timeout=120)
     assert res.returncode == 0, f"hook blocked `hydra tool call`: {res.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# Boundary coverage (Reflexion retry): metacharacters, delayed expansion, exact
+# argv forwarding, interpreter probing.
+# ---------------------------------------------------------------------------
+
+_ARGV_PY = "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+_WEIRD_ARGS = ["tool", "has space", 'say "hi"', "$HOME", "*", "--secret=x", "", "it's"]
+
+
+def _argv_shim_bash(d: Path) -> Path:
+    """Fake interpreter (pure bash, no native exec) printing argv NUL-separated."""
+    shim = d / "fakepy"
+    shim.write_bytes(b"#!/usr/bin/env bash\nprintf '%s\\0' \"$@\"\n")
+    shim.chmod(0o755)
+    return shim
+
+
+@_needs_nt
+def test_cmd_root_with_metacharacters(tmp_path: Path) -> None:
+    msg = "cmd launcher misprinted or executed root path"
+    root = tmp_path / "Hydra & echo PWNED & Tools ^ (x) !y!"
+    (root / "plugins" / "hydra" / "bin").mkdir(parents=True)
+    (root / "hydra_core").mkdir()
+    (root / "hydra_core" / "cli.py").write_text("", encoding="utf-8")
+    launcher = root / "plugins" / "hydra" / "bin" / "hydra.cmd"
+    launcher.write_bytes(CMD_LAUNCHER.read_bytes())
+    # /s /c "..." keeps the single outer quote pair strippable regardless of the path.
+    cmdline = f'cmd /d /s /c ""{launcher}" --launcher-root"'
+    res = subprocess.run(cmdline, cwd=tmp_path, env=_clean_env(), capture_output=True,
+                         text=True, timeout=60)
+    assert res.returncode == 0, msg
+    assert res.stderr.strip() == "", msg
+    lines = res.stdout.splitlines()
+    assert len(lines) == 1, msg
+    assert os.path.normcase(os.path.realpath(lines[0])) == \
+        os.path.normcase(os.path.realpath(str(root))), msg
+
+
+@_needs_nt
+def test_cmd_delayed_expansion_preserves_bang(tmp_path: Path) -> None:
+    msg = "cmd launcher altered argument under delayed expansion"
+    # A .cmd/.bat interpreter shim would hide the defect (cmd re-reads its own argv),
+    # so the interpreter is the real native python and the "cli" is a fake checkout
+    # module that echoes sys.argv as JSON.
+    fake = tmp_path / "fake_root"
+    (fake / "hydra_core").mkdir(parents=True)
+    (fake / "hydra_core" / "__init__.py").write_text("", encoding="utf-8")
+    (fake / "hydra_core" / "cli.py").write_text(_ARGV_PY, encoding="utf-8")
+    env = _clean_env(HYDRA_PYTHON=sys.executable, HYDRA_ROOT=str(fake))
+    # `cmd /V:ON` itself consumes `^` on a command line that also contains `!`
+    # (before the launcher runs), so bang-bearing and caret-bearing arguments are
+    # exercised in separate invocations; each must arrive byte-exact.
+    for args in (["tool", "p !x! q", "!NOPE_UNDEF!y", "a!b", "!!", "plain"],
+                 ["tool", "c ^ d", "^^ ^^", "e ^ f ^ g", "plain"]):
+        cmdline = subprocess.list2cmdline(["cmd", "/V:ON", "/c", str(CMD_LAUNCHER), *args])
+        res = subprocess.run(cmdline, cwd=tmp_path, env=env, capture_output=True,
+                             text=True, timeout=60)
+        assert res.returncode == 0, msg + ": " + res.stderr
+        got = json.loads(res.stdout.strip().splitlines()[-1])
+        assert got == args, msg
+
+
+@_needs_bash
+def test_bash_forwards_args_exactly(tmp_path: Path) -> None:
+    shim = _argv_shim_bash(tmp_path)
+    (tmp_path / "glob_a").write_text("", encoding="utf-8")
+    # The call is made from a bash driver with literal quoting so no Windows
+    # command-line parsing (MSYS globbing / quote rules) sits between test and launcher.
+    call = " ".join(shlex.quote(a) for a in _WEIRD_ARGS)
+    driver = tmp_path / "driver.sh"
+    driver.write_bytes(f"bash {shlex.quote(BASH_LAUNCHER.as_posix())} {call}\n".encode())
+    env = _clean_env(HYDRA_PYTHON=shim.as_posix(), HYDRA_ROOT=str(REPO))
+    res = subprocess.run([_BASH, driver.as_posix()], cwd=tmp_path, env=env,
+                         capture_output=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    got = res.stdout.decode("utf-8").split("\0")[:-1]
+    assert got == ["-m", "hydra_core.cli", *_WEIRD_ARGS], "bash launcher altered arguments"
+
+
+# -- interpreter selection -------------------------------------------------
+
+_SECRET = "SECRET-ARGV-TOKEN-98765"
+
+
+def _fake_bash(d: Path, name: str, kind: str) -> None:
+    body = {
+        "old": "exit 1\n",                       # runs probe, version too old
+        "stub": "exit 0\n",                      # Store shim: exits 0, runs nothing
+        "good": ('if [ "$1" = "-c" ]; then exec "$HYDRA_TEST_REAL_PY" "$@"; fi\n'
+                 f'echo "FAKE-OK {name} $*"\n'),
+    }[kind]
+    f = d / name
+    f.write_bytes(("#!/usr/bin/env bash\n" + body).encode())
+    f.chmod(0o755)
+
+
+def _fake_cmd(d: Path, name: str, kind: str) -> None:
+    body = {
+        "old": "@exit /b 1\r\n",
+        "stub": "@exit /b 0\r\n",
+        "good": ('@echo off\r\nif "%~1"=="-c" goto probe\r\n'
+                 f'echo FAKE-OK {name} %*\r\nexit /b 0\r\n'
+                 ':probe\r\n"%HYDRA_TEST_REAL_PY%" %*\r\nexit /b %ERRORLEVEL%\r\n'),
+    }[kind]
+    (d / f"{name}.bat").write_bytes(body.encode())
+
+
+def _restricted_path(d: Path, tools: list[str]) -> str:
+    """PATH = fake dir + only the dirs holding required tools, none with a real python."""
+    dirs = [str(d)]
+    for t in tools:
+        w = shutil.which(t)
+        assert w, t
+        td = str(Path(w).parent)
+        if td not in dirs:
+            dirs.append(td)
+    for td in dirs[1:]:
+        for py in ("python", "python3", "py", "python.exe", "py.exe", "python3.exe"):
+            if (Path(td) / py).exists():
+                pytest.skip(f"real interpreter {py} lives beside required tool in {td}")
+    return os.pathsep.join(dirs)
+
+
+_LAUNCHERS = [
+    pytest.param("bash", marks=_needs_bash),
+    pytest.param("cmd", marks=_needs_nt),
+]
+
+
+def _setup_and_run(kind: str, tmp_path: Path, fakes: dict[str, str], restrict: bool):
+    d = tmp_path / "fakebin"
+    d.mkdir()
+    for name, k in fakes.items():
+        (_fake_bash if kind == "bash" else _fake_cmd)(d, name, k)
+    tools = ["bash", "dirname"] + (["cygpath"] if shutil.which("cygpath") else []) \
+        if kind == "bash" else ["findstr"]
+    path = _restricted_path(d, tools) if restrict else str(d) + os.pathsep + os.environ["PATH"]
+    env = _clean_env(PATH=path, HYDRA_TEST_REAL_PY=sys.executable, HYDRA_ROOT=str(REPO))
+    args = [_SECRET, "tool"]
+    return (_run_bash if kind == "bash" else _run_cmd)(args, tmp_path, env)
+
+
+@pytest.mark.parametrize("kind", _LAUNCHERS)
+def test_interpreter_fallback_skips_old_python(kind: str, tmp_path: Path) -> None:
+    res = _setup_and_run(kind, tmp_path, {"python": "old", "python3": "good"}, restrict=False)
+    out = res.stdout
+    assert "FAKE-OK python3" in out and "FAKE-OK python " not in out, out + res.stderr
+    assert "-m hydra_core.cli" in out
+
+
+@pytest.mark.parametrize("kind", _LAUNCHERS)
+def test_interpreter_rejects_stub_that_exits_zero(kind: str, tmp_path: Path) -> None:
+    res = _setup_and_run(kind, tmp_path, {"python": "stub", "python3": "good"}, restrict=False)
+    assert "FAKE-OK python3" in res.stdout, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("kind", _LAUNCHERS)
+def test_interpreter_none_found_exits_nonzero(kind: str, tmp_path: Path) -> None:
+    fakes = {"python": "stub", "python3": "old", "py": "stub"}
+    res = _setup_and_run(kind, tmp_path, fakes, restrict=True)
+    assert res.returncode == 127, res.stdout + res.stderr
+    assert "no Python" in res.stderr
+    assert _SECRET not in res.stdout + res.stderr
+    assert "FAKE-OK" not in res.stdout
 
 
 @pytest.mark.live_daemon
