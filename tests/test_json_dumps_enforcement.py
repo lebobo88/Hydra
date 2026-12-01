@@ -393,7 +393,7 @@ ALLOWLIST: dict[SiteKey, tuple[int, str]] = {
     )),
     (
         "mcp_servers/hydra_gateway/server.py",
-        "main._call_tool",
+        "dispatch",
         "{'status': 'failed', 'error': f'{type(ex",
     ): (1, (
         "Fixed-shape dict of `status`/`error`/`tool` built only from "
@@ -405,12 +405,20 @@ ALLOWLIST: dict[SiteKey, tuple[int, str]] = {
     )),
     (
         "mcp_servers/hydra_gateway/server.py",
-        "main._call_tool",
+        "dispatch",
         "{'status': 'failed', 'error': f'unknown ",
     ): (1, (
         "Same fixed-shape, string-only `status`/`error` dict as the "
         "exception-fallback entry immediately above -- no float can reach "
         "it."
+    )),
+    (
+        "hydra_core/gateway_broker.py",
+        "write_endpoint",
+        "doc",
+    ): (1, (
+        "Fixed-shape endpoint document (version, pid, instance, port, token "
+        "hex) written only to a 0o600 file, never to a tool response."
     )),
 }
 
