@@ -211,10 +211,18 @@ _SECRET = "SECRET-ARGV-TOKEN-98765"
 
 
 def _fake_bash(d: Path, name: str, kind: str) -> None:
+    probe_310 = ('import sys; sys.version_info = (3, 10, 12, "final", 0); '
+                 'exec(sys.argv[1])')
     body = {
-        "old": "exit 1\n",                       # runs probe, version too old
-        "stub": "exit 0\n",                      # Store shim: exits 0, runs nothing
-        "good": ('if [ "$1" = "-c" ]; then exec "$HYDRA_TEST_REAL_PY" "$@"; fi\n'
+        "old": "exit 1\n",                      # runs probe, version too old
+        "stub": "exit 0\n",                     # Store shim: exits 0, runs nothing
+        "sentinel_rc1": ('if [ "$1" = "-c" ]; then echo HYDRA_PY_OK; fi\n'
+                         "exit 1\n"),           # prints the sentinel but fails
+        # a real interpreter that reports version 3.10 while running the real probe
+        "py310": ('if [ "$1" = "-c" ]; then exec "$HYDRA_TEST_REAL_PY" -c '
+                  f"'{probe_310}' \"$2\"; fi\n" "exit 1\n"),
+        "good": ('if [ "$1" = "-3" ]; then shift; fi\n'
+                 'if [ "$1" = "-c" ]; then exec "$HYDRA_TEST_REAL_PY" "$@"; fi\n'
                  f'echo "FAKE-OK {name} $*"\n'),
     }[kind]
     f = d / name
@@ -223,12 +231,23 @@ def _fake_bash(d: Path, name: str, kind: str) -> None:
 
 
 def _fake_cmd(d: Path, name: str, kind: str) -> None:
+    probe_310 = ('import sys; sys.version_info = (3, 10, 12, ' + "'final'" +
+                 ', 0); exec(sys.argv[1])')
     body = {
         "old": "@exit /b 1\r\n",
         "stub": "@exit /b 0\r\n",
-        "good": ('@echo off\r\nif "%~1"=="-c" goto probe\r\n'
+        "sentinel_rc1": ('@echo off\r\nif "%~1"=="-c" echo HYDRA_PY_OK\r\n'
+                         'exit /b 1\r\n'),
+        "py310": ('@echo off\r\nif not "%~1"=="-c" exit /b 1\r\n'
+                  f'"%HYDRA_TEST_REAL_PY%" -c "{probe_310}" %2\r\nexit /b %ERRORLEVEL%\r\n'),
+        "good": ('@echo off\r\nif "%~1"=="-3" goto py3\r\n'
+                 'echo %2| findstr /c:HYDRA_PY_OK >nul\r\nif not errorlevel 1 goto probe\r\n'
                  f'echo FAKE-OK {name} %*\r\nexit /b 0\r\n'
-                 ':probe\r\n"%HYDRA_TEST_REAL_PY%" %*\r\nexit /b %ERRORLEVEL%\r\n'),
+                 ':probe\r\n"%HYDRA_TEST_REAL_PY%" %*\r\nexit /b %ERRORLEVEL%\r\n'
+                 ':py3\r\necho %3| findstr /c:HYDRA_PY_OK >nul\r\n'
+                 'if not errorlevel 1 goto probe3\r\n'
+                 f'echo FAKE-OK {name} %*\r\nexit /b 0\r\n'
+                 ':probe3\r\n"%HYDRA_TEST_REAL_PY%" -c %3\r\nexit /b %ERRORLEVEL%\r\n'),
     }[kind]
     (d / f"{name}.bat").write_bytes(body.encode())
 
@@ -273,7 +292,7 @@ def test_interpreter_fallback_skips_old_python(kind: str, tmp_path: Path) -> Non
     res = _setup_and_run(kind, tmp_path, {"python": "old", "python3": "good"}, restrict=False)
     out = res.stdout
     assert "FAKE-OK python3" in out and "FAKE-OK python " not in out, out + res.stderr
-    assert "-m hydra_core.cli" in out
+    assert "hydra_core.cli" in out
 
 
 @pytest.mark.parametrize("kind", _LAUNCHERS)
@@ -290,6 +309,63 @@ def test_interpreter_none_found_exits_nonzero(kind: str, tmp_path: Path) -> None
     assert "no Python" in res.stderr
     assert _SECRET not in res.stdout + res.stderr
     assert "FAKE-OK" not in res.stdout
+
+
+@pytest.mark.parametrize("kind", _LAUNCHERS)
+def test_interpreter_rejects_sentinel_with_nonzero_exit(kind: str, tmp_path: Path) -> None:
+    res = _setup_and_run(kind, tmp_path, {"python": "sentinel_rc1", "python3": "good"},
+                         restrict=False)
+    assert "FAKE-OK python3" in res.stdout, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("kind", _LAUNCHERS)
+def test_interpreter_rejects_real_old_version(kind: str, tmp_path: Path) -> None:
+    res = _setup_and_run(kind, tmp_path, {"python": "py310", "python3": "good"},
+                         restrict=False)
+    assert "FAKE-OK python3" in res.stdout, res.stdout + res.stderr
+    assert "FAKE-OK python " not in res.stdout
+
+
+@pytest.mark.parametrize("kind", _LAUNCHERS)
+def test_interpreter_py3_fallback_used(kind: str, tmp_path: Path) -> None:
+    fakes = {"python": "stub", "python3": "sentinel_rc1", "py": "good"}
+    res = _setup_and_run(kind, tmp_path, fakes, restrict=False)
+    assert "FAKE-OK py" in res.stdout, res.stdout + res.stderr
+    assert "hydra_core.cli" in res.stdout
+
+
+@_needs_nt
+def test_cmd_quote_in_first_argument(tmp_path: Path) -> None:
+    msg = "cmd launcher mis-parsed a quote-bearing first argument"
+    fake = tmp_path / "fake_root"
+    (fake / "hydra_core").mkdir(parents=True)
+    (fake / "hydra_core" / "__init__.py").write_text("", encoding="utf-8")
+    cli = fake / "hydra_core" / "cli.py"
+    cli.write_text(_ARGV_PY, encoding="utf-8")
+    env = _clean_env(HYDRA_PYTHON=sys.executable, HYDRA_ROOT=str(fake))
+    # Raw command-line tails. Embedded quotes are given both unbalanced and, for the
+    # metacharacter case, doubled so the CALLER's own cmd /c parse stays quoted.
+    q = chr(34)
+    raws = [
+        "a" + q + "b",
+        q,
+        "--launcher-root" + q + "x",
+        q + "a" + q + q + " & echo PWNED & " + q + q + q,
+        q + "--launcher-root" + q,
+    ]
+    for raw in raws:
+        ref = subprocess.run(f'{q}{sys.executable}{q} {q}{cli}{q} {raw}', cwd=tmp_path,
+                             env=env, capture_output=True, text=True, timeout=60)
+        res = subprocess.run(f"cmd /d /c {CMD_LAUNCHER} {raw}", cwd=tmp_path, env=env,
+                             capture_output=True, text=True, timeout=60)
+        label = f"{msg}: {raw!r}: rc={res.returncode} out={res.stdout!r} err={res.stderr!r}"
+        assert "PWNED" not in res.stdout.splitlines(), label
+        assert "PWNED" not in res.stderr, label
+        if raw == q + "--launcher-root" + q:
+            assert res.stdout.strip() == str(fake), label  # reserved arg still works
+            continue
+        assert res.returncode == 0 and res.stderr.strip() == "", label
+        assert json.loads(res.stdout.strip().splitlines()[-1]) ==             json.loads(ref.stdout.strip().splitlines()[-1]), label
 
 
 @pytest.mark.live_daemon

@@ -17,40 +17,55 @@ echo hydra: cannot locate the Hydra checkout; set HYDRA_ROOT 1>&2
 exit /b 127
 
 :have_root
-if /i "%~1"=="--launcher-root" goto :print_root
+if not defined TEMP set "TEMP=%CD%"
+set "PROBEF=%TEMP%\hydra-probe-%RANDOM%%RANDOM%.txt"
 
-rem An interpreter is accepted only if it RUNS the probe and prints the sentinel
-rem HYDRA_PY_OK (a stub that merely exits 0, e.g. the Store python3 shim, fails).
+rem An interpreter is accepted only if the probe EXITS 0 AND its whole output is the
+rem single line HYDRA_PY_OK (a stub that exits 0 silently, or prints the sentinel and
+rem exits nonzero, is rejected). Output goes to a temp file and is checked with findstr
+rem so interpreter output is never placed in parsed command text.
 set "PYCMD="
 if defined HYDRA_PYTHON goto :use_env_py
-python -c "import sys; sys.exit(1) if sys.version_info[:2] < (3, 11) else print('HYDRA_PY_OK')" 2>nul | findstr /x /c:HYDRA_PY_OK >nul 2>&1
-if not errorlevel 1 set "PYCMD=python"
+set "CAND=python"
+call :probe
 if defined PYCMD goto :have_py
-python3 -c "import sys; sys.exit(1) if sys.version_info[:2] < (3, 11) else print('HYDRA_PY_OK')" 2>nul | findstr /x /c:HYDRA_PY_OK >nul 2>&1
-if not errorlevel 1 set "PYCMD=python3"
+set "CAND=python3"
+call :probe
 if defined PYCMD goto :have_py
-py -3 -c "import sys; sys.exit(1) if sys.version_info[:2] < (3, 11) else print('HYDRA_PY_OK')" 2>nul | findstr /x /c:HYDRA_PY_OK >nul 2>&1
-if not errorlevel 1 set "PYCMD=py -3"
+set "CAND=py -3"
+call :probe
 if defined PYCMD goto :have_py
 echo hydra: no Python 3.11 or newer found; set HYDRA_PYTHON 1>&2
 exit /b 127
+
+:probe
+call %CAND% -c "import sys; sys.exit(1) if sys.version_info[:2] < (3, 11) else print('HYDRA_PY_OK')" >"%PROBEF%" 2>nul
+set "PRC=%ERRORLEVEL%"
+if not "%PRC%"=="0" goto :probe_end
+findstr /x /c:HYDRA_PY_OK "%PROBEF%" >nul 2>&1
+if errorlevel 1 goto :probe_end
+findstr /v /x /c:HYDRA_PY_OK "%PROBEF%" >nul 2>&1
+if not errorlevel 1 goto :probe_end
+set "PYCMD=%CAND%"
+:probe_end
+del "%PROBEF%" >nul 2>&1
+exit /b 0
 
 :use_env_py
 set "PYCMD="%HYDRA_PYTHON%""
 goto :have_py
 
-:print_root
-rem A for-variable is substituted after special-character parsing, so & ^ ! ( ) in
-rem the path are printed literally and never executed.
-for %%I in ("%HROOT%") do echo(%%~I
-exit /b 0
-
 :have_py
+rem %1 / %~1 are never placed in an if/set/for comparison: the reserved first argument
+rem is detected INSIDE the interpreter, and the arguments are only forwarded via %*.
+rem The one interpreter call either prints the root (--launcher-root) or runs
+rem hydra_core.cli exactly like `-m hydra_core.cli` (runpy, alter_sys).
+set "_HYDRA_LAUNCHER_ROOT=%HROOT%"
 if defined PYTHONPATH goto :ext_pp
 set "PYTHONPATH=%HROOT%"
 goto :run
 :ext_pp
 set "PYTHONPATH=%HROOT%;%PYTHONPATH%"
 :run
-%PYCMD% -m hydra_core.cli %*
+%PYCMD% -c "import os, sys, runpy; print(os.environ['_HYDRA_LAUNCHER_ROOT']) if sys.argv[1:2] == ['--launcher-root'] else runpy.run_module('hydra_core.cli', run_name='__main__', alter_sys=True)" %*
 exit /b %ERRORLEVEL%

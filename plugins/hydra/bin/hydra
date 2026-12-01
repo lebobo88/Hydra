@@ -39,7 +39,12 @@ fi
 # An interpreter is accepted only if it RUNS the probe and prints the sentinel
 # (a stub that merely exits 0, e.g. the Windows Store python3 shim, is rejected).
 _PROBE="import sys; sys.exit(1) if sys.version_info[:2] < (3, 11) else print('HYDRA_PY_OK')"
-_is_py311() { [ "$("$@" -c "$_PROBE" 2>/dev/null | tr -d '\r')" = "HYDRA_PY_OK" ]; }
+_is_py311() {
+  local out rc
+  out="$("$@" -c "$_PROBE" 2>/dev/null)"; rc=$?
+  out="${out%$'\r'}"
+  [ "$rc" -eq 0 ] && [ "$out" = "HYDRA_PY_OK" ]
+}
 PY=()
 if [ -n "${HYDRA_PYTHON:-}" ]; then
   PY=("$HYDRA_PYTHON")
