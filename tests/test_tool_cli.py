@@ -339,3 +339,64 @@ def test_live_gateway_and_hydra_control(tmp_path, monkeypatch, capsys):
     finally:
         proc.terminate()
         proc.wait(timeout=30)
+
+
+SENT = "SENTINEL"
+
+
+@pytest.mark.parametrize("argv", [
+    ["tool", "call", "S", "T", "--secret=SENTINEL"],
+    ["tool", "call", "S", "T", "{}", "--secret=SENTINEL"],
+    ["tool", "call", "--secret=SENTINEL", "S", "T", "{}"],
+    ["tool", "call", "S", "T", "-x", "SENTINEL"],
+    ["tool", "call", "-x", "SENTINEL", "S", "T", "{}"],
+    ["tool", "describe", "S", "T", "--secret=SENTINEL"],
+    ["tool", "list", "--secret=SENTINEL"],
+    ["tool", "--secret=SENTINEL", "list"],
+    ["tool", "SENTINEL"],
+    ["tool", "describe", "S", "T", "SENTINEL"],
+    ["tool", "list", "SENTINEL"],
+    ["tool", "call", "S", "T", "{}", "SENTINEL"],
+    ["tool", "call", "S", "T", '{"x": SENTINEL'],
+    ["tool", "call", "S", "T", '["SENTINEL"]'],
+    ["tool", "call"],
+    ["tool", "call", "S"],
+    ["tool", "describe", "S"],
+    ["tool"],
+])
+def test_malformed_tool_args_never_echoed(env, capsys, argv):  # noqa: F811
+    env.mp.setattr(tool_cli, "_try_broker",
+                   lambda *a, **k: BrokerOutcome("absent"))
+    try:
+        rc = cli.main(argv)
+    except SystemExit as exc:
+        rc = exc.code
+    cap = capsys.readouterr()
+    assert rc == 2
+    assert SENT not in cap.out + cap.err, "tool argv echoed on parse error"
+
+
+@pytest.mark.parametrize("argv_tail", [
+    ["--no-fallback", "{}"],
+    ["{}", "--no-fallback"],
+])
+def test_no_fallback_either_position(env, capsys, argv_tail):  # noqa: F811
+    pools: list = []
+    env.mp.setattr(tool_cli, "_try_broker",
+                   lambda *a, **k: BrokerOutcome("absent"))
+    env.mp.setattr(tool_cli, "_make_stdio_pool",
+                   lambda *a, **k: pools.append(1) or FakePool())
+    rc, out, _err = _run(capsys, ["tool", "call", env.server, env.tool, *argv_tail])
+    assert rc == 2
+    assert "gateway.broker_unavailable" in out
+    assert pools == []
+
+
+def test_stdin_dash_with_no_fallback_flag(env, capsys):  # noqa: F811
+    env.mp.setattr(tool_cli, "_try_broker",
+                   lambda *a, **k: BrokerOutcome("absent"))
+    env.mp.setattr(sys, "stdin", io.StringIO('{"a": 1}'))
+    rc, out, _err = _run(capsys, ["tool", "call", env.server, env.tool, "-",
+                                  "--no-fallback"])
+    assert rc == 2
+    assert "gateway.broker_unavailable" in out

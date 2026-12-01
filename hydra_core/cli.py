@@ -9414,8 +9414,23 @@ def main(argv: list[str] | None = None) -> int:
     repo_sub.add_parser("list", help="List operator-registered repo ids.")
 
     # W3.3 (Hydra#96): `hydra tool list | describe | call` via the gateway broker.
+    class _ToolParser(argparse.ArgumentParser):
+        """Never echo operator-supplied argv: fixed message, exit 2; unknown
+        tokens are swallowed here and rejected (silently) by tool_cli."""
+
+        def error(self, message: str) -> "NoReturn":  # type: ignore[name-defined]
+            sys.stderr.write("hydra tool: invalid arguments (input not echoed)\n")
+            raise SystemExit(2)
+
+        def parse_known_args(self, args=None, namespace=None):  # type: ignore[override]
+            ns, extras = super().parse_known_args(args, namespace)
+            if extras:
+                ns.tool_junk = True
+            return ns, []
+
     tool_p = sub.add_parser("tool", help="Call governed gateway tools through the broker.")
-    tool_sub = tool_p.add_subparsers(dest="toolcmd", required=True)
+    tool_p.__class__ = _ToolParser
+    tool_sub = tool_p.add_subparsers(dest="toolcmd", required=True, parser_class=_ToolParser)
     _tool_nf = argparse.ArgumentParser(add_help=False)
     _tool_nf.add_argument("--no-fallback", dest="no_fallback", action="store_true",
                           help="Never fall back to an in-process stdio path.")

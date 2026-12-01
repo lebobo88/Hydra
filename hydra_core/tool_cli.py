@@ -185,6 +185,8 @@ def cmd_tool(args: Any) -> int:
     environ = os.environ
     no_fallback = bool(getattr(args, "no_fallback", False))
     sub = args.toolcmd
+    if getattr(args, "tool_junk", False):
+        return _usage_error("invalid arguments")
     if sub == "list":
         op, payload = "list", {}
     elif sub == "describe":
