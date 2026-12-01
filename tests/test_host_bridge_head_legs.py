@@ -28,9 +28,14 @@ FIXTURE = Path(__file__).parent / "fixtures" / "begin_squad_stage_headless_S0720
 # Hydra#91: the ``planning`` case is narrowed to exactly two insertions in each
 # generated "Plan JSON Schema" prompt section, because PlanStep.heads is new.
 _I1_ANCHOR = "- `rationale` (Union[str, NoneType], optional)"
-_I1_LINE = "- `heads` (list[str], optional)"
+# Hydra#114: PlanStep.expects_no_changes is declared just before ``heads`` so
+# its field-list line and (alphabetical) JSON-schema property precede heads'.
+_I1_LINE = ("- `expects_no_changes` (bool, optional)\n"
+            "- `heads` (list[str], optional)")
 _I2_ANCHOR = '"model_tier":'
-_I2_PROP = '"heads":{"items":{"type":"string"},"title":"Heads","type":"array"},'
+_I2_PROP = ('"expects_no_changes":{"default":false,"title":"Expects No Changes",'
+            '"type":"boolean"},'
+            '"heads":{"items":{"type":"string"},"title":"Heads","type":"array"},')
 
 
 def _with_plan_step_heads(case_fixture: Any) -> Any:

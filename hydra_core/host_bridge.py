@@ -902,6 +902,44 @@ def _merge_worktree_back(repo_root: str, worktree_path: str, branch: str) -> dic
     return out
 
 
+def _worktree_diff_empty(repo_root: str, worktree_path: str) -> bool:
+    """Hydra#114: True when the stage worktree carries no change at all.
+
+    Mirrors the ``no_changes_to_merge`` test in ``_merge_worktree_back``: the
+    worktree is clean (after the byproduct excludes are written) AND its HEAD
+    equals the repo HEAD. Any git failure reads as "not empty" (fail-closed:
+    an unreadable worktree must never be treated as a clean no-op).
+    """
+    try:
+        _write_worktree_gitexcludes(worktree_path)
+        st = _git(["status", "--porcelain"], worktree_path)
+        if st.returncode != 0 or st.stdout.strip():
+            return False
+        wt = _git(["rev-parse", "HEAD"], worktree_path)
+        base = _git(["rev-parse", "HEAD"], repo_root)
+        if wt.returncode != 0 or base.returncode != 0:
+            return False
+        return wt.stdout.strip() == base.stdout.strip()
+    except Exception:  # noqa: BLE001 -- fail-closed
+        return False
+
+
+def _remove_attended_branch(repo_root: str, branch: str) -> dict[str, Any]:
+    """Hydra#114: delete an attended branch with ``git branch -d`` (which only
+    succeeds when the branch has no unmerged commits). Never raises."""
+    out: dict[str, Any] = {"deleted": False, "error": None}
+    try:
+        r = _git(["branch", "-d", branch], repo_root)
+        if r.returncode == 0:
+            out["deleted"] = True
+        else:
+            out["error"] = ((r.stderr or r.stdout or "").strip()
+                            or f"git branch -d exit {r.returncode}")[:300]
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"branch_delete_exception: {e!r}"[:300]
+    return out
+
+
 def _merge_branch_back(repo_root: str, branch: str) -> dict[str, Any]:
     """W2-4: merge a ``preserved_branch`` into the repo's checked-out branch
     WITHOUT a live worktree.
@@ -2401,6 +2439,8 @@ def begin_stage(
     # it resolved for this task, or None when no better signal exists — this
     # falls through to the documented code_style DEFAULT via `_pp_gate_type`.
     gate_type: str | None = None,
+    # Hydra#114: task is expected to legitimately produce no repo changes.
+    expects_no_changes: bool = False,
 ) -> dict[str, Any]:
     """Open an attended code stage and pause for the first host action (the
     ``engineer`` generation). ``run_id`` must already exist (the caller runs
@@ -2492,6 +2532,8 @@ def begin_stage(
         # round-trip, possibly a fresh process) uses the SAME gate_type this
         # stage opened with instead of re-deriving it.
         "gate_type": gate_type,
+        # Hydra#114: persisted for the later finalize step.
+        "expects_no_changes": bool(expects_no_changes),
         "state": "await_generate",
         "pre_dirty": sorted(_worktree_dirty_set(work_path)),
         # Hydra#71: base commit for THIS generate attempt's commit-aware
@@ -4080,29 +4122,90 @@ def _finalize(dispatcher: Dispatcher, cursor: dict[str, Any], *,
     repo_root = cursor.get("repo_root")
     branch = cursor.get("branch")
     if worktree_path and repo_root and branch:
-        if passed and not workflow_terminal:
+        # Hydra#114: a stage declared ``expects_no_changes`` is a legitimate
+        # no-op only while its worktree is genuinely empty.
+        expects_empty = bool(cursor.get("expects_no_changes"))
+        wt_empty = False
+        if passed and not workflow_terminal and expects_empty:
+            wt_empty = _worktree_diff_empty(repo_root, worktree_path)
+        teardown_done = False
+        if expects_empty and wt_empty and passed and not workflow_terminal:
+            # (a) expected-empty stage: complete without a merge; tear down
+            # the worktree and branch. Cleanup NEVER downgrades ``passed``.
+            cursor["merge"] = {"merged": False, "sha": None, "error": None,
+                               "reason": "no_changes_expected"}
+            td: dict[str, Any] = {"worktree_removed": False,
+                                  "branch_deleted": False, "error": None}
+            errs: list[str] = []
+            try:
+                rw = _remove_worktree(repo_root, worktree_path)
+                td["worktree_removed"] = bool(rw.get("removed"))
+                if rw.get("error"):
+                    errs.append(f"worktree: {rw.get('error')}")
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"worktree: {e!r}")
+            try:
+                rb = _remove_attended_branch(repo_root, branch)
+                td["branch_deleted"] = bool(rb.get("deleted"))
+                if rb.get("error"):
+                    errs.append(f"branch: {rb.get('error')}")
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"branch: {e!r}")
+            if errs:
+                td["error"] = "; ".join(errs)[:500]
+            cursor["teardown"] = td
+            if not (td["worktree_removed"] and td["branch_deleted"]):
+                _trace(cursor, "attended.teardown_incomplete",
+                       {**td, "branch": branch, "run_id": run_id})
+            teardown_done = True
+        elif passed and not workflow_terminal and expects_empty:
+            # (b) expected-empty stage that produced changes: never merge.
+            passed = False
+            cursor["outcome"] = "unexpected_changes"
+            cursor["merge"] = {"merged": False, "sha": None, "error": None,
+                               "reason": "unexpected_changes"}
+            cursor["error"] = (cursor.get("error") or "") + \
+                " expects_no_changes stage produced changes; not merged"
+            _preserve_non_complete_work(
+                cursor, worktree_path, branch, run_id, final_status="surfaced")
+            _preserve_worktree_evidence(cursor, worktree_path, run_id)
+        elif passed and not workflow_terminal:
             # W1.2: ``error`` carries git stderr / exception text; ``merged``,
             # ``sha`` and the error literals compared elsewhere stay verbatim.
             merge = _outbound_fields(
                 _merge_worktree_back(repo_root, worktree_path, branch),
                 ("error",), kind="engineer")
-            cursor["merge"] = merge
-            if not merge.get("merged"):
-                # Merge failed — surface the run so the operator knows code
-                # did not land, and pass that truth to finalize_run below.
-                # NEW: downgrade cursor['outcome'] so step_result / summary
-                # report 'pass_unlanded' rather than 'pass' on a surfaced run.
+            if merge.get("error") == "no_changes_to_merge":
+                # (c) Hydra#114: unflagged empty diff -- not a merge failure.
+                merge = {"merged": False, "sha": None, "error": None,
+                         "reason": "empty_diff"}
+                cursor["merge"] = merge
                 passed = False
-                cursor["outcome"] = "pass_unlanded"
+                cursor["outcome"] = "empty_diff"
                 cursor["error"] = (cursor.get("error") or "") + \
-                    f" merge-back failed: {merge.get('error')}"
-                # MU12: _merge_worktree_back already committed any uncommitted
-                # work to the branch before attempting the merge — advertise the
-                # branch so the operator can pick it up without a new commit.
+                    " empty diff: nothing to land"
                 cursor["preserved_branch"] = branch
                 _trace(cursor, "attended.preserved",
                        {"branch": branch, "run_id": run_id,
                         "via": "merge_helper_commit"})
+            else:
+                cursor["merge"] = merge
+                if not merge.get("merged"):
+                    # Merge failed — surface the run so the operator knows code
+                    # did not land, and pass that truth to finalize_run below.
+                    # NEW: downgrade cursor['outcome'] so step_result / summary
+                    # report 'pass_unlanded' rather than 'pass' on a surfaced run.
+                    passed = False
+                    cursor["outcome"] = "pass_unlanded"
+                    cursor["error"] = (cursor.get("error") or "") + \
+                        f" merge-back failed: {merge.get('error')}"
+                    # MU12: _merge_worktree_back already committed any uncommitted
+                    # work to the branch before attempting the merge — advertise the
+                    # branch so the operator can pick it up without a new commit.
+                    cursor["preserved_branch"] = branch
+                    _trace(cursor, "attended.preserved",
+                           {"branch": branch, "run_id": run_id,
+                            "via": "merge_helper_commit"})
         else:
             # Round 6 gap fix: a workflow-terminal finalize is refused the
             # merge unconditionally, even though this attempt/verdict itself
@@ -4130,7 +4233,8 @@ def _finalize(dispatcher: Dispatcher, cursor: dict[str, Any], *,
             # them out before the worktree directory is deleted below, or
             # this generate/judge/smoke-fail's only on-disk evidence is lost.
             _preserve_worktree_evidence(cursor, worktree_path, run_id)
-        _remove_worktree(repo_root, worktree_path)
+        if not teardown_done:
+            _remove_worktree(repo_root, worktree_path)
 
     # F30: build summary_md that embeds any error/abort reason.
     if gen_failed:

@@ -230,6 +230,8 @@ class DevTask(HydraEnvelope):
     # None = engineering squad.yaml default / auto-detect in `_via_mcp`.
     pp_team: Optional[str] = None
     pp_profile: Optional[str] = None
+    # Hydra#114: the task is expected to legitimately produce no repo changes.
+    expects_no_changes: bool = False
 
 
 # ---------- garland squad ----------
@@ -333,6 +335,10 @@ def _heads_empty(value: list[str]) -> bool:
     return not value
 
 
+def _flag_false(value: bool) -> bool:
+    return not value
+
+
 class PlanStep(BaseModel):
     """One decomposed unit of work inside a `Plan`.
 
@@ -354,6 +360,11 @@ class PlanStep(BaseModel):
     estimated_budget_usd: Optional[float] = Field(default=None, allow_inf_nan=False)
     taxonomy_section: Optional[str] = None
     rationale: Optional[str] = None
+    # Hydra#114: step is expected to legitimately produce no repo changes.
+    # Hidden from dumps while False (like `heads`) so a plan that never sets
+    # it dumps byte-identically (tests/test_w2_3_planstep_heads.py pins this).
+    # Declared BEFORE `heads`, which must stay the last declared field.
+    expects_no_changes: bool = Field(default=False, exclude_if=_flag_false)
     heads: list[str] = Field(default_factory=list, exclude_if=_heads_empty)
 
     @field_validator("envelope_type")
