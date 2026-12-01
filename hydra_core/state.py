@@ -221,6 +221,11 @@ class TaskState(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     plan_step_id: Optional[str] = None
     plan_revision: int = 0
+    # Hydra#114: the task is expected to legitimately produce no repo changes
+    # (carried from PlanStep/DevTask; finalize behaviour keyed on it later).
+    # Hidden from dumps while False so unflagged task dumps stay byte-identical
+    # (tests/test_w2_3_planstep_heads.py pins the materialised-task dump).
+    expects_no_changes: bool = Field(default=False, exclude_if=lambda v: not v)
     # P5c: `--modify-plan` seeds a fresh "planning" task carrying the
     # operator's revision critique instead of a plan STEP -- this task has
     # no `plan_step_id`. `plan_critique` is the critique's full, untruncated

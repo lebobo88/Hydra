@@ -2401,6 +2401,8 @@ def begin_stage(
     # it resolved for this task, or None when no better signal exists — this
     # falls through to the documented code_style DEFAULT via `_pp_gate_type`.
     gate_type: str | None = None,
+    # Hydra#114: task is expected to legitimately produce no repo changes.
+    expects_no_changes: bool = False,
 ) -> dict[str, Any]:
     """Open an attended code stage and pause for the first host action (the
     ``engineer`` generation). ``run_id`` must already exist (the caller runs
@@ -2492,6 +2494,8 @@ def begin_stage(
         # round-trip, possibly a fresh process) uses the SAME gate_type this
         # stage opened with instead of re-deriving it.
         "gate_type": gate_type,
+        # Hydra#114: persisted for the later finalize step.
+        "expects_no_changes": bool(expects_no_changes),
         "state": "await_generate",
         "pre_dirty": sorted(_worktree_dirty_set(work_path)),
         # Hydra#71: base commit for THIS generate attempt's commit-aware

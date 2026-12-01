@@ -5214,7 +5214,9 @@ def _cmd_attended_step(args) -> int:
                 hydra_context_block=_hydra_context_block,
                 # B9: real gate_type derived from the task's triggering
                 # envelope, not a hardcoded literal.
-                gate_type=_attended_task_gate_type(task, state))
+                gate_type=_attended_task_gate_type(task, state),
+                # Hydra#114: plumb the task's no-changes expectation.
+                expects_no_changes=bool(getattr(task, 'expects_no_changes', False)))
 
             # W1.2 step B: engineer actions are never altered (host_bridge
             # already redacted them at build time) -- the seam only writes
