@@ -1,0 +1,14 @@
+{
+  "_expect": "unbound",
+  "_provenance": "synthetic",
+  "agent_type": "hydra:hydra",
+  "cwd": ".",
+  "hook_event_name": "PreToolUse",
+  "mcp_server": {"name": "hydra_gateway_", "source": "user"},
+  "permission_mode": "default",
+  "session_id": "sess-0001",
+  "tool_input": {"query": "status", "limit": 3},
+  "tool_name": "mcp__hydra_gateway___x",
+  "tool_use_id": "toolu_0001",
+  "transcript_path": "transcript.jsonl"
+}

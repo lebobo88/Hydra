@@ -71,6 +71,8 @@ POST_LOG = 'python "${CLAUDE_PLUGIN_ROOT}/hooks/iolaus_log.py"'
 POST_HYDRA = 'python "${CLAUDE_PLUGIN_ROOT}/hooks/hydra_hook.py" post'
 POST_ECHO = "echo postcheck"
 
+# W3.2 / OD5: the gateway identity-stamping PreToolUse entry.
+M_GW_STAMP = "^mcp__hydra_gateway__.+$"
 M_MEM = "^mcp__(hydra_gateway__)?hydra_memory__.+$"
 M_ES = "^mcp__(hydra_gateway__)?executive_suite__.+$"
 M_RLM = "^mcp__(hydra_gateway__)?rlm_creative__.+$"
@@ -146,7 +148,8 @@ def test_every_mcp_matcher_fires_on_gateway_and_direct():
         if "mcp__" in g.get("matcher", "")
     ]
     matchers = {m for _, m in selected}
-    assert matchers == {M_MEM, M_ES, M_RLM, M_SENATE, M_POST_MEM, M_POST_OUT}, matchers
+    # W3.2 / OD5: M_GW_STAMP added to the expected set.
+    assert matchers == {M_GW_STAMP, M_MEM, M_ES, M_RLM, M_SENATE, M_POST_MEM, M_POST_OUT}, matchers
     servers = ("hydra_memory", "executive_suite", "rlm_creative", "senate")
     for ev, matcher in selected:
         assert any(hook_fires(matcher, n) for n in GATEWAY_NAMES), (
@@ -186,6 +189,13 @@ def test_hydra_hook_wired_for_pre_and_post_on_agent():
         ]
         assert groups, f"no hydra_hook.py group in {ev}"
         for g in groups:
+            if g.get("matcher") == M_GW_STAMP:
+                # W3.2 / OD5: the gateway stamping group is gateway-only by
+                # design; it must not fire on Agent or TaskCreate.
+                assert ev == "PreToolUse", ev
+                assert not hook_fires(g["matcher"], "Agent")
+                assert not hook_fires(g["matcher"], "TaskCreate")
+                continue
             assert hook_fires(g["matcher"], "Agent"), (
                 f"{ev} hydra_hook matcher {g['matcher']!r} does not fire on Agent"
             )
@@ -219,22 +229,24 @@ _CONTROL = [
 @pytest.mark.parametrize("tool", _CONTROL)
 def test_gateway_routing_table_control_verbs(tool):
     assert tool in GATEWAY_NAMES
-    assert _commands("PreToolUse", tool) == []
+    # W3.2 / OD5: exactly the stamping hook, no other PreToolUse command.
+    assert _commands("PreToolUse", tool) == [PRE_HYDRA]
     assert _commands("PostToolUse", tool) == []
 
 
 @pytest.mark.parametrize(
     "tool,pre,post",
     [
-        (_gw("hydra_memory", "hydra-mem.write_episodic"), [PRE_DOCTOR], [POST_ECHO]),
-        (_gw("hydra_memory", "hydra-mem.semantic_search"), [PRE_DOCTOR], []),
-        (_gw("executive_suite", "es.output.write"), [PRE_DOCTOR], [POST_ECHO]),
-        (_gw("rlm_creative", "rlm.output.write"), [PRE_DOCTOR], [POST_ECHO]),
-        (_gw("senate", "senate.output.write"), [PRE_DOCTOR], [POST_ECHO]),
+        (_gw("hydra_memory", "hydra-mem.write_episodic"), [PRE_HYDRA, PRE_DOCTOR], [POST_ECHO]),
+        (_gw("hydra_memory", "hydra-mem.semantic_search"), [PRE_HYDRA, PRE_DOCTOR], []),
+        (_gw("executive_suite", "es.output.write"), [PRE_HYDRA, PRE_DOCTOR], [POST_ECHO]),
+        (_gw("rlm_creative", "rlm.output.write"), [PRE_HYDRA, PRE_DOCTOR], [POST_ECHO]),
+        (_gw("senate", "senate.output.write"), [PRE_HYDRA, PRE_DOCTOR], [POST_ECHO]),
         ("Agent", [PRE_CHECK, PRE_HYDRA], [POST_LOG, POST_HYDRA]),
     ],
 )
 def test_gateway_routing_table(tool, pre, post):
+    # W3.2 / OD5: gateway tools carry the stamping hook (PRE_HYDRA) first.
     assert _commands("PreToolUse", tool) == pre, tool
     assert _commands("PostToolUse", tool) == post, tool
 
@@ -275,8 +287,8 @@ def test_unchanged_matchers_byte_identical():
         assert matcher in pre, matcher
         assert pre[matcher] == [{"type": "command", "command": command, "timeout": 10}], matcher
     total = sum(len(g["hooks"]) for groups in hooks.values() for g in groups)
-    assert total == 18
-    assert sum(len(groups) for groups in hooks.values()) == 14
+    assert total == 19  # W3.2 / OD5: 18 + the gateway stamping entry
+    assert sum(len(groups) for groups in hooks.values()) == 15  # W3.2 / OD5: 14 + 1
     assert not any("plugin_" in g.get("matcher", "") for gs in hooks.values() for g in gs)
 
 

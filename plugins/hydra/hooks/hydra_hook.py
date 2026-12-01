@@ -24,10 +24,14 @@ disagrees with what the spawn is about to send.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
+import stat
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -505,6 +509,310 @@ def _handle_post(
 
 
 # --------------------------------------------------------------------------- #
+# Gateway identity stamping (W3.2, Hydra#95)                                 #
+# --------------------------------------------------------------------------- #
+# Minimal hand-mirrored copy of hydra_core.gateway_identity's signing side
+# (canonical JSON, key path/load/ensure, sign, main-agent set). A test pins
+# byte-for-byte parity; the hook must stay stdlib-only.
+
+GATEWAY_TOOL_PREFIX: str = "mcp__hydra_gateway__"
+GATEWAY_SERVER_NAME: str = "hydra_gateway"
+STAMP_FIELD: str = "_hydra_ctx"
+IDENTITY_MODE_ENV: str = "HYDRA_GATEWAY_IDENTITY_MODE"
+KEY_PATH_ENV: str = "HYDRA_GATEWAY_IDENTITY_KEY_PATH"
+MCP_SOURCES_ENV: str = "HYDRA_GATEWAY_MCP_SOURCES"
+_DEFAULT_MCP_SOURCES: frozenset[str] = frozenset({"user", "local"})
+_KEY_FILENAME = "gateway_identity.key"
+_KEY_SIZE = 32
+_STAMP_VERSION = 1
+_REPARSE_POINT = 0x400
+_FALLBACK_MAIN_AGENTS: frozenset[str] = frozenset({"hydra-plaza"})
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False)
+
+
+def _args_digest(clean_args: Any) -> str:
+    return hashlib.sha256(_canonical_json(clean_args).encode("utf-8")).hexdigest()
+
+
+def _key_path(environ: Any) -> Path:
+    explicit = environ.get(KEY_PATH_ENV)
+    if explicit:
+        return Path(explicit)
+    home = environ.get("HYDRA_HOME")
+    if home:
+        return Path(home) / _KEY_FILENAME
+    return Path.home() / ".hydra" / _KEY_FILENAME
+
+
+def _read_raw_key(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _KEY_SIZE:
+            b = os.read(fd, _KEY_SIZE + 1 - total)
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _ensure_key(path: Path) -> bytes:
+    """Create the 32-byte key atomically if absent; return the winning key."""
+    final = Path(path)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    if not os.path.lexists(final):
+        tmp = final.with_name(f".{final.name}.{secrets.token_hex(6)}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(str(tmp), flags, 0o600)
+        try:
+            try:
+                os.write(fd, secrets.token_bytes(_KEY_SIZE))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                if os.name == "nt":
+                    os.rename(str(tmp), str(final))
+                else:
+                    os.link(str(tmp), str(final))
+            except FileExistsError:
+                pass
+        finally:
+            try:
+                os.remove(str(tmp))
+            except FileNotFoundError:
+                pass
+    material = _read_raw_key(final)
+    if len(material) != _KEY_SIZE:
+        raise ValueError("key_invalid")
+    return material
+
+
+def _load_key(path: Path) -> tuple[bytes | None, str | None]:
+    """``(key, None)`` or ``(None, problem)``; never carries key material in
+    the problem string."""
+    p = Path(path)
+    try:
+        st = os.lstat(str(p))
+    except FileNotFoundError:
+        return None, "no_key"
+    except OSError:
+        return None, "key_insecure"
+    try:
+        if stat.S_ISLNK(st.st_mode):
+            return None, "key_insecure"
+        if getattr(st, "st_file_attributes", 0) & _REPARSE_POINT:
+            return None, "key_insecure"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "key_insecure"
+        if os.name != "nt":
+            euid = os.geteuid() if hasattr(os, "geteuid") else st.st_uid
+            if (st.st_mode & 0o077) or st.st_uid != euid:
+                return None, "key_insecure"
+        if st.st_size != _KEY_SIZE:
+            return None, "key_invalid"
+        material = _read_raw_key(p)
+    except FileNotFoundError:
+        return None, "no_key"
+    except OSError:
+        return None, "key_insecure"
+    if len(material) != _KEY_SIZE:
+        return None, "key_invalid"
+    return material, None
+
+
+def _sign(key: bytes, *, caller: str, ticket_id: str | None,
+          agent_type: str | None, agent_id: str | None, child_session: bool,
+          tool: str, clean_args: Any, iat: int, nonce: str) -> dict[str, Any]:
+    stamp: dict[str, Any] = {
+        "v": _STAMP_VERSION,
+        "caller": caller,
+        "ticket_id": ticket_id,
+        "agent_type": agent_type,
+        "agent_id": agent_id,
+        "child_session": child_session,
+        "tool": tool,
+        "args_sha256": _args_digest(clean_args),
+        "iat": iat,
+        "nonce": nonce,
+    }
+    body = {k: stamp[k] for k in ("v", "caller", "ticket_id", "agent_type",
+                                  "child_session", "tool", "args_sha256",
+                                  "iat", "nonce")}
+    stamp["sig"] = hmac.new(key, _canonical_json(body).encode("utf-8"),
+                            hashlib.sha256).hexdigest()
+    return stamp
+
+
+def _main_agent_types(settings_path: Path | str | None = None) -> set[str]:
+    if settings_path is None:
+        settings_path = Path(__file__).resolve().parents[1] / "settings.json"
+    try:
+        data = json.loads(Path(settings_path).read_text(encoding="utf-8"))
+        agent = data.get("agent") if isinstance(data, dict) else None
+        if not isinstance(agent, str) or not agent:
+            return set(_FALLBACK_MAIN_AGENTS)
+        return {normalize(agent), normalize("hydra:hydra-plaza")}
+    except Exception:
+        return set(_FALLBACK_MAIN_AGENTS)
+
+
+def _mcp_sources(environ: Any) -> set[str]:
+    raw = environ.get(MCP_SOURCES_ENV)
+    if raw is None:
+        return set(_DEFAULT_MCP_SOURCES)
+    return {item.strip() for item in str(raw).split(",") if item.strip()}
+
+
+def _append_jsonl_strict(root: Path, filename: str, obj: dict[str, Any]) -> None:
+    """Like ``_append_jsonl`` but raises on any failure or confinement refusal
+    (a stamp-branch audit write failure is an internal error)."""
+    text = json.dumps(obj, ensure_ascii=False) + "\n"
+    root_real = os.path.normcase(os.path.realpath(str(root)))
+    hydra_dir = root / ".hydra"
+    pre = os.path.normcase(os.path.realpath(str(hydra_dir)))
+    if pre == root_real or os.path.commonpath([root_real, pre]) != root_real:
+        raise OSError("audit dir escapes project root")
+    os.makedirs(str(hydra_dir), exist_ok=True)
+    target = hydra_dir / filename
+    target_real = os.path.normcase(os.path.realpath(str(target)))
+    if target_real == pre or os.path.commonpath([pre, target_real]) != pre:
+        raise OSError("audit file escapes .hydra")
+    with open(str(target), "a", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _classify_gateway_call(
+    payload: dict[str, Any], environ: Any, root: Path | None, now: datetime,
+) -> tuple[str, str | None, dict[str, Any]]:
+    """Returns ``(decision, reason, claims)``; decision is ``orchestrator``,
+    ``subagent`` or ``unbound``."""
+    server = payload.get("mcp_server")
+    if (not isinstance(server, dict) or not isinstance(server.get("name"), str)
+            or not server.get("name")):
+        return "unbound", "no_mcp_server", {}
+    if server.get("name") != GATEWAY_SERVER_NAME:
+        return "unbound", "mcp_server_name", {}
+    source = server.get("source")
+    if not isinstance(source, str) or source not in _mcp_sources(environ):
+        return "unbound", "mcp_server_source", {}
+
+    raw_id = payload.get("agent_id")
+    raw_type = payload.get("agent_type")
+    agent_id = _safe_str(raw_id)
+    if raw_id is not None and agent_id is None:
+        return "unbound", "unsafe_agent_id", {}
+    agent_type = _safe_str(raw_type)
+    if raw_type is not None and agent_type is None:
+        return "unbound", "unsafe_agent_type", {}
+
+    if agent_id is None:
+        if agent_type is None or normalize(agent_type) in _main_agent_types():
+            return "orchestrator", None, {
+                "ticket_id": None, "agent_type": agent_type, "agent_id": None}
+        return "unbound", "unknown_agent_type", {}
+
+    if agent_type is None:
+        return "unbound", "unsafe_agent_type", {}
+    if root is None:
+        return "unbound", "no_project_dir", {}
+    decision, _reason, ticket, live = resolve_ticket(root, agent_type, now)
+    if decision != "found" or ticket is None:
+        return "unbound", "no_ticket", {}
+    if live != 1:
+        return "unbound", "ambiguous_candidates", {}
+    return "subagent", None, {
+        "ticket_id": ticket["ticket_id"], "agent_type": agent_type,
+        "agent_id": agent_id}
+
+
+def _handle_gateway_pre(
+    payload: dict[str, Any], tool_name: str, environ: Any,
+) -> int:
+    """Stamp (or strip) ``_hydra_ctx`` on a ``mcp__hydra_gateway__*`` call.
+    Any exception -> stderr note + exit 2 (the hooks.json entry is
+    ``onFailure: block``). Never prints key material."""
+    try:
+        raw_input = payload.get("tool_input")
+        if raw_input is None:
+            raw_input = {}
+        if not isinstance(raw_input, dict):
+            return 0
+        clean = {k: v for k, v in raw_input.items() if k != STAMP_FIELD}
+        had_stamp = STAMP_FIELD in raw_input
+
+        def emit(updated: dict[str, Any]) -> None:
+            out = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                          "updatedInput": updated}}
+            sys.stdout.write(json.dumps(out))
+
+        if str(environ.get(IDENTITY_MODE_ENV, "")).strip().lower() == "off":
+            if had_stamp:
+                emit(clean)
+            return 0
+
+        root_raw = environ.get("CLAUDE_PROJECT_DIR")
+        root = Path(root_raw) if root_raw else None
+        if root is not None:
+            _maybe_record_shapes(root, "pre", payload, environ)
+
+        now = datetime.now(timezone.utc)
+        decision, reason, claims = _classify_gateway_call(payload, environ, root, now)
+        child_session = "CLAUDE_CODE_CHILD_SESSION" in environ
+
+        stamp: dict[str, Any] | None = None
+        if decision != "unbound":
+            key, problem = _load_key(_key_path(environ))
+            if key is None and problem == "no_key":
+                _ensure_key(_key_path(environ))
+                key, problem = _load_key(_key_path(environ))
+            if key is None:
+                raise RuntimeError(problem or "no_key")
+            stamp = _sign(
+                key, caller=decision, ticket_id=claims["ticket_id"],
+                agent_type=claims["agent_type"], agent_id=claims["agent_id"],
+                child_session=child_session, tool=tool_name, clean_args=clean,
+                iat=int(time.time()), nonce=secrets.token_hex(16))
+
+        if root is not None:
+            server = payload.get("mcp_server")
+            line: dict[str, Any] = {
+                "event": "gateway_stamp",
+                "decision": decision,
+                "child_session": child_session,
+                "mcp_source": (_safe_str(server.get("source"))
+                               if isinstance(server, dict) else None),
+            }
+            if decision == "unbound":
+                line["reason"] = reason
+            _append_jsonl_strict(root, "hydra_hook.audit.jsonl", line)
+
+        if stamp is not None:
+            updated = dict(raw_input)
+            updated[STAMP_FIELD] = stamp
+            emit(updated)
+        elif had_stamp:
+            emit(clean)
+        return 0
+    except Exception as exc:
+        try:
+            sys.stderr.write(
+                f"hydra_hook: gateway stamp failed: {type(exc).__name__}\n")
+        except Exception:
+            pass
+        return 2
+
+
+# --------------------------------------------------------------------------- #
 # Entry point                                                                #
 # --------------------------------------------------------------------------- #
 
@@ -552,12 +860,16 @@ def main(
         if mode not in ("pre", "post"):
             return 0
 
+        tool_name = payload.get("tool_name")
+        if (mode == "pre" and isinstance(tool_name, str)
+                and tool_name.startswith(GATEWAY_TOOL_PREFIX)):
+            return _handle_gateway_pre(payload, tool_name, environ)
+
         root_raw = environ.get("CLAUDE_PROJECT_DIR")
         if not root_raw:
             return 0
         root = Path(root_raw)
 
-        tool_name = payload.get("tool_name")
         if tool_name is not None and tool_name != "Agent":
             return 0
 

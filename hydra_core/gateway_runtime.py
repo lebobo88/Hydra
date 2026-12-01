@@ -8,7 +8,8 @@
 Every refusal/deny uses ONE shape built by :func:`refusal`:
 ``{"ok": False, "error": {"code", "server", "tool", "reason"}}`` with code one
 of ``gateway.catalog_refused``, ``gateway.rbac_denied``,
-``gateway.venom_refused``, ``gateway.no_daemons``.
+``gateway.venom_refused``, ``gateway.no_daemons``, ``gateway.identity_denied``
+(the last also carries ``error.message``).
 
 Backend outcome classification: a backend dict is a FAILURE when it has
 ``status == "failed"``, or ``ok is False``, or an ``error`` key with no
@@ -32,17 +33,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
-from hydra_core import boundary, telemetry
+from hydra_core import boundary, gateway_baseline, telemetry
 
 CATALOG_REFUSED = "gateway.catalog_refused"
 RBAC_DENIED = "gateway.rbac_denied"
 VENOM_REFUSED = "gateway.venom_refused"
 NO_DAEMONS = "gateway.no_daemons"
+IDENTITY_DENIED = "gateway.identity_denied"
 
 EVENT_ALLOW = "gateway.call.allow"
 EVENT_DENY = "gateway.call.deny"
 EVENT_REFUSE = "gateway.call.refuse"
 EVENT_ERROR = "gateway.call.error"
+EVENT_WOULD_DENY = "gateway.identity.would_deny"
 
 BackendFn = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -60,12 +63,55 @@ class GatewayCallContext:
     call_mcp: Callable[..., dict[str, Any]] | None = None
     project_root: Path = field(default_factory=lambda: Path("."))
     workflow_id: str = "gateway"
+    # W3.2 (Hydra#95): 'shadow' reports an RBAC deny as gateway.identity.would_deny
+    # and continues; 'enforce' (default) denies as before.
+    rbac_mode: str = "enforce"
+    # W3.2 step 5: set by the gateway in enforce mode to the denial reason
+    # (e.g. 'missing', 'bad_signature', 'no_squad'); governed_call refuses
+    # before the catalog stage when it is set.
+    identity_denial: str | None = None
 
 
 def refusal(code: str, server: str, tool: str, reason: str) -> dict[str, Any]:
     """The one shared refusal/deny shape."""
     return {"ok": False,
             "error": {"code": code, "server": server, "tool": tool, "reason": reason}}
+
+
+#: Ticket-level mismatch reasons (the stamp verified; the ticket did not bind).
+TICKET_LEVEL_REASONS: frozenset[str] = frozenset({
+    "unknown_ticket", "bad_ticket_id", "expired", "agent_mismatch", "no_squad",
+    "unknown_squad", "invalid_ticket", "ambiguous_candidates",
+    "orchestrator_agent_type",
+})
+
+
+def identity_denial_message(reason: str) -> str:
+    """D6 message for a denial reason."""
+    if reason in TICKET_LEVEL_REASONS:
+        return f"identity not bound: {reason}"
+    return ("no valid identity stamp: the Hydra stamping hook is not active "
+            f"(reason: {reason})")
+
+
+def identity_refusal(server: str, tool: str, reason: str, message: str,
+                     ctx: "GatewayCallContext | None" = None) -> dict[str, Any]:
+    """Shared refusal shape, code ``gateway.identity_denied``; emits exactly
+    one ``gateway.call.deny`` (fail-soft). ``error.reason`` is the machine
+    reason; ``error.message`` is the D6 text."""
+    out = refusal(IDENTITY_DENIED, server, tool, reason)
+    out["error"]["message"] = message
+    try:
+        if ctx is not None:
+            _emit(ctx, EVENT_DENY, server, tool, code=IDENTITY_DENIED,
+                  reason=reason)
+        else:
+            telemetry.emit(Path("."), "gateway", EVENT_DENY,
+                           {"server": server, "tool": tool, "squad_id": None,
+                            "code": IDENTITY_DENIED, "reason": reason})
+    except BaseException:  # noqa: BLE001 - fail-soft like _emit
+        pass
+    return out
 
 
 def _is_failure(result: Any) -> bool:
@@ -86,24 +132,48 @@ def _emit(ctx: GatewayCallContext, name: str, server: str, tool: str, **extra: A
         pass
 
 
+def emit_event(ctx: GatewayCallContext, name: str, payload: Mapping[str, Any]) -> None:
+    """One fail-soft identity-event emission attempt with an exact payload."""
+    try:
+        telemetry.emit(ctx.project_root, ctx.workflow_id, name, dict(payload))
+    except BaseException:  # noqa: BLE001 - same fail-soft contract as _emit
+        pass
+
+
 async def governed_call(
     server: str, tool: str, args: dict[str, Any], ctx: GatewayCallContext,
 ) -> dict[str, Any]:
     try:
+        if ctx.identity_denial is not None:
+            return identity_refusal(
+                server, tool, ctx.identity_denial,
+                identity_denial_message(ctx.identity_denial), ctx)
+
         if tool not in ctx.catalog.get(server, ()):
             out = refusal(CATALOG_REFUSED, server, tool,
                           f"tool {tool!r} is not in the catalog for server {server!r}")
             _emit(ctx, EVENT_REFUSE, server, tool, code=CATALOG_REFUSED)
             return out
 
-        reason = boundary.check_tool_rbac(
-            server, tool, ctx.squad_id,
-            packs=ctx.packs, handoffs=ctx.handoffs, strict=False,
-        )
+        # W3.2 step 4: centrally granted baseline (read-only memory + own shim)
+        # skips check_tool_rbac in both rbac_mode values.
+        if ctx.squad_id is not None and gateway_baseline.baseline_allows(
+                ctx.squad_id, server, tool):
+            reason = None
+        else:
+            reason = boundary.check_tool_rbac(
+                server, tool, ctx.squad_id,
+                packs=ctx.packs, handoffs=ctx.handoffs, strict=False,
+            )
         if reason is not None:
-            out = refusal(RBAC_DENIED, server, tool, reason)
-            _emit(ctx, EVENT_DENY, server, tool, code=RBAC_DENIED)
-            return out
+            if ctx.rbac_mode == "shadow":
+                emit_event(ctx, EVENT_WOULD_DENY, {
+                    "server": server, "tool": tool,
+                    "squad_id": ctx.squad_id, "reason": reason})
+            else:
+                out = refusal(RBAC_DENIED, server, tool, reason)
+                _emit(ctx, EVENT_DENY, server, tool, code=RBAC_DENIED)
+                return out
 
         rejection = boundary.venom_gate(
             server=server, tool=tool, args=args, call_mcp=ctx.call_mcp,

@@ -1,0 +1,14 @@
+{
+  "_expect": "not_gateway",
+  "_provenance": "synthetic",
+  "agent_id": "agent-a1b2c3",
+  "agent_type": "rlm-creative:calliope",
+  "cwd": ".",
+  "hook_event_name": "PreToolUse",
+  "permission_mode": "default",
+  "session_id": "sess-0001",
+  "tool_input": {"description": "d", "prompt": "p", "subagent_type": "engineer"},
+  "tool_name": "Agent",
+  "tool_use_id": "toolu_0001",
+  "transcript_path": "transcript.jsonl"
+}
