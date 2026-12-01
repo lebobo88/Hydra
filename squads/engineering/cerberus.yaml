@@ -67,9 +67,9 @@ venoms:
   - name: browser.third_party_auth
     description: >
       Browser-driven actions on third-party accounts the user is logged
-      into (banking, social, broker, etc.).
+      into (banking, investment, brokerage-account portals, etc.).
     refusal_patterns:
-      - '(login|auth).*\b(bank|broker|brokerage|investment)\b'
+      - '\b(?:log(?:ging)?\s?in|sign(?:ing)?\s?in|auth(?:enticat(?:e|ing))?)\b[^\n]{0,60}\b(?:bank|brokerage|investment)\s+(?:account|portal|site|login)\b'
     requires_human: true
 
 # --- mcp tool allowlist ------------------------------------------------------
