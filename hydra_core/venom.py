@@ -297,7 +297,7 @@ _RUNTIME_VENOM_SIGNATURES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email.autonomous",
      re.compile(r"\bsendmail\b|smtp[^\n]*send|sendgrid[^\n]*send|ses[^\n]*send_email", re.I)),
     ("browser.third_party_auth",
-     re.compile(r"(login|auth)[^\n]*\b(bank|broker|brokerage|investment)\b", re.I)),
+     re.compile(r"\b(?:log(?:ging)?\s?in|sign(?:ing)?\s?in|auth(?:enticat(?:e|ing))?)\b[^\n]{0,60}\b(?:bank|brokerage|investment)\s+(?:account|portal|site|login)\b", re.I)),
 )
 
 
