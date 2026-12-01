@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# hydra -- bare `hydra` launcher for the Claude Code Bash tool (W3.3, Hydra#96).
+# Resolves the Hydra checkout, picks a Python >= 3.11, and runs hydra_core.cli.
+# Root order: HYDRA_ROOT, then the ../../.. script anchor, then $AIAPP_BASE/Hydra.
+# Reserved first argument: --launcher-root (print the resolved root, exit 0).
+
+_has_cli() { [ -n "$1" ] && [ -f "$1/hydra_core/cli.py" ]; }
+
+ROOT=""
+if _has_cli "${HYDRA_ROOT:-}"; then
+  ROOT="$(cd "$HYDRA_ROOT" && pwd -P)"
+else
+  _anchor="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd -P)"
+  if _has_cli "$_anchor"; then
+    ROOT="$_anchor"
+  elif _has_cli "${AIAPP_BASE:+$AIAPP_BASE/Hydra}"; then
+    ROOT="$(cd "$AIAPP_BASE/Hydra" && pwd -P)"
+  fi
+fi
+
+if [ -z "$ROOT" ]; then
+  echo 'hydra: cannot locate the Hydra checkout; set HYDRA_ROOT' >&2
+  exit 127
+fi
+
+# Native (Windows) path form when running under Git Bash / MSYS.
+ROOT_NATIVE="$ROOT"
+if command -v cygpath >/dev/null 2>&1; then
+  ROOT_NATIVE="$(cygpath -w "$ROOT")"
+  export MSYS_NO_PATHCONV=1
+  export MSYS2_ARG_CONV_EXCL='*'
+fi
+
+if [ "${1:-}" = "--launcher-root" ]; then
+  printf '%s\n' "$ROOT_NATIVE"
+  exit 0
+fi
+
+_PROBE='import sys; sys.exit(0 if sys.version_info[:2] >= (3, 11) else 1)'
+PY=()
+if [ -n "${HYDRA_PYTHON:-}" ]; then
+  PY=("$HYDRA_PYTHON")
+else
+  for _c in python python3; do
+    if command -v "$_c" >/dev/null 2>&1 && "$_c" -c "$_PROBE" >/dev/null 2>&1; then
+      PY=("$_c")
+      break
+    fi
+  done
+  if [ "${#PY[@]}" -eq 0 ] && command -v py >/dev/null 2>&1 && py -3 -c "$_PROBE" >/dev/null 2>&1; then
+    PY=(py -3)
+  fi
+fi
+
+if [ "${#PY[@]}" -eq 0 ]; then
+  echo 'hydra: no Python >= 3.11 found; set HYDRA_PYTHON' >&2
+  exit 127
+fi
+
+SEP=':'
+if command -v cygpath >/dev/null 2>&1; then SEP=';'; fi
+export PYTHONPATH="${ROOT_NATIVE}${PYTHONPATH:+$SEP$PYTHONPATH}"
+
+exec "${PY[@]}" -m hydra_core.cli "$@"
