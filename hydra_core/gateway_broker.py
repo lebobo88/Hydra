@@ -20,7 +20,9 @@ OPENED descriptor is fstat-ed (regular file, owner, no group/other bits) and
 the credentials are read from that same descriptor, so there is no
 check-then-open window.
 
-Residual risk (Windows): no ACL code is added here. Per the approved plan's
+Residual risk (Windows): nt has no dir_fd, so there the chain is checked by
+lstat/reparse-point and the check-to-open window REMAINS (POSIX walks and
+operates by directory descriptors). No ACL code is added here. Per the approved plan's
 non-goals ("Windows ACL manipulation") the endpoint file relies on ``~/.hydra``
 inheriting the user-only profile ACL; this is an accepted, documented risk. See
 the "Residual risk" section of ``docs/design/w3-3-tool-cli-broker.md``.
@@ -306,15 +308,31 @@ def broker_dir(environ: Mapping[str, str]) -> Path:
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
+# Descriptor-relative traversal needs dir_fd support plus O_DIRECTORY/O_NOFOLLOW
+# (POSIX). On nt there is no dir_fd: the lstat/reparse-point walk is used and the
+# check-to-open window REMAINS there (documented residual risk).
+_DIRFD = (os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
+          and hasattr(os, "O_NOFOLLOW"))
+_DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+              | getattr(os, "O_CLOEXEC", 0))
+
+
 def _one_dir_problem(p: Path) -> str | None:
-    """Reason string naming ``p`` if it is not a plain, trusted directory."""
+    """lstat-based check of ``p`` (nt / no-dir_fd path); None if absent."""
     try:
         st = os.lstat(p)
     except FileNotFoundError:
         return None  # creation walks the missing tail itself
     except OSError:
         return f"{DIR_INSECURE}: cannot stat {p}"
-    if stat.S_ISLNK(st.st_mode) or os.path.islink(p):
+    if os.path.islink(p):
+        return f"{DIR_INSECURE}: symlink in directory chain at {p}"
+    return _stat_problem(st, p)
+
+
+def _stat_problem(st: os.stat_result, p: Path) -> str | None:
+    """Reason string naming ``p`` if its stat is not a plain, trusted directory."""
+    if stat.S_ISLNK(st.st_mode):
         return f"{DIR_INSECURE}: symlink in directory chain at {p}"
     if os.name == "nt" and getattr(st, "st_file_attributes", 0) & _REPARSE:
         return f"{DIR_INSECURE}: junction/reparse point in directory chain at {p}"
@@ -339,73 +357,151 @@ def _chain_dirs(home: Path, bdir: Path) -> list[Path] | None:
     return out
 
 
-def _dir_chain_problem(home: Path, broker_dir: Path) -> str | None:
+def _walk_chain_path(chain: list[Path], create: bool) -> str | None:
+    """nt / no-dir_fd walk: pathname lstat checks (check-to-open window remains)."""
+    for p in chain[:-1] if create else chain:  # vet before creating beneath
+        problem = _one_dir_problem(p)
+        if problem:
+            return problem
+    if not create:
+        return None
+    chain[0].parent.mkdir(parents=True, exist_ok=True)
+    for p in chain:
+        if not os.path.lexists(p):
+            os.mkdir(p, 0o700)
+    if os.name == "posix":
+        st = os.lstat(chain[-1])
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+            os.chmod(chain[-1], 0o700)
+    return next(filter(None, map(_one_dir_problem, chain)), None)
+
+
+def _walk_chain_fd(chain: list[Path], create: bool) -> tuple[str | None, int | None]:
+    """POSIX walk by directory descriptors; returns ``(problem, broker_dir_fd)``.
+
+    Each component is opened relative to its parent's fd with O_NOFOLLOW|O_DIRECTORY
+    and validated by fstat of that fd, so nothing can be swapped between the check
+    and the use. A missing component yields ``(None, None)`` unless ``create``.
+    """
+    fd: int | None = None
+    try:
+        for i, p in enumerate(chain):
+            last = i == len(chain) - 1
+            try:
+                if fd is None:
+                    if create and not os.path.lexists(p):
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        with contextlib.suppress(FileExistsError):
+                            os.mkdir(p, 0o700)
+                    nfd = os.open(p, _DIR_FLAGS)
+                else:
+                    if create:
+                        with contextlib.suppress(FileExistsError):
+                            os.mkdir(p.name, 0o700, dir_fd=fd)
+                    nfd = os.open(p.name, _DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                return None, None
+            except OSError as exc:  # ELOOP / ENOTDIR: symlink or non-directory
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return (f"{DIR_INSECURE}: symlink or non-directory in directory "
+                            f"chain at {p}"), None
+                return f"{DIR_INSECURE}: cannot open {p}", None
+            old, fd = fd, nfd
+            if old is not None:
+                os.close(old)
+            st = os.fstat(fd)
+            if last and create and stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                os.fchmod(fd, 0o700)  # normalise the broker dir mode, then vet it
+                st = os.fstat(fd)
+            problem = _stat_problem(st, p)
+            if problem:
+                return problem, None
+        held, fd = fd, None
+        return None, held
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _dir_chain_problem(home: Path, broker_dir: Path, *, create: bool = False,
+                       held: list[int] | None = None) -> str | None:
     """Walk ``home`` -> ``broker_dir``; return a reason naming the offending dir, or None.
 
     No directory in the chain may be a symlink or (nt) junction/reparse point. On
     POSIX each must be owned by the current user or root and not be group/other
     writable unless sticky. On nt the user-only ACL is inherited from the profile
     (accepted residual risk), so only link/junction checks apply.
+
+    Where descriptors are supported the walk is descriptor-relative and, when
+    ``held`` is given and the chain is secure, the open broker-dir fd is appended
+    to it; the caller closes it and performs every later operation relative to it.
+    ``create`` makes the missing components (0o700).
     """
     chain = _chain_dirs(Path(home), Path(broker_dir))
     if chain is None:
         return f"{DIR_INSECURE}: {broker_dir} is not under {home}"
-    for p in chain:
-        problem = _one_dir_problem(p)
-        if problem:
-            return problem
-    return None
+    if not _DIRFD:
+        return _walk_chain_path(chain, create)
+    problem, fd = _walk_chain_fd(chain, create)
+    if fd is not None:
+        if held is None:
+            os.close(fd)
+        else:
+            held.append(fd)
+    return problem
 
 
-def _prepare_broker_dir(environ: Mapping[str, str]) -> Path:
-    """Create (or accept) the broker dir; refuse any insecure directory chain."""
-    home = hydra_home(environ)
-    d = broker_dir(environ)
-    chain = _chain_dirs(home, d)
-    if chain is None:
-        raise BrokerError("broker directory is not secure")
-    # Existing components (except the broker dir, whose mode is normalised below)
-    # are vetted BEFORE anything is created beneath them.
-    for p in chain[:-1]:
-        if _one_dir_problem(p):
-            raise BrokerError("broker directory is not secure")
-    home.parent.mkdir(parents=True, exist_ok=True)
-    for p in chain:
-        if not os.path.lexists(p):
-            os.mkdir(p, 0o700)
-    if os.name == "posix":
-        st = os.lstat(d)
-        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
-            os.chmod(d, 0o700)
-    if _dir_chain_problem(home, d):
-        raise BrokerError("broker directory is not secure")
-    return d
+@contextlib.contextmanager
+def _secure_broker_dir(environ: Mapping[str, str], *, create: bool = False):
+    """Yield ``(problem, broker_fd)``; ``broker_fd`` is None without dir_fd support."""
+    held: list[int] = []
+    try:
+        problem = _dir_chain_problem(hydra_home(environ), broker_dir(environ),
+                                     create=create, held=held)
+        yield problem, (held[0] if held else None)
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def _ref(d: Path, name: str, bfd: int | None) -> str:
+    """Entry reference: the bare name when relative to ``bfd``, else the full path."""
+    return name if bfd is not None else str(d / name)
 
 
 def write_endpoint(environ: Mapping[str, str], token: str, port: int,
                    instance_id: str, *, pid: int | None = None,
                    started_at: float | None = None) -> Path:
-    """Write ``gw-<pid>-<instance8>.json`` (0o600, O_EXCL, fsync, rename) in a 0o700 dir."""
+    """Write ``gw-<pid>-<instance8>.json`` (0o600, O_EXCL, fsync, rename) in a 0o700 dir.
+
+    With dir_fd support every step is relative to the held broker-dir descriptor.
+    """
     pid = os.getpid() if pid is None else pid
-    d = _prepare_broker_dir(environ)
+    d = broker_dir(environ)
     final = d / f"gw-{pid}-{instance_id[:8]}.json"
-    tmp = d / f".{final.name}.{secrets.token_hex(4)}.tmp"
+    tmp_name = f".{final.name}.{secrets.token_hex(4)}.tmp"
     doc = {"v": PROTOCOL_VERSION, "pid": pid, "host": LOOPBACK_HOST, "port": port,
            "instance_id": instance_id,
            "started_at": time.time() if started_at is None else started_at,
            "token": token}
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(tmp), flags, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(json.dumps(doc, sort_keys=True).encode("utf-8"))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, final)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    with _secure_broker_dir(environ, create=True) as (problem, bfd):
+        if problem or (_DIRFD and bfd is None):
+            raise BrokerError("broker directory is not secure")
+        tmp = _ref(d, tmp_name, bfd)
+        fd = os.open(tmp, flags, 0o600, dir_fd=bfd)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(json.dumps(doc, sort_keys=True).encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            move = os.replace if bfd is None or os.replace in os.supports_dir_fd else os.rename
+            move(tmp, _ref(d, final.name, bfd), src_dir_fd=bfd, dst_dir_fd=bfd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=bfd)
+            raise
     return final
 
 
@@ -414,14 +510,16 @@ def remove_endpoint(path: Path) -> None:
         os.unlink(path)
 
 
-def _read_endpoint_doc(path: Path) -> tuple[Endpoint | None, str | None, int]:
+def _read_endpoint_doc(path: Path, bfd: int | None = None
+                       ) -> tuple[Endpoint | None, str | None, int]:
     """Open first, validate the OPENED descriptor, read only from it.
 
     Returns ``(endpoint, problem, mtime_ns)``.
     """
     flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
              | getattr(os, "O_BINARY", 0))
-    fd = _os_open(str(path), flags)  # O_NONBLOCK: a FIFO must not hang the open
+    # O_NONBLOCK: a FIFO must not hang the open; relative to the held dir fd if any.
+    fd = _os_open(_ref(path.parent, path.name, bfd), flags, dir_fd=bfd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):  # before ANY read of the descriptor
@@ -461,42 +559,41 @@ def read_candidates(environ: Mapping[str, str]) -> list[Candidate]:
     credential to misuse, and a partial write cannot occur (atomic rename).
     """
     d = broker_dir(environ)
-    try:
-        os.lstat(d)
-    except OSError:
-        return []
-    chain_problem = _dir_chain_problem(hydra_home(environ), d)
-    if chain_problem:
-        # Every candidate in an insecure directory chain is untrusted.
-        return [Candidate(d, 0, None, chain_problem)]
-    try:
-        names = [n for n in os.listdir(d) if n.startswith("gw-") and n.endswith(".json")]
-    except OSError:
-        return []
-    out: list[Candidate] = []
-    for name in names:
-        p = d / name
+    with _secure_broker_dir(environ) as (chain_problem, bfd):
+        if chain_problem:
+            # Every candidate in an insecure directory chain is untrusted.
+            return [Candidate(d, 0, None, chain_problem)]
+        if _DIRFD and bfd is None:
+            return []  # broker dir absent
         try:
-            if stat.S_ISLNK(os.lstat(p).st_mode):  # a symlink is never an endpoint
-                out.append(Candidate(p, 0, None, "key_insecure"))
-                continue
+            names = [n for n in os.listdir(d if bfd is None else bfd)
+                     if n.startswith("gw-") and n.endswith(".json")]
         except OSError:
-            continue
-        try:
-            ep, problem, mtime_ns = _read_endpoint_doc(p)
-        except OSError as exc:
-            if getattr(exc, "errno", None) == errno.ELOOP:  # O_NOFOLLOW on a symlink
-                out.append(Candidate(p, 0, None, "key_insecure"))
-            continue
-        if problem:
-            out.append(Candidate(p, mtime_ns, None, problem))
-            continue
-        if ep is None:
-            continue
-        if ep.host != LOOPBACK_HOST:
-            out.append(Candidate(p, mtime_ns, None, "endpoint_not_loopback"))
-            continue
-        out.append(Candidate(p, mtime_ns, ep, None))
+            return []
+        out: list[Candidate] = []
+        for name in names:
+            p = d / name
+            try:
+                if stat.S_ISLNK(os.lstat(_ref(d, name, bfd), dir_fd=bfd).st_mode):
+                    out.append(Candidate(p, 0, None, "key_insecure"))  # never an endpoint
+                    continue
+            except OSError:
+                continue
+            try:
+                ep, problem, mtime_ns = _read_endpoint_doc(p, bfd)
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ELOOP:  # O_NOFOLLOW on a symlink
+                    out.append(Candidate(p, 0, None, "key_insecure"))
+                continue
+            if problem:
+                out.append(Candidate(p, mtime_ns, None, problem))
+                continue
+            if ep is None:
+                continue
+            if ep.host != LOOPBACK_HOST:
+                out.append(Candidate(p, mtime_ns, None, "endpoint_not_loopback"))
+                continue
+            out.append(Candidate(p, mtime_ns, ep, None))
     out.sort(key=lambda c: (c.mtime_ns, c.path.name), reverse=True)
     return out
 

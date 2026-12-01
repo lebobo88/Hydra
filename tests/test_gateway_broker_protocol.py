@@ -421,7 +421,7 @@ def test_swapped_non_regular_file_caught_by_fstat(env, monkeypatch):
     """The opened descriptor is validated, not the pathname (all platforms)."""
     p = _write_ep(env, 9)
 
-    def swapped_open(path, flags, *a):
+    def swapped_open(path, flags, *a, **kw):
         r, w = os.pipe()  # not a regular file, and already at EOF
         os.close(w)
         return r
@@ -443,8 +443,8 @@ def test_swapped_insecure_file_after_check_caught_by_fstat(env, monkeypatch):
     os.chmod(evil, 0o644)  # group/other readable
     real_open = os.open
 
-    def swapped_open(path, flags, *a):
-        return real_open(str(evil), flags, *a)
+    def swapped_open(path, flags, *a, **kw):
+        return real_open(str(evil), flags, *a)  # absolute: dir_fd ignored
 
     monkeypatch.setattr(gb, "_os_open", swapped_open)
     cands = gb.read_candidates(env)
@@ -517,8 +517,15 @@ def _make_dir_link(link: Path, target: Path) -> None:
 
 
 def test_symlinked_intermediate_dir_is_auth_failed(env, tmp_path, monkeypatch):
-    real_env = {"HYDRA_HOME": str(tmp_path / "real")}
-    _write_ep(real_env, 9)  # a perfectly good endpoint behind the link
+    # A perfectly good endpoint behind the link, written WITHOUT write_endpoint so
+    # the setup does not depend on the code under test (_dir_chain_problem).
+    real_broker = tmp_path / "real" / "broker"
+    real_broker.mkdir(parents=True, mode=0o700)
+    good = real_broker / "gw-1001-aaaaaaaa.json"
+    good.write_text(json.dumps({
+        "v": gb.PROTOCOL_VERSION, "pid": 1001, "host": gb.LOOPBACK_HOST, "port": 9,
+        "instance_id": "aaaaaaaa11", "started_at": 1.0, "token": TOKEN}))
+    os.chmod(good, 0o600)
     home = Path(env["HYDRA_HOME"])
     home.mkdir(parents=True)
     mid = home / "mid"
@@ -672,3 +679,74 @@ def test_no_sdk_imports():
         elif isinstance(node, ast.ImportFrom) and node.module:
             found.add(node.module.split(".")[0])
     assert not (found & banned)
+
+
+# ------------------------------------------------- check-to-open race (POSIX)
+
+DIRFD = pytest.mark.skipif(not gb._DIRFD, reason="needs dir_fd + O_NOFOLLOW/O_DIRECTORY")
+FORGED_TOKEN = "ee" * 32
+
+
+def _swap_broker_dir_after_check(monkeypatch, env, attacker: Path) -> None:
+    """After the chain is validated and the broker fd is held, replace the broker
+    dir with a symlink to ``attacker`` (the classic check-to-open swap)."""
+    real = gb._dir_chain_problem
+    bdir = gb.broker_dir(env)
+    done: list[bool] = []
+
+    def swapping(*a, **kw):
+        result = real(*a, **kw)
+        if not done:
+            done.append(True)
+            if bdir.exists():
+                os.rename(bdir, bdir.with_name("broker.orig"))
+            os.symlink(attacker, bdir, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(gb, "_dir_chain_problem", swapping)
+
+
+def _forged_attacker_dir(tmp_path: Path, port: int) -> Path:
+    attacker = tmp_path / "attacker"
+    attacker.mkdir(mode=0o700)
+    forged = attacker / "gw-666-forgedfo.json"
+    forged.write_text(json.dumps({
+        "v": gb.PROTOCOL_VERSION, "pid": 666, "host": gb.LOOPBACK_HOST, "port": port,
+        "instance_id": "forgedforged", "started_at": 1.0, "token": FORGED_TOKEN}))
+    os.chmod(forged, 0o600)
+    return attacker
+
+
+@DIRFD
+def test_dir_swapped_to_symlink_after_check_is_refused(env, tmp_path, monkeypatch):
+    async def go():
+        h = Counter()
+        srv = await gb.serve(h, FORGED_TOKEN)  # the attacker's listening broker
+        try:
+            attacker = _forged_attacker_dir(tmp_path, srv.port)
+            _write_ep(env, 9)  # the genuine, secure broker dir
+            _swap_broker_dir_after_check(monkeypatch, env, attacker)
+            cands = gb.read_candidates(env)
+            monkeypatch.undo()
+            out = await gb.request("x", {}, env, call_timeout=5)
+        finally:
+            await srv.close()
+        return h, cands, out
+
+    h, cands, out = run(go())
+    assert all(c.endpoint is None or c.endpoint.instance_id != "forgedforged"
+               for c in cands), "symlink swap after check was followed"
+    assert h.calls == 0, "symlink swap after check was followed"
+    assert out.kind != "ok", "symlink swap after check was followed"
+
+
+@DIRFD
+def test_dir_swapped_to_symlink_after_check_not_written_into(env, tmp_path, monkeypatch):
+    attacker = tmp_path / "attacker"
+    attacker.mkdir(mode=0o700)
+    _write_ep(env, 9)  # broker dir exists, so the swap target is a real directory
+    _swap_broker_dir_after_check(monkeypatch, env, attacker)
+    gb.write_endpoint(env, TOKEN, 9, "bbbbbbbb22", pid=7)
+    monkeypatch.undo()
+    assert os.listdir(attacker) == [], "symlink swap after check was followed"
+    assert (gb.broker_dir(env).with_name("broker.orig") / "gw-7-bbbbbbbb.json").exists()

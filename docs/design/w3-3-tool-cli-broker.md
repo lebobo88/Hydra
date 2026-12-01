@@ -143,7 +143,7 @@ Tracked in Hydra#97:
 
 - OD1: the in-process fallback reads the caller's env, so a caller who controls its own env can choose its identity mode on that path. It is bounded to the pre-dispatch fallback and audited by `gateway.cli.fallback`.
 - The endpoint file holds the broker token. Any process running as the same user can read it. On native Windows Claude Code runs commands unsandboxed, so an agent with shell access can read it. A holder can authenticate to the transport, but gets no identity (D2): calls are unbound and subject to the gateway's mode.
-- On Windows, the endpoint file relies on the Hydra home inheriting the user-only profile ACL; no ACL code is added, and the broker only rejects symlinks and junctions in the directory chain there.
+- On Windows, the endpoint file relies on the Hydra home inheriting the user-only profile ACL; no ACL code is added, and the broker only rejects symlinks and junctions in the directory chain there. Windows has no `dir_fd`, so the directory chain is validated by pathname (`lstat`/reparse-point) and a check-to-open window remains on Windows. On POSIX the chain is walked by directory descriptors (`O_NOFOLLOW|O_DIRECTORY`, `fstat` per descriptor) and discovery, endpoint read and endpoint create are all relative to the held broker-directory descriptor, so no such window exists there.
 - Until W3.4, gate-clearing verbs are reachable on the CLI route in `off` and `audit` modes (RD1).
 - Under `enforce`, operator CLI use is denied (RD2).
 - The `bin/` PATH behaviour in subagent Bash and Windows Git Bash is undocumented. `pm1-bin-path-validation` is the check, and its failure is a revision gate.
