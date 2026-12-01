@@ -1,6 +1,6 @@
 # W3.3 design note: tool CLI and gateway broker (Hydra#96)
 
-Status: design, written before code. Hydra's gateway stays authoritative for identity, RBAC and redaction. The CLI is a second route into the same gateway core. It never decides policy.
+Status: implemented (pm1 pending). Merged on `feat/w3-3-tool-cli-broker`: step 2 broker-protocol-module `2456c9a`, step 3 extract-gateway-core `73db8ab`, step 4 broker-in-gateway `eafe37c`, step 5 cli-tool-commands `52499e8`, step 6 plugin-bin-launcher `4a51827`. Originally written before code. Hydra's gateway stays authoritative for identity and RBAC. The CLI is a second route into the same gateway core. It never decides policy.
 
 Related: `docs/design/w3-2-claude-code-host-facts.md`, Hydra#97 (W3.4), Hydra#119.
 
@@ -45,7 +45,7 @@ Decision D2.
 - The broker token authenticates the transport only. It never grants identity.
 - The in-process fallback reads the caller's env. That downgrade is bounded by the OD1 residual (see Residual risk) and audited by `gateway.cli.fallback`.
 - Operator decisions that apply here:
-  - RD1: no extra refusal of gate-clearing verbs (for example `hydra_control` `hydra.workflow.resume` and `hydra.workflow.budget`) on the CLI route before W3.4. The CLI route keeps payload parity with MCP. Classifying gate-clearing tools stays in W3.4.
+  - RD1: no extra refusal of gate-clearing verbs (for example `hydra_control` `hydra.workflow.resume` and `hydra.workflow.budget`) on the CLI route before W3.4. The CLI route shares the MCP dispatch path, so payloads match when the effective identity and policy context match. Classifying gate-clearing tools stays in W3.4.
   - RD2: the operator-CLI gap is acceptable for now. With `HYDRA_GATEWAY_IDENTITY_MODE=enforce`, every `hydra tool call` is denied with reason `missing` until W3.4 adds operator attribution. W3.4 is not pulled ahead.
   - RD3: the in-process stdio fallback is allowed inside a Claude Code shell (`CLAUDECODE=1`). It stays pre-dispatch only (D3) and is not off by default there.
 
@@ -92,8 +92,8 @@ Exit codes:
 
 Decision D4.
 
-- The MCP `_call_tool` handler and the broker both call one shared `GatewayCore.dispatch`. RBAC, redaction, identity, budget and telemetry therefore run in one place.
-- The CLI prints the exact JSON text the gateway returns. It does not reformat it.
+- The MCP `_call_tool` handler and the broker both call one shared `GatewayCore.dispatch`. `GatewayCore.dispatch` resolves identity (`_resolve_call_identity`; `route='cli'` is unbound) and handles meta-tools directly, without `governed_call`. It hands routed backend calls to `governed_call`, which checks `identity_denial`, the catalog, RBAC and the venom gate, then calls the backend and emits telemetry. Both routes therefore share this logic.
+- For a text response (`call`, `describe`) the CLI prints the gateway's text as returned. A structured response (`list`) is serialized with the strict-JSON helper.
 - The only difference between the routes is attribution: MCP calls carry a stamp, CLI calls are `route='cli'` and unbound (D2).
 
 ## Plugin bin/ on the Bash tool PATH
