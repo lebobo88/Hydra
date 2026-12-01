@@ -49,5 +49,9 @@ squads/marketing-strategy
 # on disk; hand-authored plans in docs/plans/ have no hex suffix and are tracked.
 docs/plans/*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].html
 
+# Plan-revision critiques passed to hydra.workflow.resume --modify-plan as
+# critique_ref. Working files for one plan gate; not tracked.
+docs/plans/*-revision-critique-r[0-9]*.md
+
 # Ephemeral scratch artifacts (never track)
 .scratch/
