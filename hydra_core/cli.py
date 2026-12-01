@@ -5891,6 +5891,20 @@ def _apply_rejected_envelopes(
         res["status"] = "envelopes_rejected"
 
 
+def _append_attended_done_id(done_ids: list[str], res: dict, tid: Any,
+                             heads_ok: bool) -> list[str]:
+    """Hydra#114: return ``done_ids`` with ``str(tid)`` appended only when the
+    step result is ``complete``, every head is ok, ``tid`` is set and the id is
+    not already present. Always returns a new list (never mutates the input)."""
+    out = list(done_ids)
+    if (res.get("status") == "complete"
+            and heads_ok is True
+            and tid is not None
+            and str(tid) not in out):
+        out.append(str(tid))
+    return out
+
+
 def _reconcile_attended_terminal_checkpoint(
     project: Path, wf: str, run_id: str, call_key: str,
     dispatcher, cfile, res: dict,
@@ -6287,11 +6301,8 @@ def _reconcile_attended_terminal_checkpoint(
                                     and res["dissents"]):
                                 _result_record["dissents"] = list(
                                     res["dissents"])[:10]
-                    if (res.get("status") == "complete"
-                            and _heads_ok
-                            and tid is not None
-                            and str(tid) not in done_ids):
-                        done_ids.append(str(tid))
+                    done_ids = _append_attended_done_id(
+                        done_ids, res, tid, _heads_ok)
                     # E2-30: persist the attended outcome so `hydra finalize`
                     # can materialise it into a squad result envelope for
                     # node_synthesis (the in-graph dispatch never ran here).
