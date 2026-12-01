@@ -395,3 +395,32 @@ def test_reconcile_path_marks_expected_empty_done(tmp_path, monkeypatch):
         and task_eligible_for_dispatch(after, b) is True \
         and cli._next_engineering_task(after).task_id == b.task_id, \
         f"HY114-RECONCILE: errs={errs} done={after.attended_done_task_ids}"
+
+
+def test_expected_empty_byproducts_only_completes(tmp_path):
+    """Ignored byproducts (host_bridge._BYPRODUCT_PATTERNS) are not changes."""
+    repo, disp, res = _open(tmp_path)
+    wt = Path(res["host_action"]["cwd"])
+    (wt / ".harness").mkdir(exist_ok=True)
+    (wt / ".harness" / "report.txt").write_text("byproduct\n", encoding="utf-8")
+    (wt / "build.log").write_text("log\n", encoding="utf-8")
+    res = _judge(disp, _to_judge(disp, res))
+    assert res["status"] == "complete" and res["merge"]["merged"] is False \
+        and res["merge"]["reason"] == "no_changes_expected", \
+        f"HY114-BYPRODUCT: {res.get('status')} {res.get('merge')}"
+
+
+def _read_text(rel: str) -> str:
+    return (_hydra_root() / rel).read_text(encoding="utf-8")
+
+
+def test_plan_docs_require_expects_no_changes_on_verification_steps():
+    skill = _read_text("plugins/hydra/skills/plan/SKILL.md")
+    cov = _read_text("covenant/plan-author.cov")
+    agent = _read_text("plugins/hydra/agents/plan-author.md")
+    assert "expects_no_changes" in skill, "HY114-DOC-SKILL: field missing from SKILL.md"
+    assert "no_changes_expected" in skill and "empty_diff" in skill, \
+        "HY114-DOC-SKILL: finalize outcomes missing from SKILL.md"
+    assert "expects_no_changes" in cov, "HY114-DOC-COV: rule missing from plan-author.cov"
+    assert "expects_no_changes" in agent, \
+        "HY114-DOC-AGENT: generated plan-author.md not regenerated"

@@ -54,7 +54,12 @@ agent PlanAuthor under PlanAuthorImported {
        - an owner (the squad slug expected to execute it),
        - its dependency set (which prior steps must complete first),
        - a success statement phrased so it can be checked mechanically or by a
-         named acceptance criterion — never "make it better" or "improve X".
+         named acceptance criterion — never "make it better" or "improve X",
+       - `expects_no_changes`: set it to `true` on any verification-only step
+         (a step whose expected diff is empty — an audit, a check, a test run
+         that changes no files); leave it `false` for any step that must
+         change files. An unflagged step that produces no diff is surfaced as
+         `empty_diff`, not completed.
     3. If a step's success cannot be stated as a test, do not include it as
        written — either sharpen it until it can be, or surface the ambiguity
        rather than pass through a step that only sounds actionable.

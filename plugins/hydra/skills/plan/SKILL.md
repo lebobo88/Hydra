@@ -65,6 +65,28 @@ returns `status="deferred_to_host"` honestly instead.
 plan-author does not bless its own work: the engine judges the plan it
 drafts, and the operator approves or rejects it.
 
+### `expects_no_changes` (verification-only steps)
+
+`PlanStep.expects_no_changes` (default `false`) tells the engine that a step's
+expected diff is empty. The plan author MUST set it to `true` on any
+verification-only step (an audit, a check, or a test run that changes no
+files). The flag is carried through `DevTask` and `TaskState` onto the attended
+cursor, and it changes only how an empty stage is finalized. A stage that
+passes smoke and the judge finalizes one of three ways:
+
+- `no_changes_expected` — flagged and the worktree is clean: the stage
+  finalizes `complete` with no merge, the dependent steps unblock, and the
+  worktree and branch are removed. Ignored byproducts (`.harness/`, `*.log`,
+  caches) do not count as changes.
+- `unexpected_changes` — flagged but the worktree has real changes: the stage
+  surfaces unmerged, and nothing lands in the repo.
+- `empty_diff` — not flagged and the worktree is clean: the stage surfaces,
+  as it always has.
+
+A completed expected-empty stage records `cursor['teardown']`
+(`worktree_removed`, `branch_deleted`, `error`). If cleanup is only partial,
+the stage stays `complete` and the engine emits `attended.teardown_incomplete`.
+
 ## The two landmines this pack must never trip
 
 - **`hitl_required`** on any gate in `squads/planning/squad.yaml` must stay
