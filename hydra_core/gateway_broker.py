@@ -13,9 +13,9 @@ length followed by canonical JSON, UTF-8):
 The token never crosses the socket. It is used only as an HMAC key and is
 never logged, formatted or placed in an exception string.
 
-Endpoint-file trust (POSIX): the broker directory is validated with lstat
-(not a symlink, a directory, owned by the current user, no group/other write);
-each endpoint file is opened first (O_NOFOLLOW where available), then the
+Endpoint-file trust: every directory from the Hydra home down to the broker dir
+is validated by ``_dir_chain_problem`` (no symlink/junction; POSIX owner and
+write bits) on both discovery and creation. Each endpoint file is opened first (O_NOFOLLOW where available), then the
 OPENED descriptor is fstat-ed (regular file, owner, no group/other bits) and
 the credentials are read from that same descriptor, so there is no
 check-then-open window.
@@ -294,45 +294,92 @@ class Candidate:
         return f"Candidate(path={str(self.path)!r}, problem={self.problem!r})"
 
 
-def broker_dir(environ: Mapping[str, str]) -> Path:
+def hydra_home(environ: Mapping[str, str]) -> Path:
     home = environ.get("HYDRA_HOME")
-    base = Path(home) if home else Path.home() / ".hydra"
-    return base / "broker"
+    return Path(home) if home else Path.home() / ".hydra"
 
 
-def _dir_problem(d: Path) -> str | None:
-    """lstat the broker directory itself: ``DIR_INSECURE`` or ``None``.
+def broker_dir(environ: Mapping[str, str]) -> Path:
+    return hydra_home(environ) / "broker"
 
-    Must not be a symlink, must be a directory, and (POSIX) must be owned by the
-    current user with no group/other write.
-    """
+
+_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _one_dir_problem(p: Path) -> str | None:
+    """Reason string naming ``p`` if it is not a plain, trusted directory."""
     try:
-        st = os.lstat(d)
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return None  # creation walks the missing tail itself
     except OSError:
-        return DIR_INSECURE
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return DIR_INSECURE
+        return f"{DIR_INSECURE}: cannot stat {p}"
+    if stat.S_ISLNK(st.st_mode) or os.path.islink(p):
+        return f"{DIR_INSECURE}: symlink in directory chain at {p}"
+    if os.name == "nt" and getattr(st, "st_file_attributes", 0) & _REPARSE:
+        return f"{DIR_INSECURE}: junction/reparse point in directory chain at {p}"
+    if not stat.S_ISDIR(st.st_mode):
+        return f"{DIR_INSECURE}: not a directory: {p}"
     if os.name == "posix":
-        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
-            return DIR_INSECURE
+        if st.st_uid not in (os.geteuid(), 0):
+            return f"{DIR_INSECURE}: foreign owner of {p}"
+        if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            return f"{DIR_INSECURE}: group/other-writable without sticky bit: {p}"
     return None
 
 
-def _prepare_broker_dir(d: Path) -> None:
-    """Create (or accept) the broker dir; refuse a symlink / foreign-owned dir."""
+def _chain_dirs(home: Path, bdir: Path) -> list[Path] | None:
     try:
-        st = os.lstat(d)
-    except FileNotFoundError:
-        d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    else:
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise BrokerError("broker directory is not secure")
-        if os.name == "posix" and st.st_uid != os.geteuid():
-            raise BrokerError("broker directory is not secure")
-    if os.name == "posix":
-        os.chmod(d, 0o700)
-    if _dir_problem(d):
+        rel = bdir.relative_to(home)
+    except ValueError:
+        return None
+    out = [home]
+    for part in rel.parts:
+        out.append(out[-1] / part)
+    return out
+
+
+def _dir_chain_problem(home: Path, broker_dir: Path) -> str | None:
+    """Walk ``home`` -> ``broker_dir``; return a reason naming the offending dir, or None.
+
+    No directory in the chain may be a symlink or (nt) junction/reparse point. On
+    POSIX each must be owned by the current user or root and not be group/other
+    writable unless sticky. On nt the user-only ACL is inherited from the profile
+    (accepted residual risk), so only link/junction checks apply.
+    """
+    chain = _chain_dirs(Path(home), Path(broker_dir))
+    if chain is None:
+        return f"{DIR_INSECURE}: {broker_dir} is not under {home}"
+    for p in chain:
+        problem = _one_dir_problem(p)
+        if problem:
+            return problem
+    return None
+
+
+def _prepare_broker_dir(environ: Mapping[str, str]) -> Path:
+    """Create (or accept) the broker dir; refuse any insecure directory chain."""
+    home = hydra_home(environ)
+    d = broker_dir(environ)
+    chain = _chain_dirs(home, d)
+    if chain is None:
         raise BrokerError("broker directory is not secure")
+    # Existing components (except the broker dir, whose mode is normalised below)
+    # are vetted BEFORE anything is created beneath them.
+    for p in chain[:-1]:
+        if _one_dir_problem(p):
+            raise BrokerError("broker directory is not secure")
+    home.parent.mkdir(parents=True, exist_ok=True)
+    for p in chain:
+        if not os.path.lexists(p):
+            os.mkdir(p, 0o700)
+    if os.name == "posix":
+        st = os.lstat(d)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+            os.chmod(d, 0o700)
+    if _dir_chain_problem(home, d):
+        raise BrokerError("broker directory is not secure")
+    return d
 
 
 def write_endpoint(environ: Mapping[str, str], token: str, port: int,
@@ -340,8 +387,7 @@ def write_endpoint(environ: Mapping[str, str], token: str, port: int,
                    started_at: float | None = None) -> Path:
     """Write ``gw-<pid>-<instance8>.json`` (0o600, O_EXCL, fsync, rename) in a 0o700 dir."""
     pid = os.getpid() if pid is None else pid
-    d = broker_dir(environ)
-    _prepare_broker_dir(d)
+    d = _prepare_broker_dir(environ)
     final = d / f"gw-{pid}-{instance_id[:8]}.json"
     tmp = d / f".{final.name}.{secrets.token_hex(4)}.tmp"
     doc = {"v": PROTOCOL_VERSION, "pid": pid, "host": LOOPBACK_HOST, "port": port,
@@ -373,10 +419,13 @@ def _read_endpoint_doc(path: Path) -> tuple[Endpoint | None, str | None, int]:
 
     Returns ``(endpoint, problem, mtime_ns)``.
     """
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = _os_open(str(path), flags)
+    flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_BINARY", 0))
+    fd = _os_open(str(path), flags)  # O_NONBLOCK: a FIFO must not hang the open
     try:
         st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):  # before ANY read of the descriptor
+            return None, "key_insecure", st.st_mtime_ns
         euid = os.geteuid() if hasattr(os, "geteuid") else 0
         problem = key_permission_problem(st.st_mode, st.st_uid, euid, os.name == "posix")
         if problem:
@@ -416,9 +465,10 @@ def read_candidates(environ: Mapping[str, str]) -> list[Candidate]:
         os.lstat(d)
     except OSError:
         return []
-    if _dir_problem(d):
-        # Every candidate in an insecure directory is untrusted.
-        return [Candidate(d, 0, None, DIR_INSECURE)]
+    chain_problem = _dir_chain_problem(hydra_home(environ), d)
+    if chain_problem:
+        # Every candidate in an insecure directory chain is untrusted.
+        return [Candidate(d, 0, None, chain_problem)]
     try:
         names = [n for n in os.listdir(d) if n.startswith("gw-") and n.endswith(".json")]
     except OSError:

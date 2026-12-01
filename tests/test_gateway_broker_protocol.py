@@ -53,9 +53,11 @@ async def raw_server(fn):
     """
     nonce = "11" * gb.NONCE_BYTES
     writers: list = []
+    tasks: list[asyncio.Task] = []
     errors: list[BaseException] = []
 
     async def on_conn(reader, writer):
+        tasks.append(asyncio.current_task())
         writers.append(writer)
         try:
             writer.write(gb.encode_frame({"v": 1, "type": "hello", "server_nonce": nonce},
@@ -76,6 +78,14 @@ async def raw_server(fn):
         for w in writers:
             w.close()
         await srv.wait_closed()
+        # Await every accepted-connection task so a late exception is recorded
+        # before the error check below.
+        # Scripts that deliberately never finish are cancelled after a grace period.
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=1.0)
+            for t in pending:
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     assert not errors, f"scripted server failed: {errors!r}"
 
 
@@ -454,7 +464,7 @@ def test_symlinked_broker_dir_is_auth_failed(env, tmp_path):
         pytest.skip("symlinks unavailable")
     out = run(gb.request("x", {}, env, call_timeout=5))
     assert out.kind == "auth_failed"
-    assert out.reason == gb.DIR_INSECURE
+    assert out.reason.startswith(gb.DIR_INSECURE) and "broker" in out.reason
     with pytest.raises(gb.BrokerError):
         gb.write_endpoint(env, TOKEN, 9, "aaaaaaaa11", pid=2)
 
@@ -465,7 +475,102 @@ def test_group_or_world_writable_broker_dir_refused(env, mode):
     p = _write_ep(env, 9)
     os.chmod(p.parent, mode)
     out = run(gb.request("x", {}, env, call_timeout=5))
-    assert out.kind == "auth_failed" and out.reason == gb.DIR_INSECURE
+    assert out.kind == "auth_failed" and out.reason.startswith(gb.DIR_INSECURE)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="os.mkfifo unavailable")
+def test_fifo_endpoint_does_not_block(env):
+    import threading
+
+    p = _write_ep(env, 9)
+    fifo = p.parent / "gw-9-fifofifo.json"
+    os.mkfifo(fifo)  # no writer: a blocking open would hang forever
+    result: dict = {}
+
+    def worker():
+        result["cands"] = gb.read_candidates(env)
+        result["out"] = run(gb.request("x", {}, env, call_timeout=1))
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(3)
+    assert not t.is_alive(), "endpoint discovery blocked on a FIFO"
+    fifo_cands = [c for c in result["cands"] if c.path == fifo]
+    assert all(c.problem and c.endpoint is None for c in fifo_cands)
+    assert result["out"].kind != "ok"
+
+
+def _make_dir_link(link: Path, target: Path) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError, AttributeError):
+        pass
+    if NT:
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+            return
+        except (ImportError, AttributeError, OSError):
+            pass
+    pytest.skip("neither symlinks nor junctions are available")
+
+
+def test_symlinked_intermediate_dir_is_auth_failed(env, tmp_path, monkeypatch):
+    real_env = {"HYDRA_HOME": str(tmp_path / "real")}
+    _write_ep(real_env, 9)  # a perfectly good endpoint behind the link
+    home = Path(env["HYDRA_HOME"])
+    home.mkdir(parents=True)
+    mid = home / "mid"
+    _make_dir_link(mid, tmp_path / "real")
+    deep = mid / "broker"
+    monkeypatch.setattr(gb, "broker_dir", lambda environ: deep)
+    before = sorted(os.listdir(deep))
+
+    reason = gb._dir_chain_problem(home, deep)
+    assert reason and str(mid) in reason, "insecure directory chain accepted"
+    cands = gb.read_candidates(env)
+    assert [c.problem for c in cands] == [reason], "insecure directory chain accepted"
+    out = run(gb.request("x", {}, env, call_timeout=5))
+    assert out.kind == "auth_failed", "insecure directory chain accepted"
+    assert str(mid) in out.reason
+    with pytest.raises(gb.BrokerError):
+        gb.write_endpoint(env, TOKEN, 9, "aaaaaaaa11", pid=2)
+    assert sorted(os.listdir(deep)) == before, "insecure directory chain accepted"
+
+
+@pytest.mark.skipif(NT, reason="POSIX permission bits")
+def test_group_writable_parent_is_auth_failed(env, monkeypatch):
+    home = Path(env["HYDRA_HOME"])
+    mid = home / "mid"
+    deep = mid / "broker"
+    deep.mkdir(parents=True)
+    os.chmod(home, 0o700)
+    os.chmod(deep, 0o700)
+    os.chmod(mid, 0o770)  # group-writable, no sticky bit
+    monkeypatch.setattr(gb, "broker_dir", lambda environ: deep)
+    reason = gb._dir_chain_problem(home, deep)
+    assert reason and str(mid) in reason, "insecure directory chain accepted"
+    out = run(gb.request("x", {}, env, call_timeout=5))
+    assert out.kind == "auth_failed", "insecure directory chain accepted"
+    assert str(mid) in out.reason
+    with pytest.raises(gb.BrokerError):
+        gb.write_endpoint(env, TOKEN, 9, "aaaaaaaa11", pid=2)
+
+
+def test_scripted_server_surfaces_late_errors(env):
+    async def fn(reader, writer, nonce):
+        await gb.read_frame(reader, gb.MAX_REQUEST_FRAME)
+        await asyncio.sleep(0.2)  # the client has long since returned
+        raise RuntimeError("late scripted failure")
+
+    async def go():
+        async with raw_server(fn) as port:
+            _write_ep(env, port)
+            return await gb.request("x", {}, env, call_timeout=0.05)
+
+    with pytest.raises(AssertionError, match="scripted server failed"):
+        run(go())
 
 
 def test_candidates_newest_first(env):
@@ -538,6 +643,23 @@ def test_token_never_leaks(env, caplog):
     for t in (TOKEN, OTHER_TOKEN):
         assert t not in blob
     assert any("redacted" in t for t in texts)
+    _assert_no_telemetry()
+
+
+def _assert_no_telemetry() -> None:
+    """The module emits no telemetry: AST proof, not an assertion over an empty capture."""
+    tree = ast.parse(Path(gb.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert not [a for a in node.names if "telemetry" in a.name], "telemetry import"
+        elif isinstance(node, ast.ImportFrom):
+            assert "telemetry" not in (node.module or ""), "telemetry import"
+            assert not [a for a in node.names if a.name in ("telemetry", "emit")], \
+                "telemetry import"
+        elif isinstance(node, ast.Call):
+            f = node.func
+            name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+            assert name != "emit", "telemetry emit call"
 
 
 def test_no_sdk_imports():
