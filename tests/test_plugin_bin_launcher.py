@@ -404,6 +404,109 @@ def test_cmd_launcher_root_without_interpreter(tmp_path: Path) -> None:
     assert list(tmpd.iterdir()) == [], "temp file left behind"
 
 
+def _snapshot(d: Path) -> dict[str, bytes | None]:
+    out: dict[str, bytes | None] = {}
+    for f in sorted(d.rglob("*")):
+        out[str(f.relative_to(d))] = f.read_bytes() if f.is_file() else None
+    return out
+
+
+@_needs_nt
+def test_cmd_launcher_root_quoted_without_interpreter(tmp_path: Path) -> None:
+    msg = "cmd quoted --launcher-root required an interpreter"
+    tmpd = tmp_path / "tmpdir"
+    tmpd.mkdir()
+    env = _clean_env(PATH=_sys32_only_path(), TEMP=str(tmpd), TMP=str(tmpd))
+    res = subprocess.run(f'cmd /d /c {CMD_LAUNCHER} "--launcher-root"', cwd=tmp_path, env=env,
+                         capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, msg + ": " + res.stderr
+    assert Path(res.stdout.strip()).resolve() == REPO.resolve(), msg
+    assert list(tmpd.iterdir()) == [], "temp file left behind"
+
+
+_NO_INTERP_MSG = "cannot inspect arguments (TEMP unusable) and no Python 3.11+ found"
+
+
+@_needs_nt
+def test_cmd_temp_unwritable(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("i am a file", encoding="utf-8")
+    bad = str(blocker / "sub")          # a path under an existing FILE cannot be created
+    # (a) interpreter available: the Python side still recognises --launcher-root
+    env = _clean_env(HYDRA_PYTHON=sys.executable, TEMP=bad, TMP=bad)
+    for raw in ("--launcher-root", chr(34) + "--launcher-root" + chr(34)):
+        res = subprocess.run(f"cmd /d /c {CMD_LAUNCHER} {raw}", cwd=tmp_path, env=env,
+                             capture_output=True, text=True, timeout=60)
+        assert res.returncode == 0, res.stderr
+        assert Path(res.stdout.strip()).resolve() == REPO.resolve(), raw
+    # (b) no interpreter: distinct exit code, fixed message, nothing echoed
+    env = _clean_env(PATH=_sys32_only_path(), TEMP=bad, TMP=bad)
+    secret = "SECRET-ARGV-TOKEN-TEMP"
+    for args in ([secret, "tool"], ["--launcher-root"]):
+        res = _run_cmd(args, tmp_path, env)
+        assert res.returncode == 126, res.stdout + res.stderr
+        assert _NO_INTERP_MSG in res.stderr
+        assert secret not in res.stdout + res.stderr
+    assert blocker.read_text(encoding="utf-8") == "i am a file"
+
+
+@_needs_nt
+def test_cmd_temp_collision_does_not_clobber(tmp_path: Path) -> None:
+    fake = _fake_cli_root(tmp_path, _ARGV_PY)
+    tmpd = tmp_path / "tmpdir"
+    tmpd.mkdir()
+    # RANDOM pinned in the environment => every allocation attempt collides with the decoy.
+    decoy_dir = tmpd / "hydra-launch-7-7-7"
+    decoy_dir.mkdir()
+    (decoy_dir / "arg.txt").write_text("DECOY-DIR-CONTENT", encoding="utf-8")
+    (decoy_dir / "probe.txt").write_text("DECOY-PROBE", encoding="utf-8")
+    (tmpd / "hydra-launch-file.txt").write_text("DECOY-FILE", encoding="utf-8")
+    (tmpd / "arg.txt").write_text("DECOY-ROOT-ARG", encoding="utf-8")
+    (tmpd / "hydra-launch-7-7-7.txt").write_text("DECOY-NAMED", encoding="utf-8")
+    before = _snapshot(tmpd)
+    base = dict(TEMP=str(tmpd), TMP=str(tmpd))
+    pinned = _clean_env(RANDOM="7", HYDRA_PYTHON=sys.executable, HYDRA_ROOT=str(fake), **base)
+    # allocation fails 20 times, args are not inspected; Python side still works
+    res = _run_cmd(["tool", "x"], tmp_path, pinned)
+    assert json.loads(res.stdout.strip().splitlines()[-1]) == ["tool", "x"], res.stderr
+    assert _snapshot(tmpd) == before, "decoy clobbered (pinned RANDOM, forward)"
+    res = _run_cmd(["--launcher-root"], tmp_path, pinned)
+    assert res.returncode == 0 and Path(res.stdout.strip()) == fake, res.stderr
+    assert _snapshot(tmpd) == before, "decoy clobbered (pinned RANDOM, root)"
+    # no interpreter + pinned RANDOM: probe dir cannot be allocated either
+    noint = _clean_env(RANDOM="7", PATH=_sys32_only_path(), **base)
+    res = _run_cmd(["tool"], tmp_path, noint)
+    assert res.returncode == 126 and _NO_INTERP_MSG in res.stderr, res.stderr
+    assert _snapshot(tmpd) == before, "decoy clobbered (pinned RANDOM, no interpreter)"
+    # ordinary random names next to the decoys: decoys untouched, nothing new remains
+    plain = _clean_env(HYDRA_PYTHON=sys.executable, HYDRA_ROOT=str(fake), **base)
+    for n in range(12):
+        res = _run_cmd(["--launcher-root"] if n % 2 else ["tool", str(n)], tmp_path, plain)
+        assert res.returncode == 0, res.stderr
+    assert _snapshot(tmpd) == before, "decoy clobbered or temp entry left behind"
+
+
+@_needs_nt
+def test_cmd_concurrent_launches(tmp_path: Path) -> None:
+    fake = _fake_cli_root(tmp_path, _ARGV_PY)
+    tmpd = tmp_path / "tmpdir"
+    tmpd.mkdir()
+    env = _clean_env(HYDRA_PYTHON=sys.executable, HYDRA_ROOT=str(fake),
+                     TEMP=str(tmpd), TMP=str(tmpd))
+    argsets = [["--launcher-root"] if n % 3 == 0 else [f"arg{n}", "tool"] for n in range(16)]
+    procs = [subprocess.Popen(["cmd", "/d", "/c", str(CMD_LAUNCHER), *a], cwd=tmp_path,
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) for a in argsets]
+    for a, pr in zip(argsets, procs):
+        out, err = pr.communicate(timeout=120)
+        assert pr.returncode == 0 and err.strip() == "", (a, err)
+        if a == ["--launcher-root"]:
+            assert Path(out.strip()) == fake, a
+        else:
+            assert json.loads(out.strip().splitlines()[-1]) == a, a
+    assert list(tmpd.iterdir()) == [], "hydra-launch-* directory left behind"
+
+
 @_needs_bash
 def test_bash_launcher_root_without_interpreter(tmp_path: Path) -> None:
     d = tmp_path / "emptybin"
