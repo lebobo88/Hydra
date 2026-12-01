@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from hydra_core import gateway_broker as gb
-from hydra_core import telemetry
 
 NT = os.name == "nt"
 
@@ -47,9 +46,14 @@ def _set_mtime(path: Path, ns: int) -> None:
 
 @contextlib.asynccontextmanager
 async def raw_server(fn):
-    """A scripted server: ``fn(reader, writer, server_nonce)``."""
+    """A scripted server: ``fn(reader, writer, server_nonce)``.
+
+    Exceptions raised by ``fn`` are recorded and re-raised when the context exits,
+    so a failing script can never masquerade as the behaviour under test.
+    """
     nonce = "11" * gb.NONCE_BYTES
     writers: list = []
+    errors: list[BaseException] = []
 
     async def on_conn(reader, writer):
         writers.append(writer)
@@ -58,8 +62,8 @@ async def raw_server(fn):
                                          gb.MAX_REQUEST_FRAME))
             await writer.drain()
             await fn(reader, writer, nonce)
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(exc)
         finally:
             writer.close()
 
@@ -72,6 +76,7 @@ async def raw_server(fn):
         for w in writers:
             w.close()
         await srv.wait_closed()
+    assert not errors, f"scripted server failed: {errors!r}"
 
 
 def _write_ep(env, port, token=TOKEN, iid="aaaaaaaa11", pid=1001):
@@ -112,13 +117,17 @@ def test_client_wrong_token_rejected(env):
     h, out = run(go())
     assert h.calls == 0, "server executed a request with a bad client MAC"
     assert out.kind == "indeterminate"
+    assert out.reason.startswith("post_dispatch:"), out.reason
 
 
 # ------------------------------------------------- indeterminate (post-write)
 
 def test_bad_response_mac_is_indeterminate(env):
+    reached: dict = {}
+
     async def fn(reader, writer, nonce):
         await gb.read_frame(reader, gb.MAX_REQUEST_FRAME)
+        reached["sent_bad_mac"] = True
         writer.write(gb.encode_frame({"v": 1, "type": "response", "mac": "00" * 32,
                                       "response": {"ok": True}}, gb.MAX_RESPONSE_FRAME))
         await writer.drain()
@@ -128,12 +137,17 @@ def test_bad_response_mac_is_indeterminate(env):
             _write_ep(env, port)
             return await gb.request("x", {}, env, call_timeout=5)
 
-    assert run(go()).kind == "indeterminate"
+    out = run(go())
+    assert reached.get("sent_bad_mac"), "scripted server never sent the bad-MAC response"
+    assert (out.kind, out.reason) == ("indeterminate", "bad_response_mac")
 
 
 def test_missing_response_mac_is_indeterminate(env):
+    reached: dict = {}
+
     async def fn(reader, writer, nonce):
         await gb.read_frame(reader, gb.MAX_REQUEST_FRAME)
+        reached["sent_no_mac"] = True
         writer.write(gb.encode_frame({"v": 1, "type": "response", "response": {"ok": True}},
                                      gb.MAX_RESPONSE_FRAME))
         await writer.drain()
@@ -143,7 +157,9 @@ def test_missing_response_mac_is_indeterminate(env):
             _write_ep(env, port)
             return await gb.request("x", {}, env, call_timeout=5)
 
-    assert run(go()).kind == "indeterminate"
+    out = run(go())
+    assert reached.get("sent_no_mac"), "scripted server never sent the MAC-less response"
+    assert (out.kind, out.reason) == ("indeterminate", "bad_response_mac")
 
 
 def test_dropped_after_request_is_indeterminate(env):
@@ -159,16 +175,23 @@ def test_dropped_after_request_is_indeterminate(env):
 
 
 def test_response_timeout_is_indeterminate(env):
+    reached: dict = {}
+
     async def fn(reader, writer, nonce):
         await gb.read_frame(reader, gb.MAX_REQUEST_FRAME)
+        reached["sleeping"] = True
         await asyncio.Event().wait()  # never answers
+        reached["answered"] = True
 
     async def go():
         async with raw_server(fn) as port:
             _write_ep(env, port)
             return await gb.request("x", {}, env, call_timeout=0.2)
 
-    assert run(go()).kind == "indeterminate"
+    out = run(go())
+    assert reached.get("sleeping"), "scripted server never reached its sleeping state"
+    assert "answered" not in reached
+    assert (out.kind, out.reason) == ("indeterminate", "call_timeout")
 
 
 def test_indeterminate_stops_candidate_search(env):
@@ -177,21 +200,31 @@ def test_indeterminate_stops_candidate_search(env):
 
     async def go():
         healthy = Counter()
-        srv = await gb.serve(healthy, TOKEN)
+        accepts = [0]
+
+        async def counting_conn(reader, writer):
+            accepts[0] += 1
+            await gb._handle_connection(healthy, TOKEN, 5.0, reader, writer)
+
+        srv = await asyncio.start_server(counting_conn, host="127.0.0.1", port=0)
+        port = srv.sockets[0].getsockname()[1]
         try:
-            old = _write_ep(env, srv.port, iid="oldoldol11", pid=1)
+            old = _write_ep(env, port, iid="oldoldol11", pid=1)
             async with raw_server(drop) as bad_port:
                 new = _write_ep(env, bad_port, iid="newnewne22", pid=2)
                 _set_mtime(old, 1_000_000_000_000_000_000)
                 _set_mtime(new, 2_000_000_000_000_000_000)
                 out = await gb.request("x", {}, env, call_timeout=5)
         finally:
-            await srv.close()
-        return healthy, out
+            srv.close()
+            await srv.wait_closed()
+        return healthy, accepts[0], out
 
-    healthy, out = run(go())
+    healthy, accepted, out = run(go())
     assert out.kind == "indeterminate"
-    assert healthy.calls == 0, "second candidate must never be contacted"
+    assert accepted == 0, (
+        f"second candidate was contacted: {accepted} accepted connection(s)")
+    assert healthy.calls == 0
 
 
 def test_tampered_request_digest_rejected(env):
@@ -374,6 +407,67 @@ def test_insecure_endpoint_symlink_is_auth_failed(env, tmp_path):
     assert out.kind == "auth_failed"
 
 
+def test_swapped_non_regular_file_caught_by_fstat(env, monkeypatch):
+    """The opened descriptor is validated, not the pathname (all platforms)."""
+    p = _write_ep(env, 9)
+
+    def swapped_open(path, flags, *a):
+        r, w = os.pipe()  # not a regular file, and already at EOF
+        os.close(w)
+        return r
+
+    monkeypatch.setattr(gb, "_os_open", swapped_open)
+    cands = gb.read_candidates(env)
+    assert [c.problem for c in cands] == ["key_insecure"], (
+        "opened descriptor was not fstat-validated (non-regular file accepted)")
+    assert cands[0].path == p
+    assert run(gb.request("x", {}, env, call_timeout=5)).kind == "auth_failed"
+
+
+@pytest.mark.skipif(NT, reason="POSIX permission bits")
+def test_swapped_insecure_file_after_check_caught_by_fstat(env, monkeypatch):
+    """A file swapped in after any path check is rejected by the fd's own fstat."""
+    p = _write_ep(env, 9, iid="goodgood11", pid=1)
+    evil = p.parent / "evil.dat"
+    evil.write_bytes(p.read_bytes())
+    os.chmod(evil, 0o644)  # group/other readable
+    real_open = os.open
+
+    def swapped_open(path, flags, *a):
+        return real_open(str(evil), flags, *a)
+
+    monkeypatch.setattr(gb, "_os_open", swapped_open)
+    cands = gb.read_candidates(env)
+    assert [c.problem for c in cands] == ["key_insecure"], (
+        "swapped insecure file was not caught by fstat validation of the opened fd")
+    assert run(gb.request("x", {}, env, call_timeout=5)).kind == "auth_failed"
+
+
+def test_symlinked_broker_dir_is_auth_failed(env, tmp_path):
+    real_env = {"HYDRA_HOME": str(tmp_path / "realhome")}
+    _write_ep(real_env, 9)
+    home = Path(env["HYDRA_HOME"])
+    home.mkdir(parents=True)
+    try:
+        os.symlink(gb.broker_dir(real_env), home / "broker", target_is_directory=True)
+    except (OSError, NotImplementedError, AttributeError):
+        pytest.skip("symlinks unavailable")
+    out = run(gb.request("x", {}, env, call_timeout=5))
+    assert out.kind == "auth_failed"
+    assert out.reason == gb.DIR_INSECURE
+    with pytest.raises(gb.BrokerError):
+        gb.write_endpoint(env, TOKEN, 9, "aaaaaaaa11", pid=2)
+
+
+@pytest.mark.skipif(NT, reason="POSIX permission bits")
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o722])
+def test_group_or_world_writable_broker_dir_refused(env, mode):
+    p = _write_ep(env, 9)
+    os.chmod(p.parent, mode)
+    out = run(gb.request("x", {}, env, call_timeout=5))
+    assert out.kind == "auth_failed" and out.reason == gb.DIR_INSECURE
+
+
 def test_candidates_newest_first(env):
     a = _write_ep(env, 1, iid="aaaaaaaa11", pid=1)
     b = _write_ep(env, 2, iid="bbbbbbbb22", pid=2)
@@ -408,9 +502,9 @@ def test_refusal_codes():
 
 # ----------------------------------------------------------- hygiene
 
-def test_token_never_leaks(env, caplog, monkeypatch):
-    emitted: list = []
-    monkeypatch.setattr(telemetry, "emit", lambda *a, **k: emitted.append((a, k)))
+def test_token_never_leaks(env, caplog):
+    # gateway_broker emits no telemetry, so there is nothing to capture there;
+    # this test covers repr/str, exception text and log records only.
     caplog.set_level(logging.DEBUG)
     texts: list[str] = []
 
@@ -440,7 +534,7 @@ def test_token_never_leaks(env, caplog, monkeypatch):
                 texts.append(repr(exc))
 
     run(go())
-    blob = "\n".join(texts) + caplog.text + json.dumps(emitted, default=str)
+    blob = "\n".join(texts) + caplog.text
     for t in (TOKEN, OTHER_TOKEN):
         assert t not in blob
     assert any("redacted" in t for t in texts)

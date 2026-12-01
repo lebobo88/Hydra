@@ -12,12 +12,27 @@ length followed by canonical JSON, UTF-8):
 
 The token never crosses the socket. It is used only as an HMAC key and is
 never logged, formatted or placed in an exception string.
+
+Endpoint-file trust (POSIX): the broker directory is validated with lstat
+(not a symlink, a directory, owned by the current user, no group/other write);
+each endpoint file is opened first (O_NOFOLLOW where available), then the
+OPENED descriptor is fstat-ed (regular file, owner, no group/other bits) and
+the credentials are read from that same descriptor, so there is no
+check-then-open window.
+
+Residual risk (Windows): no ACL code is added here. Per the approved plan's
+non-goals ("Windows ACL manipulation") the endpoint file relies on ``~/.hydra``
+inheriting the user-only profile ACL; this is an accepted, documented risk. See
+the "Residual risk" section of ``docs/design/w3-3-tool-cli-broker.md``.
+
+The module emits no telemetry.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -25,6 +40,7 @@ import json
 import logging
 import os
 import secrets
+import stat
 import struct
 import time
 from pathlib import Path
@@ -43,6 +59,10 @@ HANDSHAKE_TIMEOUT = 5.0
 TOKEN_BYTES = 32
 NONCE_BYTES = 16
 _ENDPOINT_MAX = 64 * 1024
+DIR_INSECURE = "broker_dir_insecure"
+
+# Test seam: the single place an endpoint file is opened.
+_os_open = os.open
 
 CODE_UNAVAILABLE = "gateway.broker_unavailable"
 CODE_AUTH_FAILED = "gateway.broker_auth_failed"
@@ -280,15 +300,48 @@ def broker_dir(environ: Mapping[str, str]) -> Path:
     return base / "broker"
 
 
+def _dir_problem(d: Path) -> str | None:
+    """lstat the broker directory itself: ``DIR_INSECURE`` or ``None``.
+
+    Must not be a symlink, must be a directory, and (POSIX) must be owned by the
+    current user with no group/other write.
+    """
+    try:
+        st = os.lstat(d)
+    except OSError:
+        return DIR_INSECURE
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return DIR_INSECURE
+    if os.name == "posix":
+        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+            return DIR_INSECURE
+    return None
+
+
+def _prepare_broker_dir(d: Path) -> None:
+    """Create (or accept) the broker dir; refuse a symlink / foreign-owned dir."""
+    try:
+        st = os.lstat(d)
+    except FileNotFoundError:
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    else:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise BrokerError("broker directory is not secure")
+        if os.name == "posix" and st.st_uid != os.geteuid():
+            raise BrokerError("broker directory is not secure")
+    if os.name == "posix":
+        os.chmod(d, 0o700)
+    if _dir_problem(d):
+        raise BrokerError("broker directory is not secure")
+
+
 def write_endpoint(environ: Mapping[str, str], token: str, port: int,
                    instance_id: str, *, pid: int | None = None,
                    started_at: float | None = None) -> Path:
     """Write ``gw-<pid>-<instance8>.json`` (0o600, O_EXCL, fsync, rename) in a 0o700 dir."""
     pid = os.getpid() if pid is None else pid
     d = broker_dir(environ)
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name == "posix":
-        os.chmod(d, 0o700)
+    _prepare_broker_dir(d)
     final = d / f"gw-{pid}-{instance_id[:8]}.json"
     tmp = d / f".{final.name}.{secrets.token_hex(4)}.tmp"
     doc = {"v": PROTOCOL_VERSION, "pid": pid, "host": LOOPBACK_HOST, "port": port,
@@ -315,13 +368,26 @@ def remove_endpoint(path: Path) -> None:
         os.unlink(path)
 
 
-def _read_endpoint_doc(path: Path) -> Endpoint | None:
+def _read_endpoint_doc(path: Path) -> tuple[Endpoint | None, str | None, int]:
+    """Open first, validate the OPENED descriptor, read only from it.
+
+    Returns ``(endpoint, problem, mtime_ns)``.
+    """
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags)
+    fd = _os_open(str(path), flags)
     try:
+        st = os.fstat(fd)
+        euid = os.geteuid() if hasattr(os, "geteuid") else 0
+        problem = key_permission_problem(st.st_mode, st.st_uid, euid, os.name == "posix")
+        if problem:
+            return None, problem, st.st_mtime_ns
         raw = os.read(fd, _ENDPOINT_MAX + 1)
     finally:
         os.close(fd)
+    return _parse_endpoint(raw), None, st.st_mtime_ns
+
+
+def _parse_endpoint(raw: bytes) -> Endpoint | None:
     if len(raw) > _ENDPOINT_MAX:
         return None
     try:
@@ -347,32 +413,40 @@ def read_candidates(environ: Mapping[str, str]) -> list[Candidate]:
     """
     d = broker_dir(environ)
     try:
+        os.lstat(d)
+    except OSError:
+        return []
+    if _dir_problem(d):
+        # Every candidate in an insecure directory is untrusted.
+        return [Candidate(d, 0, None, DIR_INSECURE)]
+    try:
         names = [n for n in os.listdir(d) if n.startswith("gw-") and n.endswith(".json")]
     except OSError:
         return []
-    posix = os.name == "posix"
-    euid = os.geteuid() if hasattr(os, "geteuid") else 0
     out: list[Candidate] = []
     for name in names:
         p = d / name
         try:
-            st = os.lstat(p)  # lstat: a symlink is never a regular file
+            if stat.S_ISLNK(os.lstat(p).st_mode):  # a symlink is never an endpoint
+                out.append(Candidate(p, 0, None, "key_insecure"))
+                continue
         except OSError:
-            continue
-        problem = key_permission_problem(st.st_mode, st.st_uid, euid, posix)
-        if problem:
-            out.append(Candidate(p, st.st_mtime_ns, None, problem))
             continue
         try:
-            ep = _read_endpoint_doc(p)
-        except OSError:
+            ep, problem, mtime_ns = _read_endpoint_doc(p)
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.ELOOP:  # O_NOFOLLOW on a symlink
+                out.append(Candidate(p, 0, None, "key_insecure"))
+            continue
+        if problem:
+            out.append(Candidate(p, mtime_ns, None, problem))
             continue
         if ep is None:
             continue
         if ep.host != LOOPBACK_HOST:
-            out.append(Candidate(p, st.st_mtime_ns, None, "endpoint_not_loopback"))
+            out.append(Candidate(p, mtime_ns, None, "endpoint_not_loopback"))
             continue
-        out.append(Candidate(p, st.st_mtime_ns, ep, None))
+        out.append(Candidate(p, mtime_ns, ep, None))
     out.sort(key=lambda c: (c.mtime_ns, c.path.name), reverse=True)
     return out
 
