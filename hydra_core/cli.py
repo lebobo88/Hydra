@@ -9413,6 +9413,21 @@ def main(argv: list[str] | None = None) -> int:
     rureg.add_argument("repo_id")
     repo_sub.add_parser("list", help="List operator-registered repo ids.")
 
+    # W3.3 (Hydra#96): `hydra tool list | describe | call` via the gateway broker.
+    tool_p = sub.add_parser("tool", help="Call governed gateway tools through the broker.")
+    tool_sub = tool_p.add_subparsers(dest="toolcmd", required=True)
+    _tool_nf = argparse.ArgumentParser(add_help=False)
+    _tool_nf.add_argument("--no-fallback", dest="no_fallback", action="store_true",
+                          help="Never fall back to an in-process stdio path.")
+    tool_sub.add_parser("list", parents=[_tool_nf])
+    tdesc = tool_sub.add_parser("describe", parents=[_tool_nf])
+    tdesc.add_argument("server")
+    tdesc.add_argument("tool")
+    tcall = tool_sub.add_parser("call", parents=[_tool_nf])
+    tcall.add_argument("server")
+    tcall.add_argument("tool")
+    tcall.add_argument("json_args", nargs="*", metavar="json-args|-")
+
     args = ap.parse_args(argv)
 
     if args.cmd == "memory":
@@ -9421,6 +9436,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "repo":
         return _cmd_repo(args)
+
+    if args.cmd == "tool":
+        from .tool_cli import cmd_tool
+        return cmd_tool(args)
 
     dispatch = {
         "doctor": _cmd_doctor,
