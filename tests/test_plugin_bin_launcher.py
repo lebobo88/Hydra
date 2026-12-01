@@ -143,6 +143,19 @@ def _argv_shim_bash(d: Path) -> Path:
     return shim
 
 
+def _sys32_only_path() -> str:
+    """PATH holding only System32 (cmd, findstr): no python, python3 or py."""
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+
+
+def _fake_cli_root(base: Path, body: str) -> Path:
+    fake = base / "fake_root"
+    (fake / "hydra_core").mkdir(parents=True)
+    (fake / "hydra_core" / "__init__.py").write_text("", encoding="utf-8")
+    (fake / "hydra_core" / "cli.py").write_text(body, encoding="utf-8")
+    return fake
+
+
 @_needs_nt
 def test_cmd_root_with_metacharacters(tmp_path: Path) -> None:
     msg = "cmd launcher misprinted or executed root path"
@@ -154,7 +167,9 @@ def test_cmd_root_with_metacharacters(tmp_path: Path) -> None:
     launcher.write_bytes(CMD_LAUNCHER.read_bytes())
     # /s /c "..." keeps the single outer quote pair strippable regardless of the path.
     cmdline = f'cmd /d /s /c ""{launcher}" --launcher-root"'
-    res = subprocess.run(cmdline, cwd=tmp_path, env=_clean_env(), capture_output=True,
+    # PATH has no python/py at all: the root print must be interpreter-independent.
+    env = _clean_env(PATH=_sys32_only_path())
+    res = subprocess.run(cmdline, cwd=tmp_path, env=env, capture_output=True,
                          text=True, timeout=60)
     assert res.returncode == 0, msg
     assert res.stderr.strip() == "", msg
@@ -337,21 +352,24 @@ def test_interpreter_py3_fallback_used(kind: str, tmp_path: Path) -> None:
 @_needs_nt
 def test_cmd_quote_in_first_argument(tmp_path: Path) -> None:
     msg = "cmd launcher mis-parsed a quote-bearing first argument"
-    fake = tmp_path / "fake_root"
-    (fake / "hydra_core").mkdir(parents=True)
-    (fake / "hydra_core" / "__init__.py").write_text("", encoding="utf-8")
+    fake = _fake_cli_root(tmp_path, _ARGV_PY)
     cli = fake / "hydra_core" / "cli.py"
-    cli.write_text(_ARGV_PY, encoding="utf-8")
-    env = _clean_env(HYDRA_PYTHON=sys.executable, HYDRA_ROOT=str(fake))
+    tmpd = tmp_path / "tmpdir"
+    tmpd.mkdir()
+    env = _clean_env(HYDRA_PYTHON=sys.executable, HYDRA_ROOT=str(fake),
+                     TEMP=str(tmpd), TMP=str(tmpd))
     # Raw command-line tails. Embedded quotes are given both unbalanced and, for the
-    # metacharacter case, doubled so the CALLER's own cmd /c parse stays quoted.
+    # metacharacter cases, doubled so the CALLER's own cmd /c parse stays quoted.
     q = chr(34)
+    evil = q + "a" + q + q + " & echo PWNED & " + q + q + q
     raws = [
         "a" + q + "b",
         q,
         "--launcher-root" + q + "x",
-        q + "a" + q + q + " & echo PWNED & " + q + q + q,
+        evil,
         q + "--launcher-root" + q,
+        "--launcher-root " + evil,          # reserved first arg + quote-bearing second
+        "--launcher-root " + q,
     ]
     for raw in raws:
         ref = subprocess.run(f'{q}{sys.executable}{q} {q}{cli}{q} {raw}', cwd=tmp_path,
@@ -361,11 +379,48 @@ def test_cmd_quote_in_first_argument(tmp_path: Path) -> None:
         label = f"{msg}: {raw!r}: rc={res.returncode} out={res.stdout!r} err={res.stderr!r}"
         assert "PWNED" not in res.stdout.splitlines(), label
         assert "PWNED" not in res.stderr, label
-        if raw == q + "--launcher-root" + q:
-            assert res.stdout.strip() == str(fake), label  # reserved arg still works
-            continue
-        assert res.returncode == 0 and res.stderr.strip() == "", label
-        assert json.loads(res.stdout.strip().splitlines()[-1]) ==             json.loads(ref.stdout.strip().splitlines()[-1]), label
+        if raw.startswith(("--launcher-root ", q + "--launcher-root" + q)):
+            assert res.returncode == 0 and res.stdout.strip() == str(fake), label
+        else:
+            assert res.returncode == 0 and res.stderr.strip() == "", label
+            assert json.loads(res.stdout.strip().splitlines()[-1]) ==                 json.loads(ref.stdout.strip().splitlines()[-1]), label
+        assert list(tmpd.iterdir()) == [], "temp file left behind: " + label
+
+
+@_needs_nt
+def test_cmd_launcher_root_without_interpreter(tmp_path: Path) -> None:
+    msg = "cmd --launcher-root required an interpreter"
+    tmpd = tmp_path / "tmpdir"
+    tmpd.mkdir()
+    env = _clean_env(PATH=_sys32_only_path(), TEMP=str(tmpd), TMP=str(tmpd))
+    env.pop("HYDRA_PYTHON", None)
+    res = _run_cmd(["--launcher-root"], tmp_path, env)
+    assert res.returncode == 0, msg + ": " + res.stderr
+    assert Path(res.stdout.strip()).resolve() == REPO.resolve(), msg
+    assert list(tmpd.iterdir()) == [], "temp file left behind"
+    # and a normal command with no interpreter fails cleanly without echoing argv
+    res = _run_cmd(["SECRET-ARGV-TOKEN-1", "tool"], tmp_path, env)
+    assert res.returncode == 127 and "SECRET-ARGV-TOKEN-1" not in res.stdout + res.stderr
+    assert list(tmpd.iterdir()) == [], "temp file left behind"
+
+
+@_needs_bash
+def test_bash_launcher_root_without_interpreter(tmp_path: Path) -> None:
+    d = tmp_path / "emptybin"
+    d.mkdir()
+    tools = ["bash", "dirname"] + (["cygpath"] if shutil.which("cygpath") else [])
+    env = _clean_env(PATH=_restricted_path(d, tools))
+    res = _run_bash(["--launcher-root"], tmp_path, env)
+    assert res.returncode == 0, "bash --launcher-root required an interpreter: " + res.stderr
+    assert Path(res.stdout.strip()).resolve() == REPO.resolve()
+
+
+@pytest.mark.parametrize("kind", _LAUNCHERS)
+def test_cli_nonzero_exit_propagates(kind: str, tmp_path: Path) -> None:
+    fake = _fake_cli_root(tmp_path, "import sys" + chr(10) + "sys.exit(3)" + chr(10))
+    env = _clean_env(HYDRA_PYTHON=sys.executable, HYDRA_ROOT=str(fake))
+    res = (_run_bash if kind == "bash" else _run_cmd)(["tool", "x"], tmp_path, env)
+    assert res.returncode == 3, f"exit status not propagated: {res.returncode} {res.stderr}"
 
 
 @pytest.mark.live_daemon

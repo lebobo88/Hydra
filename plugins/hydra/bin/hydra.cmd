@@ -18,6 +18,28 @@ exit /b 127
 
 :have_root
 if not defined TEMP set "TEMP=%CD%"
+
+rem Reserved first argument, detected BEFORE interpreter selection and WITHOUT ever
+rem placing %1 / %~1 / %* in executed or compared command text (jeb's REM trick):
+rem with echo on, `rem ##HYDRAARG##%1##HYDRAEND##` is only ECHOED (never executed) into
+rem a temp file, whatever %1 holds. The file is then matched with findstr, so the
+rem argument text is never expanded into any command line.
+set "OLDPROMPT=%PROMPT%"
+set "ARGF=%TEMP%\hydra-arg-%RANDOM%%RANDOM%.tmp"
+for %%a in (1) do (
+  >"%ARGF%" (
+    prompt $G
+    @echo on
+    for %%b in (1) do rem ##HYDRAARG##%1##HYDRAEND##
+    @echo off
+  )
+)
+set "PROMPT=%OLDPROMPT%"
+findstr /r /c:"^>rem ##HYDRAARG##--launcher-root##HYDRAEND## *$" "%ARGF%" >nul 2>&1
+set "ISROOT=%ERRORLEVEL%"
+del "%ARGF%" >nul 2>&1
+if "%ISROOT%"=="0" goto :print_root
+
 set "PROBEF=%TEMP%\hydra-probe-%RANDOM%%RANDOM%.txt"
 
 rem An interpreter is accepted only if the probe EXITS 0 AND its whole output is the
@@ -55,11 +77,17 @@ exit /b 0
 set "PYCMD="%HYDRA_PYTHON%""
 goto :have_py
 
+:print_root
+rem A for-variable is substituted after special-character parsing, so & ^ ! ( ) % in
+rem the path are printed literally and never executed or re-parsed.
+for %%I in ("%HROOT%") do echo(%%~I
+exit /b 0
+
 :have_py
-rem %1 / %~1 are never placed in an if/set/for comparison: the reserved first argument
-rem is detected INSIDE the interpreter, and the arguments are only forwarded via %*.
-rem The one interpreter call either prints the root (--launcher-root) or runs
-rem hydra_core.cli exactly like `-m hydra_core.cli` (runpy, alter_sys).
+rem %1 / %~1 are never placed in an if/set/for comparison; arguments are only forwarded
+rem via %*. The one interpreter call runs hydra_core.cli exactly like `-m hydra_core.cli`
+rem (runpy, alter_sys); it also prints the root for a quoted "--launcher-root" argument
+rem (the REM-trick check above sees the quotes and does not match that form).
 set "_HYDRA_LAUNCHER_ROOT=%HROOT%"
 if defined PYTHONPATH goto :ext_pp
 set "PYTHONPATH=%HROOT%"
