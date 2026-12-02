@@ -13,6 +13,12 @@ that one token is verifiable by both systems when they share the same key:
     degraded:  token["sig"] = {"alg": "HMAC-SHA256", "key_id": <id>,
                                 "value": None, "degraded": True}
 
+Key source (W3.4)
+-----------------
+Primary: <HYDRA_HOME or ~/.hydra>/keys/operator.key (see operator_key_path).
+HYDRA_OPERATOR_KEY env is a deprecated fallback used only when the file is
+absent; an insecure file fails closed with no env fallback.
+
 Environment variables
 ---------------------
 HYDRA_OPERATOR_KEY     : hex-encoded (preferred) or UTF-8 key material.
@@ -45,7 +51,10 @@ import json
 import logging
 import os
 import secrets
+import stat
 import time
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 _log = logging.getLogger(__name__)
@@ -70,23 +79,193 @@ _REQUIRED_FIELDS = frozenset({
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+_ENV_KEY = "HYDRA_OPERATOR_KEY"
+_ENV_KEY_ID = "HYDRA_OPERATOR_KEY_ID"
+_DEFAULT_KEY_ID = "default"
+_MAX_KEY_FILE_BYTES = 4096
+_ENV_DEPRECATION_WARNED = False
+
+
+def operator_key_path(environ: Mapping[str, str] = os.environ) -> Path:
+    """Return <HYDRA_HOME or ~/.hydra>/keys/operator.key.
+
+    Resolved ONLY here. There is deliberately no override env var for the
+    key-file location (operator decision 4).
+    """
+    home = environ.get("HYDRA_HOME")
+    base = Path(home) if home else Path.home() / ".hydra"
+    return base / "keys" / "operator.key"
+
+
+def _reset_env_deprecation_warning() -> None:
+    """Test hook: re-arm the warn-once env-key deprecation WARNING."""
+    global _ENV_DEPRECATION_WARNED
+    _ENV_DEPRECATION_WARNED = False
+
+
+def _parse_key_material(raw: str | bytes) -> bytes:
+    """Hex (preferred) or UTF-8, matching Xenia sign.py _load_key behaviour."""
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    try:
+        return bytes.fromhex(text)
+    except ValueError:
+        return text.encode("utf-8")
+
+
+def _is_reparse(st: os.stat_result) -> bool:
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return os.name == "nt" and bool(attrs & reparse)
+
+
+def _insecure_path_reason(path: Path) -> tuple[str | None, os.stat_result]:
+    """Pre-open check: refuse a symlink or (on nt) a reparse point.
+
+    Returns (reason|None, lstat result) so the caller can compare the opened
+    handle against what was checked (closes the check-then-open swap window).
+    """
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return "key_file_is_symlink", st
+    if _is_reparse(st):
+        return "key_file_is_reparse_point", st
+    return None, st
+
+
+def _read_key_file(path: Path) -> tuple[bytes | None, str]:
+    """Return (key_bytes|None, status); status in {"ok","absent","insecure"}.
+
+    A present-but-insecure/unreadable file is "insecure" (fail closed).
+    Log lines name only the path and a static reason, never key content.
+    """
+    from hydra_core.gateway_identity import key_permission_problem
+
+    try:
+        reason, pre = _insecure_path_reason(path)
+    except FileNotFoundError:
+        return None, "absent"
+    except OSError:
+        _log.error("operator key file unreadable (stat failed): %s", path)
+        return None, "insecure"
+    if reason:
+        _log.error("operator key file refused (%s): %s", reason, path)
+        return None, "insecure"
+
+    # O_NONBLOCK: a FIFO at the key path must not block open() forever; the
+    # open returns at once and the fstat S_ISREG check below refuses it.
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None, "absent"
+    except OSError:
+        _log.error("operator key file unreadable (open failed): %s", path)
+        return None, "insecure"
+    try:
+        try:
+            st = os.fstat(fd)
+            problem = None
+            if (st.st_dev, st.st_ino) != (pre.st_dev, pre.st_ino):
+                problem = "key_file_swapped_after_check"
+            elif _is_reparse(st):
+                problem = "key_file_is_reparse_point"
+            elif not stat.S_ISREG(st.st_mode):
+                problem = "key_file_not_regular"
+            if problem is None:
+                posix = os.name != "nt"
+                euid = os.geteuid() if hasattr(os, "geteuid") else 0
+                problem = key_permission_problem(st.st_mode, st.st_uid, euid, posix)
+        except BaseException:
+            os.close(fd)
+            raise
+        if problem:
+            _log.error("operator key file refused (%s): %s", problem, path)
+            os.close(fd)
+            return None, "insecure"
+        with os.fdopen(fd, "rb") as fh:  # takes ownership of fd
+            data = fh.read(_MAX_KEY_FILE_BYTES + 1)
+    except OSError:
+        _log.error("operator key file unreadable (read failed): %s", path)
+        return None, "insecure"
+    if len(data) > _MAX_KEY_FILE_BYTES:
+        _log.error("operator key file refused (too_large): %s", path)
+        return None, "insecure"
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        _log.error("operator key file refused (not_utf8): %s", path)
+        return None, "insecure"
+    if not text:
+        _log.error("operator key file refused (empty): %s", path)
+        return None, "insecure"
+    return _parse_key_material(text), "ok"
+
+
 def _load_operator_key() -> tuple[bytes | None, str]:
     """Return (key_bytes, key_id).
 
-    key_bytes is None when HYDRA_OPERATOR_KEY is unset (degraded mode).
-    Accepts hex-encoded key (preferred — allows arbitrary bytes) or plain
-    UTF-8, matching Xenia sign.py _load_key behaviour.
-    The key is NEVER embedded in any return value.
+    Order: (1) key file <HYDRA_HOME>/keys/operator.key; a present but
+    insecure file is degraded (None) with NO env fallback. (2) If the file is
+    absent, HYDRA_OPERATOR_KEY from env (deprecated; warns once per process).
+    The file wins when both exist. key_bytes is None in degraded mode.
+    The key is NEVER embedded in any return value or log line.
     """
-    raw = os.environ.get("HYDRA_OPERATOR_KEY", "")
+    global _ENV_DEPRECATION_WARNED
+    key_id = os.environ.get(_ENV_KEY_ID, _DEFAULT_KEY_ID)
+    path = operator_key_path()
+    key_bytes, status = _read_key_file(path)
+    if status == "ok":
+        return key_bytes, key_id
+    if status == "insecure":
+        return None, key_id
+
+    raw = os.environ.get(_ENV_KEY, "")
     if not raw:
-        return None, "default"
-    key_id = os.environ.get("HYDRA_OPERATOR_KEY_ID", "default")
-    try:
-        key_bytes = bytes.fromhex(raw)
-    except ValueError:
-        key_bytes = raw.encode("utf-8")
-    return key_bytes, key_id
+        return None, _DEFAULT_KEY_ID
+    if not _ENV_DEPRECATION_WARNED:
+        _ENV_DEPRECATION_WARNED = True
+        _log.warning(
+            "%s is deprecated as the operator key source; move the key to %s",
+            _ENV_KEY, path,
+        )
+    return _parse_key_material(raw), key_id
+
+
+def operator_key_configured() -> bool:
+    """True iff a usable operator key is currently resolvable."""
+    key_bytes, _ = _load_operator_key()
+    return key_bytes is not None
+
+
+def write_operator_key_file(path: Path | str, key_bytes: bytes) -> Path:
+    """Create the key file (dir 0o700, file 0o600, O_EXCL). Never overwrites."""
+    p = Path(path)
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(str(p), flags, 0o600)  # FileExistsError if present
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(key_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+    return p
+
+
+def scrub_operator_key(env: Mapping[str, str]) -> dict:
+    """Return a copy of *env* without the operator key env vars."""
+    return {k: v for k, v in env.items() if k not in (_ENV_KEY, _ENV_KEY_ID)}
+
+
+def child_env(base: Mapping[str, str] | None = None, *,
+              needs_operator_key: bool = False) -> dict:
+    """Environment for a child process; scrubs the operator key by default."""
+    src = os.environ if base is None else base
+    return dict(src) if needs_operator_key else scrub_operator_key(src)
 
 
 def _canonical_body(token_dict: dict) -> bytes:
@@ -133,7 +312,9 @@ def _is_valid_exp(value: Any) -> bool:
 # Public API — mint
 # ---------------------------------------------------------------------------
 
-def mint_capability(payload: dict, *, now: int | None = None) -> dict:
+def mint_capability(
+    payload: dict, *, now: int | None = None, force_degraded: bool = False,
+) -> dict:
     """Sign *payload* and return a new dict with a 'sig' envelope appended.
 
     Payload fields
@@ -212,7 +393,10 @@ def mint_capability(payload: dict, *, now: int | None = None) -> dict:
         else:
             result["exp"] = result["issued_at"] + 900  # 15-min default
 
-    key_bytes, key_id = _load_operator_key()
+    if force_degraded:
+        key_bytes, key_id = None, os.environ.get(_ENV_KEY_ID, _DEFAULT_KEY_ID)
+    else:
+        key_bytes, key_id = _load_operator_key()
 
     if key_bytes is None:
         result[_SIG_FIELD] = {
@@ -565,6 +749,7 @@ def mint_for_approval(
     pending_hitl: dict,
     operator: str,
     ttl_seconds: int = 900,
+    force_degraded: bool = False,
 ) -> dict:
     """Mint an operator-capability token for a HITL approval event.
 
@@ -623,7 +808,7 @@ def mint_for_approval(
         "issued_at": ts_now,
         "exp": ts_now + ttl_seconds,
     }
-    return mint_capability(payload, now=ts_now)
+    return mint_capability(payload, now=ts_now, force_degraded=force_degraded)
 
 
 # ---------------------------------------------------------------------------
