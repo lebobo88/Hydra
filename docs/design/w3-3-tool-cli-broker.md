@@ -148,3 +148,4 @@ Tracked in Hydra#97:
 - Under `enforce`, operator CLI use is denied (RD2).
 - The `bin/` PATH behaviour in subagent Bash and Windows Git Bash is undocumented. `pm1-bin-path-validation` is the check, and its failure is a revision gate.
 - Known test failure, operator decision on Hydra#119: `tests/test_native_pack_dispatch.py::test_active_source_packs_are_host_attended_native_plugins` fails before this work and is tracked separately. It is the only tolerated failure at full-suite gates. Any other failure blocks completion.
+- The pip-installed `hydra` console script shadowed the plugin launcher depending on PATH order (Hydra#215); it was renamed `hydra-cli`.
