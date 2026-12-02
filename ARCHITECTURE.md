@@ -673,7 +673,7 @@ interpreter); setting `HYDRA_PYTHON` skips the probe. Subagent Bash and Windows
 Git Bash `bin/` handling are undocumented; `pm1-bin-path-validation` checks that a bare `hydra` resolves to
 `<repo>/plugins/hydra/bin/hydra` in both contexts, and its failure blocks
 completion. A pip-installed `hydra` console script can shadow the launcher
-depending on PATH order, so pm1 checks the resolved path.
+depending on PATH order, so pm1 checks the resolved path. The pip script is now `hydra-cli` (Hydra#215).
 
 ### 6f. AgentMesh enrollment (the binding control plane)
 
