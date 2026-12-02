@@ -30,7 +30,7 @@ dev = [
 ]
 
 [project.scripts]
-hydra = "hydra_core.cli:main"
+hydra-cli = "hydra_core.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["hydra_core*"]

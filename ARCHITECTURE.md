@@ -562,6 +562,119 @@ See `mcp_servers/hydra_gateway/server.py` `AsyncBackendPool._connect_timeout_for
 
 See `docs/MCP_SETUP.md` for migration and setup instructions.
 
+#### Tool CLI and loopback broker (W3.3)
+
+`hydra tool` (Hydra#96) lets an agent in a Claude Code Bash shell call a
+governed gateway tool without spawning its own backend processes. The CLI is a
+second route into the same gateway core and never decides policy. Design note:
+`docs/design/w3-3-tool-cli-broker.md`. Forms (each also accepts `--no-fallback`):
+
+```
+hydra tool list
+hydra tool describe <server> <tool>
+hydra tool call <server> <tool> [json-args | -]
+```
+
+`json-args` is one JSON object, or `-` to read it from stdin; omitted means `{}`.
+
+**Files.**
+
+| File | Role |
+|------|------|
+| `hydra_core/gateway_broker.py` | Loopback broker: server, client, endpoint files, outcome classes |
+| `mcp_servers/hydra_gateway/server.py` | `GatewayCore.dispatch` (shared), broker lifecycle in `run()`, stale sweep |
+| `hydra_core/tool_cli.py`, `hydra_core/cli.py` | `hydra tool` commands, fallback rules, exit codes |
+| `plugins/hydra/bin/hydra`, `hydra.cmd` | Bare `hydra` launcher for the Bash tool PATH |
+
+**Broker.** Bound to the literal `127.0.0.1` (port 0); `serve()` raises for any
+other host or a non-loopback bound address, and non-loopback peers are dropped.
+Auth is a mutual HMAC-SHA256 challenge-response: the server MAC covers both
+nonces and the request and response digests, the client MAC both nonces and the
+request digest; the server verifies the client MAC before the handler runs. The
+token never crosses the socket. Frames are size-capped (4 MiB request, 32 MiB
+response), the server-side handshake times out after 5 s, and each connection
+carries one request. Each gateway writes a per-process endpoint file
+`<HYDRA_HOME or ~/.hydra>/broker/gw-<pid>-<instance8>.json` (0600, exclusive
+create, atomic rename), last, so a visible file means a listening broker. The
+client opens it nonblocking and checks the directory chain: descriptor-relative
+(`O_NOFOLLOW|O_DIRECTORY`) on POSIX; `lstat`/reparse-point by pathname on
+Windows, which leaves a documented check-to-open window. Start is fail-soft: a
+failure emits `gateway.broker.start_failed` and the gateway runs without a
+broker. At startup the gateway sweeps another instance's file only on a
+definitive connect refusal (`ConnectionRefusedError`/WinError 10061, 0.5 s
+probe); it never uses `os.kill` and never sweeps its own pid. On shutdown
+`run()` closes the listener and removes its file, with an `atexit` backstop.
+
+**Env switches.**
+
+| Variable | Effect |
+|----------|--------|
+| `HYDRA_GATEWAY_BROKER=off` | Gateway does not start the broker |
+| `HYDRA_TOOL_FALLBACK=off` | CLI never falls back in-process (same as `--no-fallback`); an `absent` outcome then prints `gateway.broker_unavailable`, exit 2 |
+| `HYDRA_ROOT` | Launcher checkout root (first in discovery order) |
+| `HYDRA_PYTHON` | Launcher interpreter override; used as given, never probed (see Launcher and PATH) |
+
+**Attribution rule.** `GatewayCore.dispatch` serves MCP calls (`route='mcp'`,
+stamped) and CLI/broker calls (`route='cli'`). It resolves identity itself, via
+`_resolve_call_identity`, before any governed call. On the CLI route any client
+`_hydra_ctx` stamp is stripped and discarded unverified, so identity is unbound.
+Identity mode (`HYDRA_GATEWAY_IDENTITY_MODE`, read per call): under `off` nothing
+is resolved; under `audit` the unstamped call resolves as missing, the gateway
+emits `gateway.identity.missing` and the call proceeds; under `enforce` the
+resolution sets an identity denial, and the call is refused with
+`gateway.identity_denied`, reason `missing`. The broker token authenticates the
+transport only and never grants identity.
+
+**Dispatch split.** `GatewayCore.dispatch` handles meta-tools (`gateway.*`)
+directly through `_handle_meta_tool`, without `governed_call`. It hands routed
+backend calls (and uncatalogued `server__tool` names) to `governed_call`, which
+runs in this order: the identity denial set by dispatch, if any; the catalog
+check (`gateway.catalog_refused`); RBAC via `check_tool_rbac`
+(`gateway.rbac_denied`; in shadow mode it emits `gateway.identity.would_deny`
+and proceeds); the venom gate (`gateway.venom_refused`); then the backend call.
+Telemetry events are `gateway.call.allow`, `gateway.call.deny`,
+`gateway.call.refuse` and `gateway.call.error`. Both routes share this logic, so
+payloads match when the effective identity and policy context match. They need not match otherwise:
+under `enforce` a validly stamped MCP call can succeed where the equivalent CLI
+call is denied, because the CLI route is unbound.
+
+**Outcome classes.**
+
+| kind | When | Effect |
+|------|------|--------|
+| `absent` | Pre-dispatch: no file, refused, timeout, no or garbage hello | Next candidate (newest first); fallback allowed once all are absent |
+| `auth_failed` | Pre-dispatch: endpoint file fails security checks | Exit 2, no fallback |
+| `indeterminate` | Post-dispatch: timeout, dropped connection, bad response MAC | Exit 2 with `gateway.broker_indeterminate`; no fallback, no retry |
+| `ok` | Response MAC verified | Print the gateway's response (a text response is printed as returned) |
+
+**No fallback after dispatch.** Once the authenticated request frame is written
+the gateway may have run the tool, so a retry or stdio fallback could repeat a
+side effect. The in-process fallback (`route='cli'`, unbound, audited as
+`gateway.cli.fallback`) is reachable only when every candidate is `absent`.
+Exit codes: 0 ok, 1 governed refusal or backend failure, 2 usage, transport,
+`auth_failed` or `indeterminate`, 127 launcher cannot find the checkout. Argv is
+never echoed in errors.
+
+**Launcher and PATH.** Claude Code documents plugin `bin/` files as on the Bash
+tool's PATH while the plugin is enabled
+([docs](https://code.claude.com/docs/en/plugins/components.md#executables)).
+This is a Claude Code host-interface capability only; the Hydra gateway stays
+authoritative for identity and RBAC, and PATH placement grants no authority.
+The launcher never reads `CLAUDE_PLUGIN_ROOT`. Root order: `HYDRA_ROOT`, the
+`../../..` script anchor, then `$AIAPP_BASE/Hydra`; otherwise exit 127. It
+accepts an automatically discovered interpreter (`python`, `python3`, `py -3`)
+only if a probe exits 0 and prints the exact sentinel `HYDRA_PY_OK` (Python
+3.11+), so Store stubs are rejected. `HYDRA_PYTHON`, when set, bypasses that
+check: `bin/hydra` runs it as the single command word and `hydra.cmd` runs it
+quoted, with no probe or version check, so the operator owns its validity.
+`--launcher-root` prints the resolved root. `hydra.cmd` exits 126 when it cannot
+probe because TEMP is unusable (or cannot inspect arguments and finds no
+interpreter); setting `HYDRA_PYTHON` skips the probe. Subagent Bash and Windows
+Git Bash `bin/` handling are undocumented; `pm1-bin-path-validation` checks that a bare `hydra` resolves to
+`<repo>/plugins/hydra/bin/hydra` in both contexts, and its failure blocks
+completion. A pip-installed `hydra` console script can shadow the launcher
+depending on PATH order, so pm1 checks the resolved path. The pip script is now `hydra-cli` (Hydra#215).
+
 ### 6f. AgentMesh enrollment (the binding control plane)
 
 Hydra is an enrolled member of **[AgentMesh](https://github.com/lebobo88/AgentMesh)**,

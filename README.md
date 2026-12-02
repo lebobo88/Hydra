@@ -309,7 +309,7 @@ The plugin also ships reference skills that are not entry points: `plan`, `hitl-
 
 ## CLI
 
-`pip install -e .` provides the `hydra` command (equivalent to `python -m hydra_core.cli`). `--project` sets the project root; it defaults to the current directory.
+`pip install -e .` installs the `hydra-cli` console script (equivalent to `python -m hydra_core.cli`). A bare `hydra` is the plugin launcher `plugins/hydra/bin/hydra` on the Claude Code Bash tool PATH, which accepts the same subcommands (Hydra#215). `--project` sets the project root; it defaults to the current directory.
 
 | Group | Subcommands |
 |---|---|

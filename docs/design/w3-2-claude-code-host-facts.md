@@ -49,3 +49,28 @@ Sources:
   - the issuing tool would also be callable by agents;
   - the docs do not show that an `mcp_tool` hook can return an `updatedInput` object.
 - `headersHelper` runs per connection, and only for HTTP, SSE and WebSocket servers. It carries no agent identity, so it does not help a stdio gateway.
+
+## Plugin bin/ on the Bash tool PATH
+
+Checked on 2026-12-01 against the official Claude Code docs (untrusted documentation excerpts). A host-interface capability. Hydra's gateway stays authoritative for identity and RBAC.
+
+Sources:
+
+- https://code.claude.com/docs/en/plugins/components.md#executables
+- https://code.claude.com/docs/en/plugins/manifest-reference.md#standard-layout
+- https://code.claude.com/docs/en/plugins/loading.md#in-place-and-copied-plugins
+
+Documented:
+
+- Files in `bin/` at the plugin root are on the `PATH` of the Bash tool's shell while the plugin is enabled, so Claude can run them as bare commands.
+- A PowerShell command outside the sandbox finds them on its `PATH` too. A sandboxed PowerShell command does not.
+- Relative-path plugins in a local-path marketplace load in place. Hydra (`hydra@hydra-local`) loads in place from `C:\AiAppDeployments\Hydra\plugins\hydra`.
+- Plugin env vars such as `CLAUDE_PLUGIN_ROOT` are not present in the environment of commands run through the Bash tool, in the main session or in a subagent.
+
+Not documented:
+
+- A minimum Claude Code version for `bin/` on PATH.
+- Windows Git Bash handling of `bin/` entries (executable bit, `.cmd`/`.exe`/PATHEXT).
+- Whether `bin/` is on PATH for subagent Bash calls.
+
+Consequence: the launcher never reads `CLAUDE_PLUGIN_ROOT`. It resolves the root from `HYDRA_ROOT`, then the `../../..` script anchor, then `$AIAPP_BASE/Hydra`. The step `pm1-bin-path-validation` checks a bare `hydra` in both a subagent's Bash and the operator's main session. Failure is a revision gate. See `docs/design/w3-3-tool-cli-broker.md`.

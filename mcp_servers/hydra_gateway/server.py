@@ -18,11 +18,15 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import atexit
+import contextlib
 import copy
 import dataclasses
 import json
 import logging
 import os
+import secrets
+import socket
 import sys
 import threading
 import time
@@ -44,6 +48,7 @@ from hydra_core.control_plane_timeouts import (  # noqa: E402
     finalize_timeout_s,
 )
 from hydra_core.dispatcher import BACKEND_REGISTRY, _load_backend_registry, _strip_comments  # noqa: E402
+from hydra_core import gateway_broker  # noqa: E402
 from hydra_core import gateway_identity  # noqa: E402
 from hydra_core import gateway_runtime  # noqa: E402
 from hydra_core.gateway_runtime import GatewayCallContext, emit_event, governed_call  # noqa: E402
@@ -925,75 +930,63 @@ def _resolve_call_identity(
         return gctx
 
 
-def main() -> None:
-    try:
-        from mcp.server import Server
-        from mcp.server.stdio import stdio_server
-        import mcp.types as t
-    except ImportError:
-        sys.stderr.write("hydra-gateway: mcp SDK required. pip install mcp\n")
-        sys.exit(1)
+def _cli_raw_stamp(arguments: Any) -> tuple[Any, None]:
+    """W3.3 D2: the CLI/broker route is unbound. Strip any ``_hydra_ctx`` from
+    the client args, discard it unverified, and return ``raw_stamp=None``."""
+    clean_args, _discarded = gateway_identity.strip_stamp(arguments)
+    return clean_args, None
 
-    specs = _load_backend_registry()
 
-    project_root = _HERE.parents[2]
-    shed = build_default_shed()
-    packs = discover_squads(project_root)
-    tree = ProgressiveDisclosureTree(shed, packs)
+class GatewayCore:
+    """Per-call gateway logic shared by the MCP handler and the CLI broker."""
 
-    # Build tool list from static catalog — no live connections at startup.
-    # Backends are connected on-demand when call_tool is invoked. The schema
-    # cache (warmed offline by refresh_schemas) overlays real backend schemas
-    # so advertised tools carry typed params; absent a cache we fall back to
-    # the hand-seeded SCHEMA_OVERRIDES, then {"type":"object"}.
-    schema_cache = _load_schema_cache()
-    # Overlay warmed schemas onto the shed so describe/navigate match the
-    # advertised list, then build the advertised tool list.
-    _apply_schema_cache_to_shed(shed, schema_cache)
-    cached_tools = _build_static_tool_list(shed, specs, schema_cache)
+    def __init__(self, *, specs: dict[str, dict[str, Any]], project_root: Path,
+                 pool: Any, shed: Any, packs: Any, tree: Any,
+                 cached_tools: list[dict[str, Any]],
+                 tool_routing: dict[str, tuple[str, str]],
+                 tool_schemas: dict[str, dict[str, Any]],
+                 gctx: GatewayCallContext) -> None:
+        self.specs = specs
+        self.project_root = project_root
+        self.pool = pool
+        self.shed = shed
+        self.packs = packs
+        self.tree = tree
+        self.cached_tools = cached_tools
+        self._tool_routing = tool_routing
+        self._tool_schemas = tool_schemas
+        self.gctx = gctx
 
-    # Explicit routing lookup: tool display name → (backend_server, backend_tool).
-    # Avoids fragile string splitting on "__".
-    _tool_routing: dict[str, tuple[str, str]] = {
-        pt["name"]: (pt["_backend_server"], pt["_backend_tool"])
-        for pt in cached_tools
-    }
-    # Display name → advertised inputSchema, for the defensive coercion guard.
-    _tool_schemas: dict[str, dict[str, Any]] = {
-        pt["name"]: pt.get("inputSchema", {}) for pt in cached_tools
-    }
-
-    # The pool handles on-demand connections for call_tool proxying.
-    pool = AsyncBackendPool(specs)
-    # W3.1: every backend call goes through governed_call (catalog -> RBAC ->
-    # venom -> backend). The backend proxy (timeouts, cancel handling) is the
-    # unchanged pool.call_tool.
-    gctx = _gateway_call_ctx(shed, packs, pool.call_tool, project_root)
-
-    server = Server("hydra-gateway")
-
-    @server.list_tools()
-    async def _list_tools():
-        tools = [
-            t.Tool(
-                name=pt["name"],
-                description=pt["description"],
-                inputSchema=_advertised_schema(pt.get("inputSchema", {"type": "object"})),
-            )
-            for pt in cached_tools
+    def list_tools_payload(self) -> list[dict[str, Any]]:
+        """Advertised tools (backend-routed then meta) as plain dicts."""
+        tools: list[dict[str, Any]] = [
+            {
+                "name": pt["name"],
+                "description": pt["description"],
+                "inputSchema": _advertised_schema(
+                    pt.get("inputSchema", {"type": "object"})),
+            }
+            for pt in self.cached_tools
         ]
         for name, schema in META_TOOL_SCHEMAS.items():
-            tools.append(t.Tool(
-                name=name,
-                description=schema["description"],
-                inputSchema=_advertised_schema(schema["inputSchema"]),
-            ))
+            tools.append({
+                "name": name,
+                "description": schema["description"],
+                "inputSchema": _advertised_schema(schema["inputSchema"]),
+            })
         return tools
 
-    @server.call_tool()
-    async def _call_tool(name: str, arguments: dict):
-        # W3.2: the stamp never reaches a backend or meta-tool; strip it first.
-        clean_args, raw_stamp = gateway_identity.strip_stamp(arguments)
+    async def dispatch(self, name: str, arguments: Any, *, route: str) -> str:
+        """Return the exact JSON text of a tool call. ``route='mcp'`` verifies
+        the client stamp; ``route='cli'`` discards it and resolves unbound."""
+        if route == "cli":
+            clean_args, raw_stamp = _cli_raw_stamp(arguments)
+        else:
+            # W3.2: the stamp never reaches a backend or meta-tool; strip it first.
+            clean_args, raw_stamp = gateway_identity.strip_stamp(arguments)
+        gctx = self.gctx
+        packs = self.packs
+        project_root = self.project_root
         if name in META_TOOL_SCHEMAS:
             try:
                 meta_ctx = _resolve_call_identity(
@@ -1006,15 +999,12 @@ def main() -> None:
                             meta_ctx.identity_denial), meta_ctx)
                 else:
                     result = await _handle_meta_tool(
-                        name, clean_args, pool, shed, packs, tree)
+                        name, clean_args, self.pool, self.shed, packs, self.tree)
             except (asyncio.CancelledError, Exception) as exc:
                 logger.error("meta-tool %s failed: %s", name, exc, exc_info=True)
                 result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
             from hydra_core.strict_json import dumps_tool_response_safe
-            return [t.TextContent(
-                type="text",
-                text=dumps_tool_response_safe(result, label=f"tool_response:{name}"),
-            )]
+            return dumps_tool_response_safe(result, label=f"tool_response:{name}")
 
         # P1.4: guard the backend-routed calls the same way the meta-tool branch
         # above is guarded. pool.call_tool contains its own timeouts/errors into
@@ -1022,24 +1012,22 @@ def main() -> None:
         # anyio cancel-scope RuntimeError ("Attempted to exit a cancel scope...")
         # asynchronously during teardown. If that escapes this handler it
         # propagates into server.run and closes the WHOLE gateway stdio loop
-        # ("Connection closed" → forced /mcp reconnect). Contain it to THIS call.
+        # ("Connection closed" -> forced /mcp reconnect). Contain it to THIS call.
         try:
-            route = _tool_routing.get(name)
-            if route:
-                backend_server, backend_tool = route
+            routed = self._tool_routing.get(name)
+            if routed:
+                backend_server, backend_tool = routed
                 call_ctx = _resolve_call_identity(
                     name, raw_stamp, clean_args, gctx,
                     backend_server, backend_tool, packs, project_root)
                 # Defensive coercion: cast string scalars to the advertised type
                 # so numeric/boolean params survive even if a caller sent a string.
-                arguments = _coerce_args_to_schema(clean_args, _tool_schemas.get(name))
+                arguments = _coerce_args_to_schema(
+                    clean_args, self._tool_schemas.get(name))
                 result = await governed_call(
                     backend_server, backend_tool, arguments, call_ctx)
                 from hydra_core.strict_json import dumps_tool_response_safe
-                return [t.TextContent(
-                    type="text",
-                    text=dumps_tool_response_safe(result, label=f"tool_response:{name}"),
-                )]
+                return dumps_tool_response_safe(result, label=f"tool_response:{name}")
 
             # Fallback for dynamically-discovered tools not in the static catalog
             if "__" in name:
@@ -1053,29 +1041,217 @@ def main() -> None:
                     result = await governed_call(
                         parts[0], parts[1], clean_args, call_ctx)
                     from hydra_core.strict_json import dumps_tool_response_safe
-                    return [t.TextContent(
-                        type="text",
-                        text=dumps_tool_response_safe(result, label=f"tool_response:{name}"),
-                    )]
+                    return dumps_tool_response_safe(result, label=f"tool_response:{name}")
         except (asyncio.CancelledError, Exception) as exc:
             logger.error("gateway call_tool %s failed: %s", name, exc, exc_info=True)
-            return [t.TextContent(type="text", text=json.dumps({
+            return json.dumps({
                 "status": "failed",
                 "error": f"{type(exc).__name__}: {exc}",
                 "tool": name,
-            }, default=str))]
+            }, default=str)
 
-        return [t.TextContent(type="text", text=json.dumps({
+        return json.dumps({
             "status": "failed",
             "error": f"unknown tool: {name}. Use gateway.search to find tools.",
-        }))]
+        })
+
+
+def build_gateway_core(
+    specs: dict[str, dict[str, Any]], project_root: Path, *, pool: Any,
+) -> GatewayCore:
+    """Build the shared gateway core (catalog, routing, governed ctx)."""
+    shed = build_default_shed()
+    packs = discover_squads(project_root)
+    tree = ProgressiveDisclosureTree(shed, packs)
+
+    # Build tool list from static catalog -- no live connections at startup.
+    # Backends are connected on-demand when call_tool is invoked. The schema
+    # cache (warmed offline by refresh_schemas) overlays real backend schemas
+    # so advertised tools carry typed params; absent a cache we fall back to
+    # the hand-seeded SCHEMA_OVERRIDES, then {"type":"object"}.
+    schema_cache = _load_schema_cache()
+    # Overlay warmed schemas onto the shed so describe/navigate match the
+    # advertised list, then build the advertised tool list.
+    _apply_schema_cache_to_shed(shed, schema_cache)
+    cached_tools = _build_static_tool_list(shed, specs, schema_cache)
+
+    # Explicit routing lookup: tool display name -> (backend_server, backend_tool).
+    # Avoids fragile string splitting on "__".
+    tool_routing: dict[str, tuple[str, str]] = {
+        pt["name"]: (pt["_backend_server"], pt["_backend_tool"])
+        for pt in cached_tools
+    }
+    # Display name -> advertised inputSchema, for the defensive coercion guard.
+    tool_schemas: dict[str, dict[str, Any]] = {
+        pt["name"]: pt.get("inputSchema", {}) for pt in cached_tools
+    }
+    # W3.1: every backend call goes through governed_call (catalog -> RBAC ->
+    # venom -> backend). The backend proxy (timeouts, cancel handling) is the
+    # unchanged pool.call_tool.
+    gctx = _gateway_call_ctx(shed, packs, pool.call_tool, project_root)
+    return GatewayCore(
+        specs=specs, project_root=project_root, pool=pool, shed=shed,
+        packs=packs, tree=tree, cached_tools=cached_tools,
+        tool_routing=tool_routing, tool_schemas=tool_schemas, gctx=gctx)
+
+
+# --------------------------------------------------------------------------- #
+# W3.3 broker wiring (Hydra#96). The broker authenticates the transport only;
+# every call it serves goes through GatewayCore.dispatch(route='cli').
+# --------------------------------------------------------------------------- #
+
+_WINERROR_REFUSED = 10061
+
+
+def _probe_endpoint(host: str, port: int, timeout: float = 0.5) -> str:
+    """Classify a TCP connect: 'refused' (definitive), 'timeout' or 'other'.
+
+    Test seam. Only 'refused' lets the stale sweep remove a file; a live
+    listener, a timeout and every other error all map to a keep.
+    """
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except ConnectionRefusedError:
+        return "refused"
+    except (TimeoutError, socket.timeout):
+        return "timeout"
+    except OSError as exc:
+        return "refused" if getattr(exc, "winerror", None) == _WINERROR_REFUSED else "other"
+    try:
+        sock.close()
+    except OSError:
+        pass
+    return "other"
+
+
+def _sweep_stale_endpoints(environ: dict[str, str] | Any) -> None:
+    """Remove another instance's endpoint file ONLY on a definitive refusal.
+
+    Never touches this pid's file and never uses os.kill.
+    """
+    own_pid = os.getpid()
+    for cand in gateway_broker.read_candidates(environ):
+        ep = cand.endpoint
+        if ep is None or ep.pid == own_pid:
+            continue
+        if _probe_endpoint(ep.host, ep.port, 0.5) == "refused":
+            gateway_broker.remove_endpoint(cand.path)
+
+
+class _BrokerHandle:
+    """A running broker plus its endpoint file; torn down in run()'s finally."""
+
+    def __init__(self, listener: Any, path: Path) -> None:
+        self.listener = listener
+        self.path = path
+        self._backstop = lambda: gateway_broker.remove_endpoint(self.path)
+        atexit.register(self._backstop)
+
+    def disarm(self) -> None:
+        atexit.unregister(self._backstop)
+
+
+def _broker_handler(core: GatewayCore) -> Any:
+    """Map broker ops onto the shared core. Payload errors never raise."""
+
+    def _bad(msg: str) -> str:
+        from hydra_core.strict_json import dumps_tool_response_safe
+        return dumps_tool_response_safe(
+            {"status": "failed", "error": msg}, label="broker_response")
+
+    async def handler(op: str, payload: Any) -> Any:
+        if op == "list":
+            return core.list_tools_payload()
+        if not isinstance(payload, dict):
+            return _bad("invalid payload")
+        if op == "call":
+            server, tool, args = payload.get("server"), payload.get("tool"), payload.get("args", {})
+            if not isinstance(server, str) or not isinstance(tool, str)                     or not isinstance(args, dict):
+                return _bad("invalid call payload")
+            return await core.dispatch(f"{server}__{tool}", args, route="cli")
+        if op == "describe":
+            return await core.dispatch("gateway.describe", payload, route="cli")
+        return _bad("unknown op")
+
+    return handler
+
+
+async def _start_broker(core: GatewayCore, environ: Any) -> _BrokerHandle | None:
+    """Sweep, serve, then write the endpoint file LAST. Fail-soft: any failure
+    emits gateway.broker.start_failed (error class only) and leaves no file."""
+    if str(environ.get("HYDRA_GATEWAY_BROKER", "")).strip().lower() == "off":
+        return None
+    listener = None
+    try:
+        try:
+            await asyncio.to_thread(_sweep_stale_endpoints, environ)
+        except Exception:  # a sweep problem never blocks the broker
+            logger.debug("stale endpoint sweep failed", exc_info=True)
+        token = secrets.token_bytes(gateway_broker.TOKEN_BYTES).hex()
+        listener = await gateway_broker.serve(_broker_handler(core), token)
+        instance_id = secrets.token_hex(8)
+        try:
+            path = gateway_broker.write_endpoint(
+                environ, token, listener.port, instance_id)
+        except BaseException:
+            await listener.close()
+            listener = None
+            raise
+    except Exception as exc:
+        if listener is not None:
+            with contextlib.suppress(Exception):
+                await listener.close()
+        emit_event(core.gctx, "gateway.broker.start_failed",
+                   {"error_class": type(exc).__name__})
+        return None
+    emit_event(core.gctx, "gateway.broker.started",
+               {"port": listener.port, "instance_id": instance_id})
+    return _BrokerHandle(listener, path)
+
+
+def main() -> None:
+    try:
+        from mcp.server import Server
+        from mcp.server.stdio import stdio_server
+        import mcp.types as t
+    except ImportError:
+        sys.stderr.write("hydra-gateway: mcp SDK required. pip install mcp\n")
+        sys.exit(1)
+
+    specs = _load_backend_registry()
+
+    project_root = _HERE.parents[2]
+    # The pool handles on-demand connections for call_tool proxying.
+    pool = AsyncBackendPool(specs)
+    core = build_gateway_core(specs, project_root, pool=pool)
+
+    server = Server("hydra-gateway")
+
+    @server.list_tools()
+    async def _list_tools():
+        return [t.Tool(**tp) for tp in core.list_tools_payload()]
+
+    @server.call_tool()
+    async def _call_tool(name: str, arguments: dict):
+        return [t.TextContent(
+            type="text", text=await core.dispatch(name, arguments, route="mcp"))]
 
     async def run() -> None:
-        async with stdio_server() as (r, w):
+        broker = await _start_broker(core, os.environ)
+        try:
+            async with stdio_server() as (r, w):
+                try:
+                    await server.run(r, w, server.create_initialization_options())
+                except (asyncio.CancelledError, Exception) as exc:
+                    logger.critical("Gateway server exiting: %s", exc, exc_info=True)
+        finally:
             try:
-                await server.run(r, w, server.create_initialization_options())
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.critical("Gateway server exiting: %s", exc, exc_info=True)
+                if broker is not None:
+                    try:
+                        await broker.listener.close()
+                    finally:
+                        gateway_broker.remove_endpoint(broker.path)
+                        broker.disarm()
             finally:
                 await pool.close()
 
