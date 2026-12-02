@@ -669,7 +669,13 @@ def _cmd_doctor(args) -> int:
         # E2-5: names of backends whose env holds an inline-secret-shaped value.
         # Shape check only — no value is ever read into the message.
         _inline_hits: list[str] = []
-        if os.environ.get("HYDRA_OPERATOR_KEY"):
+        from .auth import capability as _cap_mod
+
+        # Key file (preferred source): present AND secure. Status only; the
+        # key material is never read into a message.
+        if _cap_mod._read_key_file(_cap_mod.operator_key_path())[1] == "ok":
+            _wsauth_src = "key_file"
+        elif _cap_mod.operator_key_configured():
             _wsauth_src = "env"
         try:
             _bj_path = Path.home() / ".hydra" / "backends.json"
@@ -783,6 +789,75 @@ def _cmd_squads(args) -> int:
         }
         for slug, p in packs.items()
     }, indent=2))
+    return 0
+
+
+def _operator_key_material_fits(material: bytes) -> bool:
+    """True when the exact bytes to be written fit the key-file reader limit.
+
+    The reader refuses oversize files fail-closed (no env fallback), so an
+    oversize write would break signing. Shared by --from-env and --generate.
+    """
+    from .auth import capability as _cap
+
+    return len(material) <= _cap._MAX_KEY_FILE_BYTES
+
+
+def _cmd_operator_key(args) -> int:
+    """`hydra operator-key init --generate|--from-env` / `status` (Hydra#97).
+
+    Never prints key material or its length; never reads or writes
+    backends.json; only ever invoked by the operator.
+    """
+    import secrets as _secrets
+
+    from .auth import capability as _cap
+
+    if args.opkcmd == "status":
+        if _cap._read_key_file(_cap.operator_key_path())[1] == "ok":
+            src = "key_file"
+        elif _cap.operator_key_configured():
+            src = "env (deprecated)"
+        else:
+            src = "none"
+        print(f"operator key source: {src}")
+        return 0
+
+    path = _cap.operator_key_path()
+    if args.from_env:
+        # Refuse first so a present key file is never the source of a copy.
+        if path.exists():
+            print(f"operator-key init: key file already exists at {path}; "
+                  "refusing to overwrite.", file=sys.stderr)
+            return 1
+        # Obtain the env key through the capability layer (file is absent, so
+        # this yields the parsed env key bytes); never read os.environ here.
+        key_bytes, _kid = _cap._load_operator_key()
+        if not key_bytes:
+            print("operator-key init: HYDRA_OPERATOR_KEY is not set in this "
+                  "process; nothing written.", file=sys.stderr)
+            return 1
+        # hex round-trips through _parse_key_material to identical bytes.
+        material = key_bytes.hex().encode("ascii")
+    else:
+        material = _secrets.token_hex(32).encode("ascii")
+    if not _operator_key_material_fits(material):
+        print("operator-key init: key material exceeds the maximum key file "
+              f"size ({_cap._MAX_KEY_FILE_BYTES} bytes); nothing written.",
+              file=sys.stderr)
+        return 1
+    try:
+        _cap.write_operator_key_file(path, material)
+    except FileExistsError:
+        print(f"operator-key init: key file already exists at {path}; "
+              "refusing to overwrite.", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"operator-key init: could not write key file ({type(exc).__name__}).",
+              file=sys.stderr)
+        return 1
+    key_id = os.environ.get("HYDRA_OPERATOR_KEY_ID", _cap._DEFAULT_KEY_ID)
+    print(f"operator key written: path={path} key_id={key_id}")
     return 0
 
 
@@ -1888,26 +1963,14 @@ def _resolve_operator_capability_for_resume(
     operator_capability_patch: dict | None = None
     try:
         from .auth.capability import mint_for_approval
-        if _force_degraded:
-            # Force degraded by temporarily unsetting the key env var. We do
-            # this in a narrow scope to avoid races; the key is restored
-            # immediately after the call returns.
-            _saved_key = os.environ.pop("HYDRA_OPERATOR_KEY", None)
-            try:
-                _cap_token = mint_for_approval(
-                    workflow_id=wf,
-                    pending_hitl=pending if isinstance(pending, dict) else {},
-                    operator=_operator,
-                )
-            finally:
-                if _saved_key is not None:
-                    os.environ["HYDRA_OPERATOR_KEY"] = _saved_key
-        else:
-            _cap_token = mint_for_approval(
-                workflow_id=wf,
-                pending_hitl=pending if isinstance(pending, dict) else {},
-                operator=_operator,
-            )
+        # force_degraded mints an unsigned token without touching the
+        # process environment or the key file.
+        _cap_token = mint_for_approval(
+            workflow_id=wf,
+            pending_hitl=pending if isinstance(pending, dict) else {},
+            operator=_operator,
+            force_degraded=bool(_force_degraded),
+        )
         operator_capability_patch = _cap_token
         if _cap_token.get("sig", {}).get("degraded") and not _force_degraded:
             # Real operator but no key configured.
@@ -1923,15 +1986,16 @@ def _resolve_operator_capability_for_resume(
                     "message": (
                         "attended gate-only resume requires a verifiable "
                         "operator capability; the minted token is degraded "
-                        "(no HYDRA_OPERATOR_KEY configured). Set "
-                        "HYDRA_OPERATOR_ID and HYDRA_OPERATOR_KEY to "
+                        "(no HYDRA_OPERATOR_KEY configured). Run "
+                        "`hydra operator-key init`, then set "
+                        "HYDRA_OPERATOR_ID (or set HYDRA_OPERATOR_KEY) to "
                         "identify and authenticate the caller. Nothing "
                         "was changed."
                     ),
                 }
             _log_cli.warning(
                 "operator capability degraded (no HYDRA_OPERATOR_KEY); "
-                "gated consumers will reject — set HYDRA_OPERATOR_KEY to enable "
+                "gated consumers will reject — run `hydra operator-key init` (or set HYDRA_OPERATOR_KEY) to enable "
                 "cryptographic proof of approval"
             )
     except Exception as _cap_exc:  # noqa: BLE001 — never block an approval on mint failure
@@ -1948,7 +2012,8 @@ def _resolve_operator_capability_for_resume(
                     "attended gate-only resume requires a verifiable "
                     f"operator capability; mint failed ({type(_cap_exc).__name__}: "
                     f"{_cap_exc}). Set HYDRA_OPERATOR_ID and "
-                    "HYDRA_OPERATOR_KEY to identify and authenticate the "
+                    "an operator key (`hydra operator-key init` or "
+                    "HYDRA_OPERATOR_KEY) to identify and authenticate the "
                     "caller. Nothing was changed."
                 ),
             }
@@ -2019,7 +2084,8 @@ def _resolve_operator_capability_for_resume(
                                 "attended gate-only resume requires a "
                                 "verifiable operator capability; "
                                 f"verification failed ({_m3_reason}). Set "
-                                "HYDRA_OPERATOR_ID and HYDRA_OPERATOR_KEY to "
+                                "HYDRA_OPERATOR_ID and an operator key "
+                                "(`hydra operator-key init`) to "
                                 "identify and authenticate the caller. "
                                 "Nothing was changed."
                             ),
@@ -2034,7 +2100,7 @@ def _resolve_operator_capability_for_resume(
                 if _m3_is_degraded:
                     _log_cli.warning(
                         "capability verify: degraded (%s) — approval proceeds "
-                        "(set HYDRA_OPERATOR_KEY to enable cryptographic enforcement)",
+                        "(run `hydra operator-key init` to enable cryptographic enforcement)",
                         _m3_reason,
                     )
                 else:
@@ -2116,14 +2182,16 @@ def _precheck_operator_identity_gate_only(args) -> dict | None:
                 "created or changed."
             ),
         }
-    if not os.environ.get("HYDRA_OPERATOR_KEY"):
+    from .auth.capability import operator_key_configured
+    if not operator_key_configured():
         return {
             "ok": False,
             "error": "operator_identity_required",
             "message": (
                 "attended gate-only resume requires a signing key to mint a "
-                "verifiable operator capability; HYDRA_OPERATOR_KEY is not "
-                "set. Nothing was created or changed."
+                "verifiable operator capability; no operator key is "
+                "configured (run `hydra operator-key init`, or set "
+                "HYDRA_OPERATOR_KEY). Nothing was created or changed."
             ),
         }
     return None
@@ -7554,30 +7622,21 @@ def _cmd_budget(args) -> int:
             # regardless of HYDRA_OPERATOR_ID (documented WS-AUTH run-A / foundation
             # posture).  When a key IS present, any mint/verify exception FAILS CLOSED
             # (return 1, no patch) to prevent unsigned state mutations.
-            _force_degraded_bs = not bool(os.environ.get("HYDRA_OPERATOR_KEY", "").strip())
+            from .auth.capability import operator_key_configured as _opkey_cfg_bs
+            _force_degraded_bs = not _opkey_cfg_bs()
             try:
                 from .auth.capability import mint_for_approval as _mint_bs
                 if _force_degraded_bs:
                     _log_bs.warning(
                         "HYDRA_OPERATOR_KEY not configured for budget_set; capability degraded — "
-                        "set HYDRA_OPERATOR_KEY to enable cryptographic enforcement",
+                        "run `hydra operator-key init` (or set HYDRA_OPERATOR_KEY) to enable cryptographic enforcement",
                     )
-                    _saved_key_bs = os.environ.pop("HYDRA_OPERATOR_KEY", None)
-                    try:
-                        _cap_token_bs = _mint_bs(
-                            workflow_id=wf_arg,
-                            pending_hitl=_pending_for_mint,
-                            operator=_operator_bs,
-                        )
-                    finally:
-                        if _saved_key_bs is not None:
-                            os.environ["HYDRA_OPERATOR_KEY"] = _saved_key_bs
-                else:
-                    _cap_token_bs = _mint_bs(
-                        workflow_id=wf_arg,
-                        pending_hitl=_pending_for_mint,
-                        operator=_operator_bs,
-                    )
+                _cap_token_bs = _mint_bs(
+                    workflow_id=wf_arg,
+                    pending_hitl=_pending_for_mint,
+                    operator=_operator_bs,
+                    force_degraded=_force_degraded_bs,
+                )
             except Exception as _mint_exc_bs:  # noqa: BLE001
                 if _force_degraded_bs:
                     # Degraded path: mint raised on a no-key run — warn and proceed.
@@ -7616,7 +7675,7 @@ def _cmd_budget(args) -> int:
                         if _is_degraded_bs:
                             _log_bs.warning(
                                 "capability verify: degraded (%s) — budget_set proceeds "
-                                "(set HYDRA_OPERATOR_KEY to enable cryptographic enforcement)",
+                                "(run `hydra operator-key init` to enable cryptographic enforcement)",
                                 _m3_reason_bs,
                             )
                         else:
@@ -9413,6 +9472,17 @@ def main(argv: list[str] | None = None) -> int:
     rureg.add_argument("repo_id")
     repo_sub.add_parser("list", help="List operator-registered repo ids.")
 
+    # W3.4 (Hydra#97): operator-run key provisioning. Never automatic.
+    opk_p = sub.add_parser("operator-key", help="Provision the operator signing key file.")
+    opk_sub = opk_p.add_subparsers(dest="opkcmd", required=True)
+    opk_init = opk_sub.add_parser("init", help="Create the operator key file (refuses if it exists).")
+    _opk_grp = opk_init.add_mutually_exclusive_group(required=True)
+    _opk_grp.add_argument("--generate", action="store_true",
+                          help="Write a new random key.")
+    _opk_grp.add_argument("--from-env", dest="from_env", action="store_true",
+                          help="Copy the current HYDRA_OPERATOR_KEY env value into the file.")
+    opk_sub.add_parser("status", help="Show the configured key source (no secrets).")
+
     # W3.3 (Hydra#96): `hydra tool list | describe | call` via the gateway broker.
     class _ToolParser(argparse.ArgumentParser):
         """Never echo operator-supplied argv: fixed message, exit 2; unknown
@@ -9451,6 +9521,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "repo":
         return _cmd_repo(args)
+
+    if args.cmd == "operator-key":
+        return _cmd_operator_key(args)
 
     if args.cmd == "tool":
         from .tool_cli import cmd_tool
