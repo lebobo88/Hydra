@@ -32,6 +32,7 @@ sequences the deterministic pp tool calls around them.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import stat
@@ -69,6 +70,8 @@ from .squad_node import (
     coerce_untrusted_cost,
     coerce_untrusted_count,
 )
+
+_log = logging.getLogger(__name__)
 
 # Cursor schema version — bump on any incompatible shape change so a stale
 # on-disk cursor from an older build is rejected loudly rather than misread.
@@ -805,7 +808,9 @@ def resolve_worktree_root(repo_root: str) -> Path:
     return base / _worktree_repo_id(repo_root)
 
 
-def _provision_worktree(repo_root: str, run_id: str) -> tuple[str, str] | None:
+def _provision_worktree(
+    repo_root: str, run_id: str, *, workflow_id: str | None = None
+) -> tuple[str, str] | None:
     """Create a linked worktree + branch off HEAD for an attended stage.
 
     Returns ``(worktree_path, branch)`` or None on any failure (caller falls
@@ -828,7 +833,133 @@ def _provision_worktree(repo_root: str, run_id: str) -> tuple[str, str] | None:
             return None
     except Exception:  # noqa: BLE001
         return None
+    # Fail-soft: the worktree is already usable; mirroring only adds links.
+    try:
+        _mirror_squad_links(repo_root, str(wt), workflow_id=workflow_id)
+    except Exception as exc:  # noqa: BLE001
+        if workflow_id:
+            try:
+                _telemetry.emit(
+                    Path(repo_root), workflow_id, "worktree_squad_link",
+                    {"name": "*", "status": "error",
+                     "reason": f"mirror_failed: {exc!r}"[:200]})
+            except Exception:  # noqa: BLE001
+                pass
+        _log.warning("squad link mirroring raised: %r", exc)
     return str(wt), branch
+
+
+def _is_link_or_junction(p: Path) -> bool:
+    """True for a symlink or a Windows directory junction (never follows it)."""
+    try:
+        if os.path.islink(p):
+            return True
+        if hasattr(os.path, "isjunction"):
+            return bool(os.path.isjunction(p))
+        if os.name == "nt":
+            st = os.lstat(p)
+            return bool(
+                st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and getattr(st, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT
+            )
+        return False
+    except OSError:
+        return False
+
+
+def _link_untracked(repo_root: str, rel: str) -> bool:
+    """True when ``rel`` is gitignored or not tracked by git in ``repo_root``."""
+    ign = _git(["check-ignore", "-q", "--", rel], repo_root)
+    if ign.returncode == 0:
+        return True
+    tracked = _git(["ls-files", "--error-unmatch", "--", rel], repo_root)
+    return tracked.returncode != 0
+
+
+def _create_dir_link(target: Path, dst: Path) -> str:
+    """Create ``dst`` -> ``target``; symlink first, Windows junction fallback.
+
+    Returns the mechanism used (``"symlink"`` / ``"junction"``); raises
+    OSError naming both causes when neither works. Never touches the contents
+    of ``target``; the junction fallback uses no shell.
+    """
+    try:
+        os.symlink(target, dst, target_is_directory=True)
+        return "symlink"
+    except (OSError, NotImplementedError) as sym_exc:
+        if os.name != "nt":
+            raise
+        try:
+            import _winapi  # lazy: Windows only
+
+            _winapi.CreateJunction(str(target), str(dst))
+            if not _is_link_or_junction(dst):
+                raise OSError("junction was created but is not detected as a link")
+        except Exception as jct_exc:  # noqa: BLE001
+            raise OSError(
+                f"directory link failed: symlink: {sym_exc!r}; junction: {jct_exc!r}"
+            ) from jct_exc
+        return "junction"
+
+
+def _mirror_squad_links(
+    repo_root: str, worktree_path: str, workflow_id: str | None = None
+) -> list[str]:
+    """Mirror gitignored ``squads/<name>`` symlinks/junctions into a worktree.
+
+    Pack links (e.g. ``squads/marketing-*`` -> MarketBliss) are gitignored, so
+    ``git worktree add`` does not carry them and pack-dependent tests fail in
+    engine worktrees (Hydra#119). Each qualifying link is re-created pointing
+    at the same resolved target. Only the link itself is created; the target's
+    contents are never read, copied, modified or deleted. Never raises;
+    returns the names mirrored.
+    """
+    mirrored: list[str] = []
+
+    def _note(name: str, status: str, reason: str = "") -> None:
+        if not workflow_id:
+            return
+        try:
+            _telemetry.emit(
+                Path(repo_root), workflow_id, "worktree_squad_link",
+                {"name": name, "status": status, "reason": reason},
+            )
+        except Exception as emit_exc:  # noqa: BLE001
+            _log.warning(
+                "squad link telemetry emit failed for %s: %r", name, emit_exc
+            )
+
+    try:
+        squads = Path(repo_root) / "squads"
+        if not squads.is_dir():
+            return mirrored
+        for entry in sorted(squads.iterdir(), key=lambda p: p.name):
+            name = entry.name
+            try:
+                if not _is_link_or_junction(entry):
+                    continue
+                if not _link_untracked(repo_root, f"squads/{name}"):
+                    _note(name, "skipped", "tracked")
+                    continue
+                target = Path(os.path.realpath(entry))
+                if not target.exists():
+                    _note(name, "skipped", "dangling_target")
+                    continue
+                dst = Path(worktree_path) / "squads" / name
+                if os.path.lexists(dst):
+                    _note(name, "skipped", "destination_exists")
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                how = _create_dir_link(target, dst)
+                mirrored.append(name)
+                _note(name, "mirrored", how)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("squad link %s not mirrored: %r", name, exc)
+                _note(name, "skipped", f"error: {exc!r}"[:200])
+    except Exception as exc:  # noqa: BLE001
+        _note("*", "error", repr(exc)[:200])
+        _log.warning("squad link mirroring failed: %r", exc)
+    return mirrored
 
 
 _BYPRODUCT_PATTERNS: list[str] = [
@@ -2493,7 +2624,8 @@ def begin_stage(
     if isolate:
         repo_root = _git_repo_root(project_path)
         if repo_root:
-            prov = _provision_worktree(repo_root, run_id)
+            prov = _provision_worktree(
+                repo_root, run_id, workflow_id=workflow_id)
             if prov is not None:
                 worktree_path, branch = prov
                 work_path = worktree_path
