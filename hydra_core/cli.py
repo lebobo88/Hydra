@@ -9488,6 +9488,8 @@ def main(argv: list[str] | None = None) -> int:
         "gateway-rollback": _cmd_gateway_rollback,
         "gateway-setup": _cmd_gateway_setup,
     }
+    from .supervisor import close_supervisors_opened_since, open_checkpoint_savers
+    _savers_before = open_checkpoint_savers()
     try:
         return dispatch[args.cmd](args)
     except PoisonedStateError as e:
@@ -9509,6 +9511,20 @@ def main(argv: list[str] | None = None) -> int:
             ),
         }, indent=2, default=str))
         return 0
+    finally:
+        # Hydra#220: every verb's build_supervisor opens a checkpoint sqlite
+        # connection that was never closed; release those this verb opened (on
+        # this thread). Must never replace the verb's return value/exception.
+        try:
+            close_supervisors_opened_since(_savers_before)
+        except Exception as _close_err:  # noqa: BLE001
+            try:
+                warnings.warn(
+                    f"checkpoint close failed: {_close_err!r}", RuntimeWarning,
+                    stacklevel=2,
+                )
+            except Exception:  # noqa: BLE001 - a warnings-as-errors filter must not escape finally
+                pass
 
 
 if __name__ == "__main__":                                                  # pragma: no cover

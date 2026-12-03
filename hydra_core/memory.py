@@ -50,9 +50,21 @@ class EpisodicRow:
     cells: list[Cell]
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """``with conn:`` on a plain sqlite3 connection only commits/rolls back and
+    leaves it open, leaking one connection per episodic call (Hydra#220). Every
+    caller uses ``with _ensure_episodic(db) as conn:``, so close on exit too."""
+
+    def __exit__(self, exc_type, exc, tb):  # type: ignore[override]
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def _ensure_episodic(db: Path = EPISODIC_DB) -> sqlite3.Connection:
     db.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db)
+    conn = sqlite3.connect(db, factory=_ClosingConnection)
     conn.executescript(
         """
         PRAGMA journal_mode=WAL;

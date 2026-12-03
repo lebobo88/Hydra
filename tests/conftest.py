@@ -144,6 +144,21 @@ def hermetic_hydra_home() -> dict[str, str]:
 
 
 @pytest.fixture(autouse=True)
+def _close_supervisor_checkpoint_connections():
+    """Close checkpoint sqlite connections that a test's build_supervisor opened.
+
+    Hydra#220: build_supervisor never closed its connection, and a later GC
+    pass inside the pollution guard's nested ``-W error`` session turned the
+    ResourceWarning into a failure.
+    """
+    from hydra_core import supervisor as _sup
+
+    before = _sup.open_checkpoint_savers()
+    yield
+    _sup.close_supervisors_opened_since(before)
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_hydra_env(request, monkeypatch, tmp_path):
     """Per-test env hygiene.
 
