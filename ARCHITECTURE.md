@@ -793,6 +793,24 @@ Behaviour:
   `hydra eights-hitl-reconcile [--apply]` sweeps the queue against the
   checkpoint store, resolving only terminal/unknown workflows' rows.
 
+### 7a. Operator key and gate-clearing capability (W3.4, Hydra#97)
+
+Claude Code tool permissions and hooks are host-interface capabilities. They shape what an agent may try, but they are not the authority. Two Hydra components stay authoritative: the backend's own `operator_identity_required` precheck, and the gateway capability stage. Details: `docs/design/w3-4-gate-clearing-capability.md`.
+
+**Operator key source** (`hydra_core/auth/capability.py`). The key is read from `<HYDRA_HOME or ~/.hydra>/keys/operator.key`. The path has no override env var. The file wins over `HYDRA_OPERATOR_KEY`. A present but insecure file (a symlink, a reparse point, a non-regular file such as a FIFO, or one over 4096 bytes) yields no key and no env fallback. `HYDRA_OPERATOR_KEY` is a deprecated fallback used only when the file is absent, and it warns once per process.
+
+**Migration.** `hydra operator-key init --from-env` is run by the operator in their own terminal. It writes the file with `O_EXCL` and never overwrites. It refuses key material whose hex encoding exceeds the reader's 4096-byte limit, so keys over 2048 bytes are refused. Removing the old value from `backends.json` is an optional manual step that Hydra describes but never performs or scripts.
+
+**Gate-clearing table** (`hydra_core/gate_clearing.py`). One literal table classifies each `(server, tool)` as `gate_clearing` or `not_gate_clearing`, with a verifier of `gateway` or `backend`. `classify` returns `None` for an unclassified tool, and the gateway stage refuses it.
+
+**Gateway capability stage** (`hydra_core/gateway_runtime.py`, `_gate_clearing_stage`). It runs after the catalog check and before RBAC. For a `gateway`-verified tool it calls `verify_operator_capability` with capability `gateway.gate_clear`, resource `<server>/<tool>`, and a workflow id taken from the call args, else `gateway`. The caller supplies the token in the reserved arg `_hydra_operator_capability`. Any failure, including an unclassified tool or no configured key, returns the refusal code `gateway.operator_capability_required`. `backend`-verified tools are delegated and traced as `gateway.gate_clearing.delegated`.
+
+**`hydra capability mint`** (`hydra_core/curated_cli.py`) is the operator-only way to obtain that token. It refuses unless `HYDRA_OPERATOR_ID` is set, a key is configured, and the target is a `gateway`-verified gate-clearing tool.
+
+**Shell hook** (`plugins/hydra/hooks/hydra_gate_shell.py`). A PreToolUse hook registered for both the Bash and the PowerShell tool in `plugins/hydra/hooks/hooks.json`. It exits 2 on `resume`, `approve`, `capability`, `operator-key`, `budget --set`, and `tool call` against a gate-clearing or undeterminable target. It also exits 2 on an unreadable payload, on any internal exception, and on a command that names a Hydra CLI program but cannot be tokenized. A command that names no Hydra CLI program and fails to tokenize is allowed, so ordinary commands are not blocked by mistake. Parsing is dialect-aware: in Bash a number is a file-descriptor prefix only as a separate token, and PowerShell block comments (`<# #>`) do not nest.
+
+**Budget posture (Hydra#217).** `hydra budget <wf> --set` is refused with `operator_identity_required` when no operator key is configured, before any checkpoint is opened. Before W3.4 it warned and proceeded with an unsigned token. Read-only `hydra budget` is unchanged. Run `hydra operator-key init` first.
+
 ## 8. Delegation to PP, ES, and RLM
 
 **Pair-programmer (engineering).** Entrypoint is `mcp`. Hydra opens an
