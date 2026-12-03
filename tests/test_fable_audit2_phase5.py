@@ -458,54 +458,32 @@ def test_budget_show_workflow(tmp_path, capsys):
 
 
 @pytest.mark.skipif(not _HAS_LANGGRAPH, reason="langgraph not installed")
-def test_budget_set_capability_gate(tmp_path, capsys):
-    """budget --set triggers M3 capability verification (degraded-warn in tests)."""
+def test_budget_set_capability_gate(tmp_path, capsys, monkeypatch):
+    """Hydra#217: budget --set with no operator key is refused state-free
+    (operator_identity_required) BEFORE build_supervisor is ever called."""
     from hydra_core import cli
-    from hydra_core.state import HydraState, BudgetLedger
-    from hydra_core.telemetry import emit
     from uuid import uuid4
 
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HYDRA_OPERATOR_KEY", raising=False)
     wf = str(uuid4())
-    emit(tmp_path, wf, "workflow_start", {"goal": "budget set test"})
+    built: list = []
 
-    fake_budget = BudgetLedger(budget_usd=50.0, spent_usd=10.0)
-    fake_state = HydraState(workflow_id=wf, root_goal="budget set test")
-    fake_state.budget = fake_budget
+    def _no_build(*a, **k):
+        built.append((a, k))
+        raise AssertionError("build_supervisor must not be called")
 
-    state_holder: dict = {"applied_patch": None}
+    with patch("hydra_core.supervisor.build_supervisor", side_effect=_no_build):
+        rc = cli.main(["--project", str(tmp_path), "budget", wf, "--set", "200"])
 
-    class _FakeSup:
-        def get_state(self, config):
-            snap = MagicMock()
-            snap.values = fake_state.model_dump(mode="json")
-            return snap
-
-        def update_state(self, config, applied_patch):
-            state_holder["applied_patch"] = applied_patch
-
-    # build_supervisor is a local import inside _cmd_budget — patch at source module.
-    with patch("hydra_core.supervisor.build_supervisor", return_value=_FakeSup()):
-        with patch("hydra_core.supervisor._PurePythonRunner", type(None)):
-            # Remove HYDRA_OPERATOR_KEY to force degraded path (no key configured in test).
-            old_key = os.environ.pop("HYDRA_OPERATOR_KEY", None)
-            try:
-                rc = cli.main(["--project", str(tmp_path), "budget", wf, "--set", "200"])
-            finally:
-                if old_key is not None:
-                    os.environ["HYDRA_OPERATOR_KEY"] = old_key
-
-    out = capsys.readouterr().out
-    assert rc == 0
-    data = json.loads(out)
-    assert data.get("set") is True
-    assert data["budget_usd"] == 200.0
-    # update_state was called with the budget patch
-    assert state_holder["applied_patch"] is not None
-    _state_patch = state_holder["applied_patch"]
-    assert "budget" in _state_patch
-    assert _state_patch["budget"]["budget_usd"] == 200.0
-    # capability token should be in the patch (even if degraded)
-    assert "operator_capability" in _state_patch
+    captured = capsys.readouterr()
+    assert rc == 1
+    body = json.loads(captured.err)
+    assert body["ok"] is False
+    assert body["error"] == "operator_identity_required"
+    assert body["workflow_id"] == wf
+    assert "operator-key init" in body["message"]
+    assert built == []
 
 
 @pytest.mark.skipif(not _HAS_LANGGRAPH, reason="langgraph not installed")
@@ -774,9 +752,14 @@ def test_gateway_refusal_shape_same_for_rbac_deny_and_venom_refuse(monkeypatch):
     from types import SimpleNamespace
     from hydra_core import gateway_runtime as gr, telemetry, venom
 
+    from hydra_core import gate_clearing as gc
+
     monkeypatch.delenv("HYDRA_TEST_NO_DAEMONS", raising=False)
     monkeypatch.setattr(telemetry, "emit", lambda *a, **k: None)
     monkeypatch.setattr(venom, "_REGISTRY", {})
+    # W3.4: unclassified tools are refused fail-closed; classify the fake tool.
+    monkeypatch.setattr(gc, "GATE_CLEARING", {
+        **gc.GATE_CLEARING, ("srv", "do.thing"): gc._ng("test fixture tool")})
     venom.register_venom("payment.charge", owner_squad="t",
                          refusal_patterns=["charge card"])
 
