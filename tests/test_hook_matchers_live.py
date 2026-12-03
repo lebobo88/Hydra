@@ -46,7 +46,7 @@ DIRECT_NAMES = {
     for entry in entries
 }
 HOST_BUILTINS = {
-    "Agent", "Bash", "Edit", "Write", "NotebookEdit", "Read", "Glob", "Grep",
+    "Agent", "Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "Read", "Glob", "Grep",
     "Skill", "WebFetch", "WebSearch", "TodoWrite", "TaskCreate", "TaskGet",
     "TaskList", "TaskUpdate", "TaskOutput", "TaskStop",
 }
@@ -285,10 +285,13 @@ def test_unchanged_matchers_byte_identical():
     }
     for matcher, command in expected.items():
         assert matcher in pre, matcher
-        assert pre[matcher] == [{"type": "command", "command": command, "timeout": 10}], matcher
+        # W3.4 (Hydra#97): Bash gained a second (gate-shell) hook; the original stays first, unchanged.
+        assert pre[matcher][0] == {"type": "command", "command": command, "timeout": 10}, matcher
+        if matcher != "Bash":
+            assert len(pre[matcher]) == 1, matcher
     total = sum(len(g["hooks"]) for groups in hooks.values() for g in groups)
-    assert total == 19  # W3.2 / OD5: 18 + the gateway stamping entry
-    assert sum(len(groups) for groups in hooks.values()) == 15  # W3.2 / OD5: 14 + 1
+    assert total == 21  # W3.2 / OD5: 18 + the gateway stamping entry; W3.4: +2 gate-shell hooks
+    assert sum(len(groups) for groups in hooks.values()) == 16  # W3.2 / OD5: 14 + 1; W3.4: +1 PowerShell entry
     assert not any("plugin_" in g.get("matcher", "") for gs in hooks.values() for g in gs)
 
 

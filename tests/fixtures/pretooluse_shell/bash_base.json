@@ -1,0 +1,1 @@
+{"session_id": "recorded-0001", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git status", "description": "recorded"}}
