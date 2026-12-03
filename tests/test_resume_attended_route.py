@@ -54,7 +54,8 @@ def test_resume_detached_disallowed_uses_run_cli_json_not_popen(
 
     captured_cli_args: list[list[str]] = []
 
-    def _fake_run_cli_json(cli_args, *, timeout_s, err_label, workflow_id=None):
+    def _fake_run_cli_json(cli_args, *, timeout_s, err_label, workflow_id=None,
+                           keep_operator_key=False):
         captured_cli_args.append(list(cli_args))
         return {"ok": True, "workflow_id": workflow_id, "resumed": True,
                 "action": "approve", "phase": "executing",
@@ -94,7 +95,8 @@ def test_resume_detached_disallowed_passes_option_and_critique_ref(
 
     captured: list[list[str]] = []
 
-    def _fake_run_cli_json(cli_args, *, timeout_s, err_label, workflow_id=None):
+    def _fake_run_cli_json(cli_args, *, timeout_s, err_label, workflow_id=None,
+                           keep_operator_key=False):
         captured.append(list(cli_args))
         return {"ok": True, "workflow_id": workflow_id}
 

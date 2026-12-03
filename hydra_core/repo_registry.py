@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from hydra_core.auth.capability import child_env
 from hydra_core.proc import no_window_creationflags
 from hydra_core.strict_json import dumps_strict
 
@@ -144,6 +145,7 @@ def _get_base() -> Path:
                 text=True, encoding="utf-8", errors="replace",
                 timeout=5,
                 check=False,
+                env=child_env(),
                 creationflags=no_window_creationflags(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
@@ -318,6 +320,7 @@ def resolve_repo_path(repo_id: str) -> Path:
             text=True, encoding="utf-8", errors="replace",
             timeout=10,
             check=False,
+            env=child_env(),
             creationflags=no_window_creationflags(),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
@@ -509,6 +512,7 @@ def register_repo(repo_id: str, path: str, *, force: bool = False,
                 ["git", "init", str(target)],
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=30, check=False,
+                env=child_env(),
                 creationflags=no_window_creationflags(),
             )
             if proc.returncode != 0:
