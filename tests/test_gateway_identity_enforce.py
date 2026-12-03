@@ -244,6 +244,17 @@ def test_governed_call_identity_denial_skips_all_stages(monkeypatch, tmp_path):
     assert out2["error"]["code"] == DENIED
 
 
+@pytest.fixture(autouse=True)
+def _classify_fake_tools(monkeypatch):
+    # W3.4: governed_call refuses unclassified tools fail-closed; these tests
+    # use synthetic catalog tools, so register them as not_gate_clearing.
+    from hydra_core import gate_clearing as _gc
+    table = dict(_gc.GATE_CLEARING)
+    for key in [("s", "t")]:
+        table[key] = _gc._ng("test fixture tool")
+    monkeypatch.setattr(_gc, "GATE_CLEARING", table)
+
+
 def test_no_denial_leaves_governed_call_unchanged(monkeypatch, tmp_path):
     monkeypatch.setattr(gr.telemetry, "emit", lambda *a, **k: None)
     monkeypatch.delenv("HYDRA_TEST_NO_DAEMONS", raising=False)

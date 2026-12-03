@@ -40,6 +40,7 @@ RBAC_DENIED = "gateway.rbac_denied"
 VENOM_REFUSED = "gateway.venom_refused"
 NO_DAEMONS = "gateway.no_daemons"
 IDENTITY_DENIED = "gateway.identity_denied"
+OPERATOR_CAPABILITY_REQUIRED = "gateway.operator_capability_required"
 
 EVENT_ALLOW = "gateway.call.allow"
 EVENT_DENY = "gateway.call.deny"
@@ -70,6 +71,9 @@ class GatewayCallContext:
     # (e.g. 'missing', 'bad_signature', 'no_squad'); governed_call refuses
     # before the catalog stage when it is set.
     identity_denial: str | None = None
+    # W3.4 (Hydra#97): the operator capability token carried by the caller in
+    # the reserved arg '_hydra_operator_capability' (popped by GatewayCore).
+    operator_capability: Any = None
 
 
 def refusal(code: str, server: str, tool: str, reason: str) -> dict[str, Any]:
@@ -140,6 +144,46 @@ def emit_event(ctx: GatewayCallContext, name: str, payload: Mapping[str, Any]) -
         pass
 
 
+def _gate_clearing_stage(
+    server: str, tool: str, args: dict[str, Any], ctx: GatewayCallContext,
+) -> dict[str, Any] | None:
+    """Return a refusal dict, or None to continue. Never logs the token."""
+    from hydra_core import gate_clearing
+
+    cls = gate_clearing.classify(server, tool)
+    if cls is None:
+        out = refusal(OPERATOR_CAPABILITY_REQUIRED, server, tool, "unclassified")
+        _emit(ctx, EVENT_REFUSE, server, tool, code=OPERATOR_CAPABILITY_REQUIRED)
+        return out
+    if cls.kind != "gate_clearing":
+        return None
+    if cls.verifier == "backend":
+        _emit(ctx, "gateway.gate_clearing.delegated", server, tool)
+        return None
+    # verifier == 'gateway' (any other value fails closed through the verifier)
+    from hydra_core.auth.capability import (
+        operator_key_configured, verify_operator_capability)
+    wf = args.get("workflow_id") if isinstance(args, dict) else None
+    expected_wf = wf if isinstance(wf, str) else "gateway"
+    if not operator_key_configured():
+        verdict: dict[str, Any] = {"valid": False, "reason": "no operator key"}
+    else:
+        verdict = verify_operator_capability(
+            ctx.operator_capability,
+            expected_capability="gateway.gate_clear",
+            expected_workflow_id=expected_wf,
+            expected_resource_id=f"{server}/{tool}",
+        )
+    if cls.verifier != "gateway" or not verdict.get("valid"):
+        out = refusal(OPERATOR_CAPABILITY_REQUIRED, server, tool,
+                      str(verdict.get("reason") or "invalid capability"))
+        _emit(ctx, EVENT_REFUSE, server, tool, code=OPERATOR_CAPABILITY_REQUIRED)
+        return out
+    _emit(ctx, "gateway.gate_clearing.verified", server, tool,
+          actor_id=verdict.get("actor_id"), jti=verdict.get("jti"))
+    return None
+
+
 async def governed_call(
     server: str, tool: str, args: dict[str, Any], ctx: GatewayCallContext,
 ) -> dict[str, Any]:
@@ -154,6 +198,12 @@ async def governed_call(
                           f"tool {tool!r} is not in the catalog for server {server!r}")
             _emit(ctx, EVENT_REFUSE, server, tool, code=CATALOG_REFUSED)
             return out
+
+        # W3.4 (Hydra#97): gate-clearing capability stage. Runs after the
+        # catalog check and before RBAC / venom / the no-daemons guard.
+        gate_refusal = _gate_clearing_stage(server, tool, args, ctx)
+        if gate_refusal is not None:
+            return gate_refusal
 
         # W3.2 step 4: centrally granted baseline (read-only memory + own shim)
         # skips check_tool_rbac in both rbac_mode values.

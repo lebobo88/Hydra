@@ -223,16 +223,6 @@ def test_every_spawn_site_is_scrubbed_or_allowlisted():
 # SDK / stdio spawn env                                                       #
 # --------------------------------------------------------------------------- #
 
-@pytest.fixture(scope="module", autouse=True)
-def _collect_garbage_at_module_end():
-    """Finalise cycles created here (fake Popen, event loops) inside this
-    module, so a GC pass can never land in a later in-process pytester test
-    (tests/test_conftest_pollution_guard.py runs under -W error)."""
-    yield
-    import gc
-    gc.collect()
-
-
 @pytest.fixture
 def key(monkeypatch) -> str:
     k = secrets.token_hex(16)

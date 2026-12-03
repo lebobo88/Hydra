@@ -7543,6 +7543,25 @@ def _cmd_budget(args) -> int:
         }), file=sys.stderr)
         return 1
 
+    # Hydra#217: state-free precheck, shaped like
+    # _precheck_operator_identity_gate_only. A --set without a configured
+    # operator key can never mint a real capability, so refuse BEFORE
+    # build_supervisor opens any checkpoint.
+    if set_usd is not None:
+        from .auth.capability import operator_key_configured as _opkey_pre_bs
+        if not _opkey_pre_bs():
+            print(_cli_json_dumps({
+                "ok": False,
+                "error": "operator_identity_required",
+                "message": (
+                    "budget --set requires a configured operator signing key; "
+                    "run `hydra operator-key init` first. Nothing was "
+                    "created or changed."
+                ),
+                "workflow_id": wf_arg,
+            }), file=sys.stderr)
+            return 1
+
     from .supervisor import build_supervisor, _PurePythonRunner
     sup = build_supervisor(project_root=project, dispatcher=_NullDispatcher())
     if isinstance(sup, _PurePythonRunner):
@@ -9561,6 +9580,8 @@ def main(argv: list[str] | None = None) -> int:
         "gateway-rollback": _cmd_gateway_rollback,
         "gateway-setup": _cmd_gateway_setup,
     }
+    from .supervisor import close_supervisors_opened_since, open_checkpoint_savers
+    _savers_before = open_checkpoint_savers()
     try:
         return dispatch[args.cmd](args)
     except PoisonedStateError as e:
@@ -9582,6 +9603,10 @@ def main(argv: list[str] | None = None) -> int:
             ),
         }, indent=2, default=str))
         return 0
+    finally:
+        # Hydra#220: every verb's build_supervisor opens a checkpoint sqlite
+        # connection that was never closed; release those this verb opened.
+        close_supervisors_opened_since(_savers_before)
 
 
 if __name__ == "__main__":                                                  # pragma: no cover

@@ -861,7 +861,18 @@ def _identity_verifier() -> Any:
         return _IDENTITY_VERIFIER
 
 
-def _advertised_schema(schema: Any) -> Any:
+OPERATOR_CAPABILITY_FIELD = "_hydra_operator_capability"
+
+
+def _pop_operator_capability(clean_args: Any) -> tuple[Any, Any]:
+    """Remove the reserved capability arg; it never reaches a backend."""
+    if not isinstance(clean_args, dict) or OPERATOR_CAPABILITY_FIELD not in clean_args:
+        return clean_args, None
+    rest = {k: v for k, v in clean_args.items() if k != OPERATOR_CAPABILITY_FIELD}
+    return rest, clean_args[OPERATOR_CAPABILITY_FIELD]
+
+
+def _advertised_schema(schema: Any, gate_clearing: bool = False) -> Any:
     """Deep copy of ``schema`` for list_tools. A top-level additionalProperties:false
     schema gets an optional ``_hydra_ctx`` object property so the SDK's input
     validation accepts the stamp. The routing copy and catalog are untouched."""
@@ -872,6 +883,8 @@ def _advertised_schema(schema: Any) -> Any:
             props = {}
             out["properties"] = props
         props.setdefault(gateway_identity.STAMP_FIELD, {"type": "object"})
+        if gate_clearing:
+            props.setdefault(OPERATOR_CAPABILITY_FIELD, {"type": "object"})
     return out
 
 
@@ -957,6 +970,11 @@ class GatewayCore:
         self._tool_schemas = tool_schemas
         self.gctx = gctx
 
+    def _is_gate_clearing(self, name: str) -> bool:
+        from hydra_core import gate_clearing
+        routed = self._tool_routing.get(name)
+        return bool(routed) and gate_clearing.is_gate_clearing(*routed)
+
     def list_tools_payload(self) -> list[dict[str, Any]]:
         """Advertised tools (backend-routed then meta) as plain dicts."""
         tools: list[dict[str, Any]] = [
@@ -964,7 +982,8 @@ class GatewayCore:
                 "name": pt["name"],
                 "description": pt["description"],
                 "inputSchema": _advertised_schema(
-                    pt.get("inputSchema", {"type": "object"})),
+                    pt.get("inputSchema", {"type": "object"}),
+                    self._is_gate_clearing(pt["name"])),
             }
             for pt in self.cached_tools
         ]
@@ -984,7 +1003,10 @@ class GatewayCore:
         else:
             # W3.2: the stamp never reaches a backend or meta-tool; strip it first.
             clean_args, raw_stamp = gateway_identity.strip_stamp(arguments)
-        gctx = self.gctx
+        clean_args, operator_capability = _pop_operator_capability(clean_args)
+        gctx = (self.gctx if operator_capability is None
+                else dataclasses.replace(
+                    self.gctx, operator_capability=operator_capability))
         packs = self.packs
         project_root = self.project_root
         if name in META_TOOL_SCHEMAS:

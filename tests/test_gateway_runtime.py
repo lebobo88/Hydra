@@ -31,6 +31,17 @@ class Backend:
         return self.result
 
 
+@pytest.fixture(autouse=True)
+def _classify_fake_tools(monkeypatch):
+    # W3.4: governed_call refuses unclassified tools fail-closed; these tests
+    # use synthetic catalog tools, so register them as not_gate_clearing.
+    from hydra_core import gate_clearing as _gc
+    table = dict(_gc.GATE_CLEARING)
+    for key in [(SERVER, TOOL), (SERVER, VENOM_NAME)]:
+        table[key] = _gc._ng("test fixture tool")
+    monkeypatch.setattr(_gc, "GATE_CLEARING", table)
+
+
 @pytest.fixture
 def events(monkeypatch):
     rec = []
