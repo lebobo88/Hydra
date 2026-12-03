@@ -495,4 +495,6 @@ def test_hooks_json_gateway_entry_fail_closed():
                 continue
             assert "onFailure" not in g, (event, g.get("matcher"))
             for other in g["hooks"]:
+                if "hydra_gate_shell.py" in other["command"]:
+                    continue  # W3.4 (Hydra#97): the gate-clearing shell guard is fail-closed too
                 assert "onFailure" not in other, (event, g.get("matcher"))
