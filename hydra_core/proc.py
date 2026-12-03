@@ -20,6 +20,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .auth.capability import child_env
+
 __all__ = [
     "run_text",
     "no_window_creationflags",
@@ -48,27 +50,33 @@ def no_window_creationflags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def run_text(cmd: Any, **kwargs: Any) -> "subprocess.CompletedProcess[str]":
+def run_text(
+    cmd: Any, *, needs_operator_key: bool = False, **kwargs: Any
+) -> "subprocess.CompletedProcess[str]":
     """``subprocess.run`` in text mode with UTF-8 decoding forced.
 
     Pins ``text=True, encoding="utf-8", errors="replace"`` so an undecodable
     byte degrades to U+FFFD instead of killing the reader thread, and merges
     ``PYTHONIOENCODING=utf-8`` into the child environment so a Python child
     *encodes* its own output as UTF-8 too.  When ``env`` is not supplied it is
-    derived from ``os.environ`` (equivalent to the inherited environment).
+    derived from ``os.environ`` via :func:`child_env`.  The operator key
+    (``HYDRA_OPERATOR_KEY``/``HYDRA_OPERATOR_ID``) is scrubbed from the child
+    env -- whether defaulted or caller-supplied -- unless the caller passes
+    ``needs_operator_key=True`` (a child that itself launches MCP stdio
+    backends declaring ``${HYDRA_OPERATOR_KEY}``).
     Also ORs in :func:`no_window_creationflags` so the child never flashes a
     console window on Windows.
     """
     env = kwargs.pop("env", None)
-    child_env = dict(os.environ if env is None else env)
-    child_env["PYTHONIOENCODING"] = "utf-8"
+    merged_env = child_env(env, needs_operator_key=needs_operator_key)
+    merged_env["PYTHONIOENCODING"] = "utf-8"
     kwargs.pop("text", None)
     kwargs.pop("encoding", None)
     kwargs.pop("errors", None)
     creationflags = kwargs.pop("creationflags", 0) | no_window_creationflags()
     return subprocess.run(
         cmd,
-        env=child_env,
+        env=merged_env,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -141,7 +149,9 @@ def detached_popen_kwargs(*, breakaway: bool = True) -> dict[str, Any]:
     return {"start_new_session": True}
 
 
-def popen_detached(cmd: Any, **kwargs: Any) -> "subprocess.Popen[Any]":
+def popen_detached(
+    cmd: Any, *, needs_operator_key: bool = False, **kwargs: Any
+) -> "subprocess.Popen[Any]":
     """Spawn ``cmd`` fully detached (:func:`detached_popen_kwargs`), with a
     Windows-only breakaway fallback (Hydra#70 follow-up).
 
@@ -171,7 +181,14 @@ def popen_detached(cmd: Any, **kwargs: Any) -> "subprocess.Popen[Any]":
     POSIX: no job-object concept exists; this is a thin pass-through to
     ``subprocess.Popen`` with :func:`detached_popen_kwargs`'s
     ``start_new_session=True``.
+
+    The child env (``env`` or ``os.environ``) is passed through
+    :func:`child_env`, scrubbing the operator key unless
+    ``needs_operator_key=True``.
     """
+    kwargs["env"] = child_env(
+        kwargs.get("env"), needs_operator_key=needs_operator_key
+    )
     if os.name != "nt":
         return subprocess.Popen(cmd, **kwargs, **detached_popen_kwargs())
     try:
@@ -217,6 +234,7 @@ def kill_process_tree(pid: int | None, *, timeout: int = 20) -> bool:
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(pid)],
                 capture_output=True, timeout=timeout,
+                env=child_env(),
                 creationflags=no_window_creationflags(),
             )
             return True
