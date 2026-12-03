@@ -9532,7 +9532,14 @@ def main(argv: list[str] | None = None) -> int:
     tcall.add_argument("tool")
     tcall.add_argument("json_args", nargs="*", metavar="json-args|-")
 
+    # W3.4 (Hydra#97): curated verbs for control tools without a subcommand.
+    from . import curated_cli
+    curated_cli.register(sub)
+
     args = ap.parse_args(argv)
+
+    if curated_cli.handles(args.cmd):
+        return curated_cli.run(args)
 
     if args.cmd == "memory":
         memcmds = {"query": _cmd_memory_query, "tag": _cmd_memory_tag}
