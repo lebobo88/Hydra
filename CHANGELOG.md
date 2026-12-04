@@ -10,6 +10,8 @@ public-API boundary.
 
 ### Fixed
 
+- Hydra#226: dispatch-ticket lookups no longer scan every workflow directory. Every published ticket is mirrored into a live index, `<project>/.hydra/_tickets/<ticket_id[:32]>.json`, and both readers (the hook's `resolve_ticket` and `gateway_identity` resolution) read ONLY `.hydra/_tickets/*.json`. Selection, expiry, type-mismatch, ambiguity and every reason string are unchanged. **Transition:** a ticket that exists only in the old per-workflow location (`.hydra/<workflow>/attended/tickets/`, written before this change) is no longer found; this is acceptable because tickets are short-lived. Expired index entries are pruned after a grace period set by `HYDRA_TICKET_INDEX_GRACE_S` (default `86400`; valid range `3600`-`2592000`; any invalid or out-of-range value falls back to the default).
+
 - Attended worktrees now mirror gitignored squad-pack links (`squads/marketing-*`), so pack-dependent tests pass in engine worktrees (Hydra#119).
 
 ### Changed — the plan phase now ships ON by default
