@@ -113,6 +113,12 @@ def _write_ticket(
     return path
 
 
+def _index_of(root: Path, path: Path) -> Path:
+    # #226: readers read only .hydra/_tickets -- the live index
+    # entry is what the hook reads, so tests that mutate a ticket mutate it.
+    return root / ".hydra" / "_tickets" / f"{_ticket_id_of(path)[:32]}.json"
+
+
 def _ticket_id_of(path: Path) -> str:
     return json.loads(path.read_text(encoding="utf-8"))["ticket_id"]
 
@@ -281,9 +287,10 @@ def test_created_at_missing_is_unreadable(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
     tpath = _write_ticket(root, "wf-6", "run-6", "gen-0", "engineer")
-    data = json.loads(tpath.read_text(encoding="utf-8"))
+    ipath = _index_of(root, tpath)  # #226: readers read only .hydra/_tickets
+    data = json.loads(ipath.read_text(encoding="utf-8"))
     del data["created_at"]
-    tpath.write_text(json.dumps(data), encoding="utf-8")
+    ipath.write_text(json.dumps(data), encoding="utf-8")
 
     res = _run_hook("pre", _spawn_payload("engineer"), root)
     assert res.returncode == 0
@@ -296,9 +303,10 @@ def test_created_at_naive_is_unreadable(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
     tpath = _write_ticket(root, "wf-7", "run-7", "gen-0", "engineer")
-    data = json.loads(tpath.read_text(encoding="utf-8"))
+    ipath = _index_of(root, tpath)  # #226: readers read only .hydra/_tickets
+    data = json.loads(ipath.read_text(encoding="utf-8"))
     data["created_at"] = "2026-01-01T00:00:00"
-    tpath.write_text(json.dumps(data), encoding="utf-8")
+    ipath.write_text(json.dumps(data), encoding="utf-8")
 
     res = _run_hook("pre", _spawn_payload("engineer"), root)
     assert res.returncode == 0
@@ -311,9 +319,10 @@ def test_created_at_invalid_next_to_valid_ticket_still_found(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
     bad = _write_ticket(root, "wf-8", "run-8", "gen-bad", "engineer")
-    data = json.loads(bad.read_text(encoding="utf-8"))
+    ibad = _index_of(root, bad)  # #226: readers read only .hydra/_tickets
+    data = json.loads(ibad.read_text(encoding="utf-8"))
     del data["created_at"]
-    bad.write_text(json.dumps(data), encoding="utf-8")
+    ibad.write_text(json.dumps(data), encoding="utf-8")
 
     good = _write_ticket(root, "wf-8", "run-8", "gen-good", "engineer")
 
@@ -368,7 +377,7 @@ def test_type_mismatch(tmp_path):
 def test_unreadable_ticket_file(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
-    tdir = root / ".hydra" / "wf-11" / "attended" / "tickets"
+    tdir = root / ".hydra" / "_tickets"  # #226: readers read only .hydra/_tickets
     tdir.mkdir(parents=True)
     (tdir / "bad.json").write_text("not json{", encoding="utf-8")
     res = _run_hook("pre", _spawn_payload("engineer"), root)
@@ -796,9 +805,10 @@ def test_ticket_identifier_safe_metadata_policy(tmp_path, field, variant_name, v
     root = tmp_path / "project"
     root.mkdir()
     tpath = _write_ticket(root, "wf-id", "run-id", "gen-id", "engineer")
-    data = json.loads(tpath.read_text(encoding="utf-8"))
+    ipath = _index_of(root, tpath)  # #226: readers read only .hydra/_tickets
+    data = json.loads(ipath.read_text(encoding="utf-8"))
     data[field] = variant_value
-    tpath.write_text(json.dumps(data), encoding="utf-8")
+    ipath.write_text(json.dumps(data), encoding="utf-8")
 
     res_pre = _run_hook("pre", _spawn_payload("engineer"), root)
     assert res_pre.returncode == 0

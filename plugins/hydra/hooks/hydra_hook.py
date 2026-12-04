@@ -284,9 +284,10 @@ def resolve_ticket(
     other_type_live = False
     any_invalid = False
 
-    hydra_dir = root / ".hydra"
+    # #226: read ONLY the live index; never scan per-workflow history.
+    index_dir = root / ".hydra" / "_tickets"
     try:
-        paths = sorted(hydra_dir.glob("*/attended/tickets/*.json"))
+        paths = sorted(index_dir.glob("*.json"))
     except Exception:
         paths = []
 
