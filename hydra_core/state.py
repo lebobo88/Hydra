@@ -230,6 +230,12 @@ class TaskState(BaseModel):
     # dumps while None so unpinned task dumps stay byte-identical.
     target_branch: Optional[str] = Field(default=None, exclude_if=lambda v: v is None)
     base_sha: Optional[str] = Field(default=None, exclude_if=lambda v: v is None)
+
+    @field_validator("base_sha")
+    @classmethod
+    def _base_sha_hex(cls, v: Optional[str]) -> Optional[str]:
+        from .schemas import _check_base_sha
+        return _check_base_sha(v)
     # P5c: `--modify-plan` seeds a fresh "planning" task carrying the
     # operator's revision critique instead of a plan STEP -- this task has
     # no `plan_step_id`. `plan_critique` is the critique's full, untruncated

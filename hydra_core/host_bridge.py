@@ -2753,9 +2753,17 @@ def begin_stage(
         if pinned:
             # Hydra#230: the early worktree has no cursor yet; do not leak it.
             try:
-                _remove_worktree(_early_repo_root, _early_prov[0])
-            except Exception:  # noqa: BLE001
-                pass
+                _rm = _remove_worktree(_early_repo_root, _early_prov[0])
+                _rm_err = None if _rm.get("removed") else (
+                    _rm.get("error") or "worktree still present")
+            except Exception as _rm_exc:  # noqa: BLE001
+                _rm_err = f"exception: {_rm_exc!r}"[:300]
+            if _rm_err:
+                _trace({"workflow_id": workflow_id, "run_id": run_id,
+                        "project_path": project_path,
+                        "project_root": project_root},
+                       "attended.worktree_cleanup_failed",
+                       {"worktree_path": _early_prov[0], "error": _rm_err})
         raise
 
     # Write-safety: isolate the engineer into a hook-allowed worktree.

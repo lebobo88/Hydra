@@ -310,3 +310,37 @@ def test_finalize_still_merges_when_branch_unchanged(repo):
         result={"outcome": "pass", "judge_producer": "codex"})
     assert res["status"] == "complete", res
     assert res["merge"]["merged"] is True
+
+
+# ---- retry: start_stage failure cleanup ----
+
+class _StartStageBoom(FakeDispatcher):
+    def call_mcp(self, server, tool, args, squad_id=None):
+        if tool == "start_stage":
+            self.calls.append((server, tool, dict(args), squad_id))
+            raise RuntimeError("start_stage boom")
+        return super().call_mcp(server, tool, args, squad_id)
+
+
+def test_start_stage_failure_removes_early_worktree_and_reraises(repo):
+    with pytest.raises(RuntimeError, match="start_stage boom"):
+        _begin(repo, disp=_StartStageBoom(), target_branch="main")
+    wtr = host_bridge.resolve_worktree_root(str(repo))
+    assert not wtr.exists() or not list(wtr.iterdir())
+    assert not host_bridge._stage_active_sentinel_path(repo).exists()
+    tp = trace_path(repo, WF)
+    assert not tp.exists() or _events(
+        repo, "attended.worktree_cleanup_failed") == []
+
+
+def test_start_stage_failure_reports_cleanup_failure_and_reraises(
+        repo, monkeypatch):
+    monkeypatch.setattr(
+        host_bridge, "_remove_worktree",
+        lambda root, path: {"removed": False, "error": "locked by AV"})
+    with pytest.raises(RuntimeError, match="start_stage boom"):
+        _begin(repo, disp=_StartStageBoom(), target_branch="main")
+    ev = _events(repo, "attended.worktree_cleanup_failed")
+    assert len(ev) == 1
+    assert ev[0]["error"] == "locked by AV"
+    assert ev[0]["worktree_path"]

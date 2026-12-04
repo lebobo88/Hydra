@@ -168,3 +168,83 @@ def test_cli_step_passes_pin_to_begin_stage(tmp_path, monkeypatch, capsys):
     assert seen, "begin_stage was not called"
     assert seen[0].get("target_branch") == "release", seen[0]
     assert seen[0].get("base_sha") == short_hex, seen[0]
+
+
+# ---- retry: DevTask dump hiding + TaskState validation ----
+
+def test_devtask_dump_hides_pins_while_none_and_roundtrips_when_set():
+    d = _dev().model_dump(mode="json")
+    assert "target_branch" not in d and "base_sha" not in d
+    d2 = _dev(target_branch="main", base_sha=short_hex).model_dump(mode="json")
+    assert d2["target_branch"] == "main" and d2["base_sha"] == short_hex
+    back = DevTask.model_validate(d2)
+    assert (back.target_branch, back.base_sha) == ("main", short_hex)
+
+
+@pytest.mark.parametrize("bad", ["not-a-sha", "abc12", "a" * 41])
+def test_taskstate_rejects_malformed_base_sha(bad):
+    with pytest.raises(ValidationError):
+        TaskState(owner_squad="engineering", description="d", base_sha=bad)
+
+
+@pytest.mark.parametrize("good", [short_hex, full_hex, None])
+def test_taskstate_accepts_valid_base_sha(good):
+    t = TaskState(owner_squad="engineering", description="d", base_sha=good)
+    assert t.base_sha == good
+
+
+def test_cli_step_wrong_base_returns_1_and_persists_open_pp_runs(
+        tmp_path, monkeypatch, capsys):
+    from hydra_core import cli
+
+    task = TaskState(owner_squad="engineering", description="pinned",
+                     target_repo_id="hydra", target_branch="release",
+                     base_sha=short_hex)
+    state_val = HydraState(root_goal="pinned", tasks=[task])
+    wf_id = str(state_val.workflow_id)
+    agents_dir = tmp_path / "plugins" / "hydra" / "agents"
+    agents_dir.mkdir(parents=True)
+    for name in ["engineer.md", "judge-cross-vendor.md", "judge-same-vendor.md"]:
+        (agents_dir / name).write_text("# stub\n")
+
+    class _RecDisp:
+        def call_mcp(self, server, tool, args, *, squad_id=None):
+            if tool == "start_run":
+                return {"status": "done", "result": {"run_id": "run-230"}}
+            return {"status": "done", "result": {}}
+
+        def set_squad_packs(self, packs):
+            pass
+
+    class _FakeSnap:
+        values = state_val.model_dump(mode="json")
+
+    updates: list[dict] = []
+
+    class _FakeSup:
+        def get_state(self, config):
+            return _FakeSnap()
+
+        def update_state(self, config, values):
+            updates.append(values)
+
+    refusal = {"status": "wrong_base", "state": "wrong_base",
+               "reason": "wrong_branch",
+               "expected": {"branch": "release", "base_sha": short_hex},
+               "actual": {"branch": "other", "head_sha": "f" * 40}}
+    monkeypatch.setattr("hydra_core.cli._attended_live_dispatcher",
+                        lambda *a, **k: _RecDisp())
+    monkeypatch.setattr("hydra_core.supervisor.build_supervisor",
+                        lambda **k: _FakeSup())
+    monkeypatch.setattr("hydra_core.host_bridge.begin_stage",
+                        lambda *a, **k: dict(refusal))
+    monkeypatch.setattr("hydra_core.squad_node._maybe_write_claude_shim",
+                        lambda *a, **k: None)
+
+    rc = cli._cmd_attended_step(argparse.Namespace(
+        project=str(tmp_path), workflow_id=wf_id, verbose=False))
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert '"ok": false' in out and "wrong_branch" in out
+    assert updates and "open_pp_runs" in updates[-1]
+    assert updates[-1]["open_pp_runs"], "the open pp run must stay recorded"

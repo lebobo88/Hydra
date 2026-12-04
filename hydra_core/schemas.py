@@ -208,6 +208,19 @@ class ArchRFC(HydraEnvelope):
     requires_approvals: list[str] = Field(default_factory=list)
 
 
+def _none_value(value: object) -> bool:
+    return value is None
+
+
+_BASE_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _check_base_sha(v: Optional[str]) -> Optional[str]:
+    if v is not None and not _BASE_SHA_RE.fullmatch(v):
+        raise ValueError("base_sha must be 7-40 hex characters")
+    return v
+
+
 class DevTask(HydraEnvelope):
     type: Literal["DEV_TASK"] = "DEV_TASK"
     owner: Literal["frontend", "backend", "fullstack", "devops", "data"]
@@ -236,8 +249,10 @@ class DevTask(HydraEnvelope):
     # Hydra#230: optional landing-base pin. When set, attended begin_stage
     # refuses to open unless the repo is on target_branch and base_sha is an
     # ancestor of (or equal to) HEAD.
-    target_branch: Optional[str] = None
-    base_sha: Optional[str] = None
+    # Hidden from dumps while None (same as PlanStep) so unpinned DevTask
+    # dumps stay byte-identical.
+    target_branch: Optional[str] = Field(default=None, exclude_if=_none_value)
+    base_sha: Optional[str] = Field(default=None, exclude_if=_none_value)
 
     @field_validator("base_sha")
     @classmethod
@@ -348,19 +363,6 @@ def _heads_empty(value: list[str]) -> bool:
 
 def _flag_false(value: bool) -> bool:
     return not value
-
-
-def _none_value(value: object) -> bool:
-    return value is None
-
-
-_BASE_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
-
-
-def _check_base_sha(v: Optional[str]) -> Optional[str]:
-    if v is not None and not _BASE_SHA_RE.fullmatch(v):
-        raise ValueError("base_sha must be 7-40 hex characters")
-    return v
 
 
 class PlanStep(BaseModel):
