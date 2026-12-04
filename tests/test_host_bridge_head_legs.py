@@ -30,8 +30,18 @@ FIXTURE = Path(__file__).parent / "fixtures" / "begin_squad_stage_headless_S0720
 _I1_ANCHOR = "- `rationale` (Union[str, NoneType], optional)"
 # Hydra#114: PlanStep.expects_no_changes is declared just before ``heads`` so
 # its field-list line and (alphabetical) JSON-schema property precede heads'.
+# Hydra#230: PlanStep.target_branch / base_sha sit between them and ``heads``.
 _I1_LINE = ("- `expects_no_changes` (bool, optional)\n"
+            "- `target_branch` (Union[str, NoneType], optional)\n"
+            "- `base_sha` (Union[str, NoneType], optional)\n"
             "- `heads` (list[str], optional)")
+# Hydra#230: alphabetical JSON-schema properties for the two new PlanStep fields.
+_I3_ANCHOR = '"depends_on":'
+_I3_PROP = ('"base_sha":{"anyOf":[{"type":"string"},{"type":"null"}],'
+            '"default":null,"title":"Base Sha"},')
+_I4_ANCHOR = '"target_repo_id":'
+_I4_PROP = ('"target_branch":{"anyOf":[{"type":"string"},{"type":"null"}],'
+            '"default":null,"title":"Target Branch"},')
 _I2_ANCHOR = '"model_tier":'
 _I2_PROP = ('"expects_no_changes":{"default":false,"title":"Expects No Changes",'
             '"type":"boolean"},'
@@ -52,9 +62,13 @@ def _with_plan_step_heads(case_fixture: Any) -> Any:
         if isinstance(obj, str) and "Plan JSON Schema" in obj:
             assert obj.count(_I1_ANCHOR) == 1
             assert obj.count(_I2_ANCHOR) == 1
+            assert obj.count(_I3_ANCHOR) == 1
+            assert obj.count(_I4_ANCHOR) == 1
             hits.append(obj)
             return (obj.replace(_I1_ANCHOR, _I1_ANCHOR + "\n" + _I1_LINE)
-                    .replace(_I2_ANCHOR, _I2_PROP + _I2_ANCHOR))
+                    .replace(_I2_ANCHOR, _I2_PROP + _I2_ANCHOR)
+                    .replace(_I3_ANCHOR, _I3_PROP + _I3_ANCHOR)
+                    .replace(_I4_ANCHOR, _I4_PROP + _I4_ANCHOR))
         return obj
 
     out = fix(case_fixture)

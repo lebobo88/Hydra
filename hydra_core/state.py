@@ -226,6 +226,10 @@ class TaskState(BaseModel):
     # Hidden from dumps while False so unflagged task dumps stay byte-identical
     # (tests/test_w2_3_planstep_heads.py pins the materialised-task dump).
     expects_no_changes: bool = Field(default=False, exclude_if=lambda v: not v)
+    # Hydra#230: landing-base pin carried from PlanStep/DevTask; hidden from
+    # dumps while None so unpinned task dumps stay byte-identical.
+    target_branch: Optional[str] = Field(default=None, exclude_if=lambda v: v is None)
+    base_sha: Optional[str] = Field(default=None, exclude_if=lambda v: v is None)
     # P5c: `--modify-plan` seeds a fresh "planning" task carrying the
     # operator's revision critique instead of a plan STEP -- this task has
     # no `plan_step_id`. `plan_critique` is the critique's full, untruncated

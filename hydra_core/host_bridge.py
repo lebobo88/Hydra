@@ -1001,11 +1001,51 @@ def _write_worktree_gitexcludes(worktree_path: str) -> None:
         pass
 
 
-def _merge_worktree_back(repo_root: str, worktree_path: str, branch: str) -> dict[str, Any]:
+_BASE_SHA_RE = _re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _current_landing_ref(repo_root: str) -> dict[str, Any]:
+    """Hydra#230: the repo's current landing ref, read-only.
+
+    ``ref`` is ``branch:<name>``, or ``detached:<full sha>`` at a detached HEAD,
+    or None when neither can be determined. Never raises, never mutates.
+    """
+    out: dict[str, Any] = {"ref": None, "branch": None, "head_sha": None}
+    try:
+        head = _git(["rev-parse", "HEAD"], repo_root)
+        if head.returncode == 0:
+            out["head_sha"] = head.stdout.strip() or None
+        sym = _git(["symbolic-ref", "--short", "HEAD"], repo_root)
+        if sym.returncode == 0 and sym.stdout.strip():
+            out["branch"] = sym.stdout.strip()
+            out["ref"] = f"branch:{out['branch']}"
+        elif out["head_sha"]:
+            out["ref"] = f"detached:{out['head_sha']}"
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _merge_worktree_back(repo_root: str, worktree_path: str, branch: str,
+                         landing_ref: str | None = None,
+                         check_landing: bool = False) -> dict[str, Any]:
     """Commit the engineer's changes in the worktree and merge them into the
-    repo's checked-out branch. Returns a status dict; never raises."""
+    repo's checked-out branch. Returns a status dict; never raises.
+
+    Hydra#230: ``landing_ref`` is the ref recorded on the cursor at stage open.
+    When it is present (or ``check_landing`` is True, i.e. the cursor is
+    versioned and the value may legitimately be None) and the repo's current
+    ref differs, nothing is merged, removed or deleted and the result carries
+    ``error="landing_branch_changed"`` with ``expected`` / ``actual``."""
     out: dict[str, Any] = {"merged": False, "sha": None, "error": None}
     try:
+        if landing_ref is not None or check_landing:
+            actual = _current_landing_ref(repo_root)["ref"]
+            if landing_ref is None or actual != landing_ref:
+                out["error"] = "landing_branch_changed"
+                out["expected"] = landing_ref
+                out["actual"] = actual
+                return out
         # Stage + commit any uncommitted work the engineer left in the worktree.
         _write_worktree_gitexcludes(worktree_path)
         st = _git(["status", "--porcelain"], worktree_path)
@@ -2551,6 +2591,73 @@ def _priced_cost(
 # Driver                                                                       #
 # --------------------------------------------------------------------------- #
 
+def _wrong_base_result(
+    *, workflow_id: str, run_id: str, project_path: str,
+    project_root: str | Path | None, reason: str,
+    target_branch: str | None, base_sha: str | None,
+    actual_branch: str | None, actual_head: str | None,
+    stage_id: str | None = None,
+) -> dict[str, Any]:
+    """Hydra#230: host-visible refusal + ``attended.wrong_base`` telemetry."""
+    payload: dict[str, Any] = {
+        "reason": reason,
+        "expected": {"branch": target_branch, "base_sha": base_sha},
+        "actual": {"branch": actual_branch, "head_sha": actual_head},
+    }
+    _trace({"workflow_id": workflow_id, "run_id": run_id,
+            "project_path": project_path, "project_root": project_root},
+           "attended.wrong_base", payload)
+    return {
+        "status": "wrong_base",
+        "state": "wrong_base",
+        "workflow_id": workflow_id,
+        "run_id": run_id,
+        "stage_id": stage_id,
+        **payload,
+    }
+
+
+def _check_landing_base(
+    *, workflow_id: str, run_id: str, project_path: str,
+    project_root: str | Path | None, target_branch: str | None,
+    base_sha: str | None, isolate: bool,
+) -> dict[str, Any] | None:
+    """Hydra#230: refuse (return a wrong_base result) unless repo_root is on
+    ``target_branch`` and ``base_sha`` is an ancestor of (or equal to) HEAD.
+    Read-only git only: never checkout/switch/reset in repo_root."""
+    def refuse(reason: str, branch: str | None = None,
+               head: str | None = None) -> dict[str, Any]:
+        return _wrong_base_result(
+            workflow_id=workflow_id, run_id=run_id, project_path=project_path,
+            project_root=project_root, reason=reason,
+            target_branch=target_branch, base_sha=base_sha,
+            actual_branch=branch, actual_head=head)
+
+    repo_root = _git_repo_root(project_path) if isolate else None
+    if not repo_root:
+        return refuse("worktree_unavailable")
+    cur = _current_landing_ref(repo_root)
+    branch, head = cur["branch"], cur["head_sha"]
+    if branch is None:
+        return refuse("detached_head", None, head)
+    if target_branch and target_branch != branch:
+        return refuse("wrong_branch", branch, head)
+    if base_sha:
+        if not _BASE_SHA_RE.fullmatch(base_sha):
+            return refuse("base_sha_unknown", branch, head)
+        try:
+            res = _git(["rev-parse", "--verify", f"{base_sha}^{{commit}}"], repo_root)
+            if res.returncode != 0 or not res.stdout.strip():
+                return refuse("base_sha_unknown", branch, head)
+            anc = _git(["merge-base", "--is-ancestor", res.stdout.strip(), "HEAD"],
+                       repo_root)
+        except Exception:  # noqa: BLE001 -- fail closed
+            return refuse("base_sha_unknown", branch, head)
+        if anc.returncode != 0:
+            return refuse("base_not_ancestor", branch, head)
+    return None
+
+
 def begin_stage(
     dispatcher: Dispatcher,
     *,
@@ -2572,6 +2679,9 @@ def begin_stage(
     gate_type: str | None = None,
     # Hydra#114: task is expected to legitimately produce no repo changes.
     expects_no_changes: bool = False,
+    # Hydra#230: optional landing-base pin; see _check_landing_base.
+    target_branch: str | None = None,
+    base_sha: str | None = None,
 ) -> dict[str, Any]:
     """Open an attended code stage and pause for the first host action (the
     ``engineer`` generation). ``run_id`` must already exist (the caller runs
@@ -2604,24 +2714,60 @@ def begin_stage(
     hydra_context_block = _outbound_text(
         hydra_context_block or "", kind="engineer") or None
 
-    st = _raise_on_error_payload(
-        cm("pp_harness", "start_stage",
-           {"run_id": run_id, "kind": "code", "gate_type": "code"},
-           squad_id=_SQ),
-        "start_stage",
-    )
-    stage_id = _pp_inner(st).get("stage_id")
-    if not stage_id:
-        raise RuntimeError(
-            "start_stage returned no stage_id: "
-            f"{_outbound_text(repr(st), kind='engineer')}")
+    # Hydra#230: landing-base guard. Runs before ANY side effect (pp
+    # start_stage, worktree, cursor, sentinel) and only when a pin is set.
+    pinned = bool(target_branch or base_sha)
+    if pinned:
+        refusal = _check_landing_base(
+            workflow_id=workflow_id, run_id=run_id, project_path=project_path,
+            project_root=project_root, target_branch=target_branch,
+            base_sha=base_sha, isolate=isolate)
+        if refusal is not None:
+            return refusal
+        # A pinned stage never runs in place: provision BEFORE start_stage so
+        # an unavailable worktree refuses with zero dispatcher calls.
+        _early_repo_root = _git_repo_root(project_path)
+        _early_prov = (_provision_worktree(
+            _early_repo_root, run_id, workflow_id=workflow_id)
+            if _early_repo_root else None)
+        if _early_prov is None:
+            return _wrong_base_result(
+                workflow_id=workflow_id, run_id=run_id,
+                project_path=project_path, project_root=project_root,
+                reason="worktree_unavailable", target_branch=target_branch,
+                base_sha=base_sha, actual_branch=None, actual_head=None)
+
+    try:
+        st = _raise_on_error_payload(
+            cm("pp_harness", "start_stage",
+               {"run_id": run_id, "kind": "code", "gate_type": "code"},
+               squad_id=_SQ),
+            "start_stage",
+        )
+        stage_id = _pp_inner(st).get("stage_id")
+        if not stage_id:
+            raise RuntimeError(
+                "start_stage returned no stage_id: "
+                f"{_outbound_text(repr(st), kind='engineer')}")
+    except Exception:
+        if pinned:
+            # Hydra#230: the early worktree has no cursor yet; do not leak it.
+            try:
+                _remove_worktree(_early_repo_root, _early_prov[0])
+            except Exception:  # noqa: BLE001
+                pass
+        raise
 
     # Write-safety: isolate the engineer into a hook-allowed worktree.
     work_path = project_path
     worktree_path: str | None = None
     branch: str | None = None
     repo_root: str | None = None
-    if isolate:
+    if pinned:
+        repo_root = _early_repo_root
+        worktree_path, branch = _early_prov
+        work_path = worktree_path
+    elif isolate:
         repo_root = _git_repo_root(project_path)
         if repo_root:
             prov = _provision_worktree(
@@ -2643,6 +2789,7 @@ def begin_stage(
     # directory (worktrees don't carry their own tests/ dir).
     baseline_failures = _capture_baseline_failures(work_path, repo_root=repo_root)
     root = project_root or project_path
+    _landing = _current_landing_ref(repo_root) if repo_root else {}
     cursor: dict[str, Any] = {
         "schema": CURSOR_SCHEMA,
         "workflow_id": workflow_id,
@@ -2666,6 +2813,12 @@ def begin_stage(
         "gate_type": gate_type,
         # Hydra#114: persisted for the later finalize step.
         "expects_no_changes": bool(expects_no_changes),
+        # Hydra#230: the ref this stage must land on; _finalize passes it to
+        # _merge_worktree_back. landing_ref_version marks a cursor that carries
+        # the guard (a legacy cursor has no such key and skips it).
+        "landing_ref": _landing.get("ref"),
+        "landing_ref_version": 1,
+        "landing_branch": _landing.get("branch"),
         "state": "await_generate",
         "pre_dirty": sorted(_worktree_dirty_set(work_path)),
         # Hydra#71: base commit for THIS generate attempt's commit-aware
@@ -4304,10 +4457,33 @@ def _finalize(dispatcher: Dispatcher, cursor: dict[str, Any], *,
         elif passed and not workflow_terminal:
             # W1.2: ``error`` carries git stderr / exception text; ``merged``,
             # ``sha`` and the error literals compared elsewhere stay verbatim.
+            # Hydra#230: a versioned cursor ALWAYS runs the landing guard,
+            # even when its landing_ref is None; only a legacy cursor (no
+            # landing_ref_version key) skips it.
             merge = _outbound_fields(
-                _merge_worktree_back(repo_root, worktree_path, branch),
+                _merge_worktree_back(
+                    repo_root, worktree_path, branch,
+                    landing_ref=cursor.get("landing_ref"),
+                    check_landing=("landing_ref_version" in cursor)),
                 ("error",), kind="engineer")
-            if merge.get("error") == "no_changes_to_merge":
+            if merge.get("error") == "landing_branch_changed":
+                # Hydra#230: non-pass, preserved outcome. No merge, no
+                # teardown: worktree and attended branch are kept.
+                cursor["merge"] = merge
+                passed = False
+                cursor["outcome"] = "landing_branch_changed"
+                cursor["error"] = (cursor.get("error") or "") + (
+                    " landing_branch_changed: expected "
+                    f"{merge.get('expected')!r}, actual {merge.get('actual')!r};"
+                    " not merged")
+                cursor["preserved_branch"] = branch
+                cursor["preserved_worktree"] = worktree_path
+                teardown_done = True
+                _trace(cursor, "attended.landing_branch_changed", {
+                    "branch": branch, "run_id": run_id,
+                    "expected": merge.get("expected"),
+                    "actual": merge.get("actual")})
+            elif merge.get("error") == "no_changes_to_merge":
                 # (c) Hydra#114: unflagged empty diff -- not a merge failure.
                 merge = {"merged": False, "sha": None, "error": None,
                          "reason": "empty_diff"}
