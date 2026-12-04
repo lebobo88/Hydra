@@ -8,6 +8,10 @@ public-API boundary.
 
 ## [Unreleased]
 
+### Fixed
+
+- Attended worktrees now mirror gitignored squad-pack links (`squads/marketing-*`), so pack-dependent tests pass in engine worktrees (Hydra#119).
+
 ### Changed — the plan phase now ships ON by default
 
 `HYDRA_PLAN_PHASE` flips from default-off to default-on: unset, empty, or any
