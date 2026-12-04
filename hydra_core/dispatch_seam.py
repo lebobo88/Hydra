@@ -115,7 +115,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -174,6 +176,37 @@ def ticket_ttl_seconds() -> int:
         return DISPATCH_TICKET_TTL_SECONDS
     if val <= 0 or val > _TICKET_TTL_MAX_SECONDS:
         return DISPATCH_TICKET_TTL_SECONDS
+    return val
+
+
+# Live ticket index (Hydra#226, writer side): `<project>/.hydra/_tickets/
+# <ticket_id[:32]>.json` mirrors every published per-workflow ticket so a
+# reader can resolve a ticket without scanning every workflow directory.
+# `_tickets` can never collide with a workflow id (WORKFLOW_ID_RE requires a
+# leading alphanumeric). Entries are pruned once expired for longer than the
+# grace period below.
+TICKET_INDEX_GRACE_ENV: str = "HYDRA_TICKET_INDEX_GRACE_S"
+TICKET_INDEX_GRACE_DEFAULT_SECONDS: int = 86400
+TICKET_INDEX_GRACE_MIN_SECONDS: int = 3600
+TICKET_INDEX_GRACE_MAX_SECONDS: int = 2592000
+_TICKET_INDEX_DIRNAME: str = "_tickets"
+_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x400
+
+
+def ticket_index_grace_seconds() -> int:
+    """Grace period (seconds) an expired index entry is kept before pruning.
+    Env unset, unparseable, or outside ``[3600, 2592000]`` gives the default
+    86400 -- an out-of-range value is rejected, never clamped."""
+    raw = os.environ.get(TICKET_INDEX_GRACE_ENV)
+    if raw is None:
+        return TICKET_INDEX_GRACE_DEFAULT_SECONDS
+    try:
+        val = int(str(raw).strip())
+    except (ValueError, AttributeError):
+        return TICKET_INDEX_GRACE_DEFAULT_SECONDS
+    if (val <= 0 or val < TICKET_INDEX_GRACE_MIN_SECONDS
+            or val > TICKET_INDEX_GRACE_MAX_SECONDS):
+        return TICKET_INDEX_GRACE_DEFAULT_SECONDS
     return val
 
 
@@ -460,6 +493,225 @@ def _emit_write_failed(
                "reason": reason})
 
 
+def _index_lstat(p: str | Path) -> os.stat_result:
+    return os.lstat(_long_path(p))
+
+
+def _index_unlink(p: str | Path) -> None:
+    os.unlink(_long_path(p))
+
+
+def _is_regular_dir(st: os.stat_result) -> bool:
+    """A real directory: not a symlink, not a Windows junction/reparse
+    point."""
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    return not (attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _ensure_index_dir(index_dir: Path) -> os.stat_result | None:
+    """lstat ``.hydra/_tickets`` (creating it with ``os.mkdir`` when missing,
+    never ``makedirs``) and return its lstat result iff it is a regular
+    directory; ``None`` for a link/junction/non-directory. Never follows."""
+    try:
+        st = _index_lstat(index_dir)
+    except FileNotFoundError:
+        try:
+            os.mkdir(_long_path(index_dir))
+        except FileExistsError:
+            pass
+        st = _index_lstat(index_dir)
+    if not _is_regular_dir(st):
+        return None
+    return st
+
+
+def _publish_index_entry(index_dir: Path, name: str, text: str) -> None:
+    """Atomic, exclusive publish of one index entry: short temp file in the
+    same dir, ``os.link`` to the final name (an existing entry is left
+    untouched), temp cleanup on every exit."""
+    final = index_dir / name
+    tmp = index_dir / f".{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(_long_path(tmp), "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            os.link(_long_path(tmp), _long_path(final))
+        except FileExistsError:
+            pass
+    finally:
+        try:
+            # os.unlink, not os.remove: the per-workflow temp cleanup above
+            # owns os.remove (existing tests count its calls).
+            os.unlink(_long_path(tmp))
+        except FileNotFoundError:
+            pass
+
+
+def _parse_expiry(text: str) -> datetime | None:
+    data = json.loads(text)
+    raw = data.get("expires_at") if isinstance(data, dict) else None
+    if not isinstance(raw, str):
+        return None
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _index_open(p: str | Path, flags: int) -> int:
+    return os.open(_long_path(p), flags)
+
+
+def _index_read(fd: int) -> bytes:
+    """Read the whole entry through a dup of ``fd`` (the caller closes
+    ``fd``)."""
+    with os.fdopen(os.dup(fd), "rb") as f:
+        return f.read()
+
+
+def _is_regular_file(st: Any) -> bool:
+    """A real file: not a symlink, not a Windows reparse point."""
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    return not (attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _prune_ticket_index(
+    index_dir: Path, parent_id: tuple[int, int], keep_name: str,
+    grace_seconds: int, on_skip: Callable[[], None] | None = None,
+) -> None:
+    """Delete regular ``.json`` entries directly inside ``index_dir`` that
+    expired more than ``grace_seconds`` ago (or are unparseable and older
+    than that by mtime). Never recurses, never touches non-.json files,
+    never removes ``keep_name``.
+
+    An open or read ``OSError`` on an entry means skip, never delete: the
+    entry is left alone, ``on_skip`` is called (the caller records
+    ``index_prune_failed``) and pruning continues with the next entry. The
+    mtime fallback applies only to content that was read but cannot be
+    parsed (JSON/ValueError/TypeError, or ``expires_at`` missing/invalid).
+
+    Link-swap hardening (check-then-use races):
+
+    * Before listing, the parent is re-lstat'ed; if it is no longer a regular
+      directory with the original (st_dev, st_ino) pruning stops (raises, so
+      the caller records ``index_prune_failed``) BEFORE ``os.scandir``.
+    * Each entry is opened with ``O_NOFOLLOW`` where the platform has it
+      (POSIX) and the open fd is ``fstat``-ed: it must be a regular file with
+      the same (st_dev, st_ino) as the listed entry, else the entry is
+      skipped (never read, never deleted). On Windows there is no
+      ``O_NOFOLLOW``/``dir_fd``; the fd identity check is the guard (file
+      ids there are nonzero and stable).
+    * Before each unlink the parent is re-lstat'ed (identity change stops
+      pruning) and the entry path is re-lstat'ed (not a link, regular file,
+      same identity, else just that entry is skipped).
+
+    Residual window: a swap of the PARENT directory in the instant between
+    the final re-check and ``unlink`` cannot be closed portably on Windows
+    (no ``dir_fd``). ``unlink`` removes the name and never follows a final
+    symlink, which bounds the damage to a name inside the swapped-in dir."""
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=grace_seconds)
+    cutoff_ts = cutoff.timestamp()
+    pre = _index_lstat(index_dir)
+    if not _is_regular_dir(pre) or (pre.st_dev, pre.st_ino) != parent_id:
+        raise RuntimeError("index dir identity changed; prune not started")
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_BINARY", 0))
+    with os.scandir(_long_path(index_dir)) as it:
+        entries = [e for e in it]
+    for entry in entries:
+        name = entry.name
+        if name == keep_name or not name.endswith(".json"):
+            continue
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        est = entry.stat(follow_symlinks=False)
+        if not stat.S_ISREG(est.st_mode):
+            continue
+        epath = index_dir / name
+        if not est.st_ino:
+            # Windows DirEntry.stat() reports st_ino == 0; fetch real ids.
+            est = os.lstat(_long_path(epath))
+            if not stat.S_ISREG(est.st_mode):
+                continue
+        eid = (est.st_dev, est.st_ino)
+        doomed = False
+        try:
+            fd: int = _index_open(epath, flags)
+        except OSError:
+            # Unreadable: skip, never delete, no mtime fallback.
+            if on_skip is not None:
+                on_skip()
+            continue
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or (
+                    fst.st_dev, fst.st_ino) != eid:
+                continue  # swapped after validation: skip, no read
+            try:
+                raw = _index_read(fd)
+            except OSError:
+                # Read failure: skip, never delete, no mtime fallback.
+                if on_skip is not None:
+                    on_skip()
+                continue
+            try:
+                expiry = _parse_expiry(raw.decode("utf-8"))
+                doomed = expiry is not None and expiry < cutoff
+                if expiry is None:
+                    doomed = est.st_mtime < cutoff_ts
+            except (ValueError, TypeError, AttributeError):
+                # Read OK but unparseable: mtime fallback.
+                doomed = est.st_mtime < cutoff_ts
+        finally:
+            os.close(fd)
+        if not doomed:
+            continue
+        pst = _index_lstat(index_dir)
+        if not _is_regular_dir(pst) or (pst.st_dev, pst.st_ino) != parent_id:
+            raise RuntimeError("index dir identity changed; prune stopped")
+        cur = _index_lstat(epath)
+        if not _is_regular_file(cur) or (cur.st_dev, cur.st_ino) != eid:
+            continue
+        _index_unlink(epath)
+
+
+def _write_ticket_index(
+    project_root: str | Path, workflow_id: str, call_key: str,
+    agent_type: str, kind: str, tid: str, text: str,
+) -> None:
+    """Fail-soft live-index write + prune; never raises."""
+    index_dir = Path(project_root) / ".hydra" / _TICKET_INDEX_DIRNAME
+    name = f"{tid[:32]}.json"
+    parent_id: tuple[int, int] | None = None
+    try:
+        st = _ensure_index_dir(index_dir)
+        if st is None:
+            _emit_write_failed(project_root, workflow_id, call_key, agent_type,
+                               kind, "index_dir_not_regular")
+            return
+        parent_id = (st.st_dev, st.st_ino)
+        _publish_index_entry(index_dir, name, text)
+    except Exception:  # noqa: BLE001 -- index write is fail-soft
+        _emit_write_failed(project_root, workflow_id, call_key, agent_type,
+                           kind, "index_write_failed")
+        return
+    try:
+        def _skipped() -> None:
+            _emit_write_failed(project_root, workflow_id, call_key,
+                               agent_type, kind, "index_prune_failed")
+
+        _prune_ticket_index(index_dir, parent_id, name,
+                            ticket_index_grace_seconds(), _skipped)
+    except Exception:  # noqa: BLE001 -- pruning is fail-soft
+        _emit_write_failed(project_root, workflow_id, call_key, agent_type,
+                           kind, "index_prune_failed")
+
+
 def write_dispatch_ticket(
     project_root: str | Path,
     workflow_id: str,
@@ -578,8 +830,9 @@ def write_dispatch_ticket(
             # remove whatever partial bytes `open` left on disk -- cleanup
             # must not depend on the write having succeeded.
             tmp_created = True
+            ticket_text = dumps_strict(ticket, label="dispatch ticket", indent=2)
             with open(_long_path(tmp), "w", encoding="utf-8") as f:
-                f.write(dumps_strict(ticket, label="dispatch ticket", indent=2))
+                f.write(ticket_text)
             published = False
             try:
                 os.link(_long_path(tmp), _long_path(path))
@@ -639,6 +892,11 @@ def write_dispatch_ticket(
             _emit_write_failed(project_root, workflow_id_s, call_key, agent_type,
                                 kind, reuse2 or "existing_unreadable")
             return None
+
+        # Live ticket index (Hydra#226): fail-soft, never raises, never
+        # changes the returned per-workflow path.
+        _write_ticket_index(project_root, workflow_id_s, call_key, agent_type,
+                            kind, tid, ticket_text)
 
         # `safe_emit` absorbs its own failure (see its docstring); this
         # success-path telemetry call must be no less fail-soft than
