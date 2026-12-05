@@ -9,22 +9,104 @@ from tests._broker_live_helpers import (
     _assert_call_ok, _BrokerThread, start_live_broker)
 
 
-def test_accepts_non_empty_str() -> None:
-    _assert_call_ok("ok")
+_ROW = {"scope": "run:r1", "tokens_in": 1, "tokens_out": 2, "cost_usd": 0.5,
+        "updated_at": "2026-01-01T00:00:00Z"}
+_JUDGE = {"agent": "judge-cross-vendor", "tier": "cross_vendor",
+          "preferred_producers": ["codex"], "preferred_models": ["m"],
+          "closing": True}
+
+GOOD = {
+    "doctor": {"cli_versions": {"claude": "1"}, "db_reachable": True,
+               "vendors_configured": {"openai": True}, "judge_capabilities": {},
+               "cross_vendor_ready": True, "notes": [], "duration_ms": 12},
+    "budget_status": [_ROW],
+    "gate_eligible_judges": {
+        "required_cross_vendor": True, "base_tier": "cross_vendor",
+        "upgraded": False, "reason": "JUDGE-1", "rubric_id": None,
+        "allowed_judges": [_JUDGE], "judge_capabilities": {}},
+}
+TOOLS = sorted(GOOD)
+REQUIRED = {
+    "doctor": ["cli_versions", "db_reachable", "vendors_configured",
+               "judge_capabilities", "cross_vendor_ready", "notes", "duration_ms"],
+    "gate_eligible_judges": ["required_cross_vendor", "base_tier", "upgraded",
+                             "reason", "allowed_judges", "judge_capabilities"],
+}
+WRONG_TYPE = {
+    "doctor": [("db_reachable", "yes"), ("cli_versions", []), ("notes", "n"),
+               ("duration_ms", True), ("cross_vendor_ready", 1)],
+    "gate_eligible_judges": [("required_cross_vendor", "yes"),
+                             ("required_cross_vendor", False),
+                             ("upgraded", "no"), ("allowed_judges", {}),
+                             ("allowed_judges", []), ("base_tier", "weird"),
+                             ("reason", 5), ("judge_capabilities", [])],
+}
 
 
-def test_accepts_start_stage_shaped_dict() -> None:
-    _assert_call_ok({"status": "started", "stage_id": "s1", "run_id": "r1"})
+@pytest.mark.parametrize("tool", TOOLS)
+def test_accepts_realistic_success(tool: str) -> None:
+    _assert_call_ok(tool, GOOD[tool])
 
 
+def test_budget_status_accepts_empty_row_list() -> None:
+    _assert_call_ok("budget_status", [])
+
+
+@pytest.mark.parametrize("tool", TOOLS)
 @pytest.mark.parametrize("bad", [
-    "", 1, [], {}, None, {"isError": True}, {"ok": False},
-    {"error": "x"}, {"status": "rejected"}, {"status": "failed"},
-], ids=["empty-str", "int", "list", "empty-dict", "none", "isError", "ok-false",
-        "error-key", "rejected", "failed"])
-def test_rejects_bad_response(bad: object) -> None:
+    "", "ok", "tool execution failed", 1, [{}], None, {}, {"isError": True},
+    {"ok": False}, {"error": "x"}, {"status": "rejected"}, {"status": "failed"},
+    {"status": "error"}, {"unrelated": True}, {"x": 1, "y": 2},
+], ids=["empty-str", "str", "failure-str", "int", "list-empty-row", "none",
+        "empty-dict", "isError", "ok-false", "error-key", "rejected", "failed",
+        "status-error", "unrelated", "nonempty-unrelated"])
+def test_rejects_bad_response(tool: str, bad: object) -> None:
     with pytest.raises(AssertionError):
-        _assert_call_ok(bad)
+        _assert_call_ok(tool, bad)
+
+
+@pytest.mark.parametrize("tool", sorted(REQUIRED))
+def test_rejects_each_missing_required_field(tool: str) -> None:
+    for field in REQUIRED[tool]:
+        payload = {k: v for k, v in GOOD[tool].items() if k != field}
+        with pytest.raises(AssertionError):
+            _assert_call_ok(tool, payload)
+
+
+@pytest.mark.parametrize("tool", sorted(WRONG_TYPE))
+def test_rejects_wrong_field_type(tool: str) -> None:
+    for field, value in WRONG_TYPE[tool]:
+        payload = {**GOOD[tool], field: value}
+        with pytest.raises(AssertionError):
+            _assert_call_ok(tool, payload)
+
+
+@pytest.mark.parametrize("tool", sorted(REQUIRED))
+def test_marker_keys_rejected_even_with_valid_payload(tool: str) -> None:
+    for marker in ({"error": "x"}, {"isError": True}, {"ok": False},
+                   {"status": "error"}):
+        with pytest.raises(AssertionError):
+            _assert_call_ok(tool, {**GOOD[tool], **marker})
+
+
+def test_budget_status_rejects_bad_rows() -> None:
+    for bad in ([_ROW, "x"], [{**_ROW, "scope": 3}], [{"scope": "run:r1"}],
+                [{**_ROW, "cost_usd": "1"}], {"rows": [_ROW]}):
+        with pytest.raises(AssertionError):
+            _assert_call_ok("budget_status", bad)
+
+
+def test_gate_rejects_judges_without_closing_lane() -> None:
+    bad = {**GOOD["gate_eligible_judges"],
+           "allowed_judges": [{**_JUDGE, "closing": False}]}
+    with pytest.raises(AssertionError):
+        _assert_call_ok("gate_eligible_judges", bad)
+
+
+@pytest.mark.parametrize("tool", ["nope", "", "start_stage"])
+def test_rejects_unknown_tool(tool: str) -> None:
+    with pytest.raises(AssertionError):
+        _assert_call_ok(tool, GOOD["doctor"])
 
 
 def test_drain_timeout_cancels_and_stops(monkeypatch: pytest.MonkeyPatch) -> None:

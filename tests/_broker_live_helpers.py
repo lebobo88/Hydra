@@ -13,26 +13,98 @@ from typing import Any
 
 import pytest
 
-_BAD_STATUSES = ("rejected", "failed")
+_BAD_STATUSES = ("rejected", "failed", "error")
 
 
-def _assert_call_ok(resp: object) -> None:
-    """Assert ``resp`` is a successful ``BrokerDispatcher.call_mcp`` result.
+def _is_num(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
-    Success is exactly one of two shapes: a non-empty dict with none of
-    isError-truthy / ok False / an 'error' key / status in {rejected, failed},
-    or a non-empty str. Anything else (None, {}, '', int, list, ...) fails.
+
+def _require(resp: dict, field: str, kind: str) -> None:
+    assert field in resp, f"missing required field {field!r}: {resp!r:.200}"
+    v = resp[field]
+    ok = {
+        "bool": isinstance(v, bool),
+        "str": isinstance(v, str),
+        "num": _is_num(v),
+        "dict": isinstance(v, dict),
+        "list": isinstance(v, list),
+    }[kind]
+    assert ok, f"field {field!r} must be {kind}, got {type(v).__name__}"
+
+
+def _check_doctor(resp: object) -> None:
+    # doctor() returns this object: pair-programmer
+    # daemon/src/orchestrator/runs.ts:4312-4337 (served as JSON via
+    # daemon/src/mcp/harness-server.ts:1007-1011, 1577).
+    assert isinstance(resp, dict), f"doctor must be a dict, got {type(resp).__name__}"
+    for field, kind in (("cli_versions", "dict"), ("db_reachable", "bool"),
+                        ("vendors_configured", "dict"),
+                        ("judge_capabilities", "dict"),
+                        ("cross_vendor_ready", "bool"), ("notes", "list"),
+                        ("duration_ms", "num")):
+        _require(resp, field, kind)
+
+
+def _check_budget_status(resp: object) -> None:
+    # With no scope, budgetStatus() returns `SELECT * FROM budgets ... .all()`,
+    # a JSON LIST of row objects (runs.ts:3945-3950; harness-server.ts:999-1005).
+    # An empty list is a legitimate fresh-DB success. Row columns: schema.ts:203-209.
+    assert isinstance(resp, list), (
+        f"budget_status must be a list of rows, got {type(resp).__name__}")
+    for row in resp:
+        assert isinstance(row, dict), f"budget row must be a dict: {row!r:.200}"
+        for field, kind in (("scope", "str"), ("tokens_in", "num"),
+                            ("tokens_out", "num"), ("cost_usd", "num"),
+                            ("updated_at", "str")):
+            _require(row, field, kind)
+
+
+def _check_gate_eligible_judges(resp: object) -> None:
+    # Returns {...GateDecision, allowed_judges, judge_capabilities}:
+    # harness-server.ts:1407-1445. GateDecision fields: gates.ts:92-98
+    # (required_cross_vendor is unconditionally true, gates.ts:366-372);
+    # allowed_judges entries carry `agent` and `closing`: gates.ts:525-531.
+    assert isinstance(resp, dict), (
+        f"gate_eligible_judges must be a dict, got {type(resp).__name__}")
+    for field, kind in (("required_cross_vendor", "bool"), ("base_tier", "str"),
+                        ("upgraded", "bool"), ("reason", "str"),
+                        ("allowed_judges", "list"), ("judge_capabilities", "dict")):
+        _require(resp, field, kind)
+    assert resp["required_cross_vendor"] is True, "JUDGE-1: cross-vendor must be required"
+    assert resp["base_tier"] in ("cross_vendor", "same_vendor"), resp["base_tier"]
+    assert resp["allowed_judges"], "no allowed judges"
+    for judge in resp["allowed_judges"]:
+        assert isinstance(judge, dict), f"judge entry must be a dict: {judge!r:.200}"
+        _require(judge, "agent", "str")
+        _require(judge, "closing", "bool")
+    assert any(j["closing"] for j in resp["allowed_judges"]), "no closing judge lane"
+
+
+_TOOL_CONTRACTS = {
+    "doctor": _check_doctor,
+    "budget_status": _check_budget_status,
+    "gate_eligible_judges": _check_gate_eligible_judges,
+}
+
+
+def _assert_call_ok(tool: str, resp: object) -> None:
+    """Assert ``resp`` is a successful ``BrokerDispatcher.call_mcp`` result of ``tool``.
+
+    Generic failure markers are rejected first, then the per-tool success
+    contract (``_TOOL_CONTRACTS``) must hold. Strings are never accepted: all
+    three tools return JSON that BrokerDispatcher decodes. Unknown tools fail.
     """
-    if isinstance(resp, str):
-        assert resp, "empty string response"
-        return
-    assert isinstance(resp, dict), f"unexpected response type {type(resp).__name__}"
-    assert resp, "empty dict response"
-    assert not resp.get("isError"), f"isError response: {resp!r:.200}"
-    assert resp.get("ok") is not False, f"refused: {resp!r:.200}"
-    assert "error" not in resp, f"error response: {resp!r:.200}"
-    assert resp.get("status") not in _BAD_STATUSES, (
-        f"status {resp.get('status')!r}")
+    assert tool in _TOOL_CONTRACTS, f"no success contract for tool {tool!r}"
+    assert resp is not None, "None response"
+    assert not isinstance(resp, str), f"undecoded string response: {resp!r:.200}"
+    if isinstance(resp, dict):
+        assert not resp.get("isError"), f"isError response: {resp!r:.200}"
+        assert resp.get("ok") is not False, f"refused: {resp!r:.200}"
+        assert "error" not in resp, f"error response: {resp!r:.200}"
+        assert resp.get("status") not in _BAD_STATUSES, (
+            f"status {resp.get('status')!r}")
+    _TOOL_CONTRACTS[tool](resp)
 
 
 class _BrokerThread:

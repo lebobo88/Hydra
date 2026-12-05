@@ -81,7 +81,7 @@ def test_three_attended_calls_share_one_pp_harness_session() -> None:
                 first_session = sessions["pp_harness"]
             assert sessions["pp_harness"] is first_session, (
                 f"pp_harness session changed after {tool}")
-            _assert_call_ok(result)
+            _assert_call_ok(tool, result)
 
         assert sorted(pool._sessions) == ["pp_harness"]
     finally:
