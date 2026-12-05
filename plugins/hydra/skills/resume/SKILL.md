@@ -23,6 +23,14 @@ server process. Symptom when either is missing: every attended resume action
 (`--reject`, `--modify-budget`, `--force-dispatch`, `--squads`,
 `--modify-plan`) returns `{ok: false, error: "operator_identity_required"}`.
 
+**Operator key source (W3.4).** The operator key may also come from the key
+file `<HYDRA_HOME or ~/.hydra>/keys/operator.key` (the file wins; the
+`HYDRA_OPERATOR_KEY` env value is a deprecated fallback). The operator creates
+it with `hydra operator-key init` in their own terminal. Agents cannot run
+resume/approve from the Bash or PowerShell tool: the `hydra_gate_shell.py` hook
+denies it, and the backend still refuses with `operator_identity_required`
+when no key is configured.
+
 Companion to `/hydra:approve`. Drives non-approve resume paths. The
 descriptions below are the LEGACY (non-attended, `--live`) CLI behavior —
 re-entering the graph/dispatch. On the attended default (gate-only, see the

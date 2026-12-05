@@ -198,8 +198,23 @@ def _make_mock_sup_for_budget(workflow_id: str):
     return mock_sup
 
 
+def _configure_throwaway_operator_key(monkeypatch, tmp_path):
+    """Hydra#217: `budget --set` requires a configured operator key. Use a
+    throwaway key file under tmp_path (never the real ~/.hydra)."""
+    import secrets
+
+    from hydra_core.auth import capability as cap
+
+    monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "hydra-home"))
+    monkeypatch.delenv("HYDRA_OPERATOR_KEY", raising=False)
+    monkeypatch.setenv("HYDRA_OPERATOR_ID", "op-test")
+    cap.write_operator_key_file(
+        cap.operator_key_path(), secrets.token_hex(32).encode("ascii"))
+
+
 @pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
-def test_cmd_budget_set_rejects_non_finite(bad, tmp_path):
+def test_cmd_budget_set_rejects_non_finite(bad, tmp_path, monkeypatch):
+    _configure_throwaway_operator_key(monkeypatch, tmp_path)
     wf_id = str(uuid4())
     mock_sup = _make_mock_sup_for_budget(wf_id)
 
@@ -216,7 +231,8 @@ def test_cmd_budget_set_rejects_non_finite(bad, tmp_path):
     mock_sup.update_state.assert_not_called()
 
 
-def test_cmd_budget_set_ordinary_value_still_works(tmp_path):
+def test_cmd_budget_set_ordinary_value_still_works(tmp_path, monkeypatch):
+    _configure_throwaway_operator_key(monkeypatch, tmp_path)
     wf_id = str(uuid4())
     mock_sup = _make_mock_sup_for_budget(wf_id)
     mock_sup.update_state.return_value = None

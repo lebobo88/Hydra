@@ -43,6 +43,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .auth.capability import child_env
 from .proc import (
     is_infra_interrupt_returncode,
     is_pid_alive,
@@ -254,7 +255,7 @@ def start_job(cursor_file: str | Path, *, project_path: str, stage_id: str,
         ]
         if launch_token:
             cmd.extend(["--launch-token", str(launch_token)])
-        env = dict(os.environ)
+        env = child_env()
         env["PYTHONIOENCODING"] = "utf-8"
         # The job's cwd is the (worktree) project_path, not the Hydra repo
         # root, so `-m hydra_core.smoke_job` only resolves if the repo root
@@ -755,7 +756,7 @@ def _run_smoke_tracked(project_path: str, stage_id: str,
         # so the smoke command's own tree also escapes the current job
         # object, not just this worker.
         proc = popen_detached(  # noqa: S603 — argv detected, not user text
-            launch_cmd, cwd=smoke_cwd, shell=use_shell,
+            launch_cmd, cwd=smoke_cwd, shell=use_shell, env=child_env(),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
     except Exception as e:  # noqa: BLE001 — launch failure is infra

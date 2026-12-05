@@ -35,6 +35,7 @@ _log = logging.getLogger("hydra.engineering")
 
 from .iolaus import post_dispatch, pre_dispatch
 from .judge_vendor import _judge_vendor_chain
+from .auth.capability import child_env
 from .proc import is_infra_interrupt_returncode, run_text
 from .schemas import (
     DecisionRecord,
@@ -1289,7 +1290,8 @@ def _run_claude_cli(
     # Force isolated headless Playwright for any browser validation this
     # subprocess runs, and mark the engineer stage active so the in-tree write
     # block sanctions the engineer's edits.
-    sub_env = os.environ.copy()
+    # Leaf child (claude -p): never inherits the operator key.
+    sub_env = child_env()
     sub_env.setdefault("PP_BROWSER_ENGINE", "playwright")
     sub_env.setdefault("HYDRA_PP_STAGE_ACTIVE", "1")
     cmd = ["claude", "-p", prompt, "--model", mdl,

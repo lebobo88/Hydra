@@ -977,7 +977,8 @@ def test_detached_gate_resume_blocked_without_env(
 
     captured: list[list[str]] = []
 
-    def _fake_run_cli_json(cli_args, *, timeout_s, err_label, workflow_id=None):
+    def _fake_run_cli_json(cli_args, *, timeout_s, err_label, workflow_id=None,
+                           keep_operator_key=False):
         captured.append(list(cli_args))
         return {"ok": True, "workflow_id": workflow_id, "resumed": True}
 

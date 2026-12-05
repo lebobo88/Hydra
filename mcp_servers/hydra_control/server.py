@@ -82,6 +82,7 @@ _HYDRA_ROOT = Path(os.environ.get("HYDRA_ROOT") or _HERE.parents[2])
 
 from hydra_core.control_plane_timeouts import FINALIZE_TIMEOUT_DEFAULT_S, FINALIZE_TIMEOUT_ENV  # noqa: E402
 from hydra_core.inproc_tool_catalog import HYDRA_CONTROL_TOOL_SPECS  # noqa: E402
+from hydra_core.auth.capability import child_env  # noqa: E402
 from hydra_core.proc import no_window_creationflags  # noqa: E402 — needs sys.path.insert above
 
 _RESUME_ACTIONS = ("approve", "reject", "modify-budget", "force-dispatch",
@@ -479,8 +480,11 @@ def _run_resume_attended(workflow_id: str, action: str, option: str | None,
         cli_args.extend(["--option", option])
     if critique_ref:
         cli_args.extend(["--critique-ref", critique_ref])
+    # KEPT: the gate-only resume child builds MCPStdioDispatcher for TheEights
+    # (cli.py _build_gate_only_eights_client) -> needs ${HYDRA_OPERATOR_KEY}.
     result = _run_cli_json(cli_args, timeout_s=_RESUME_TIMEOUT_S,
-                           err_label="resume", workflow_id=workflow_id)
+                           err_label="resume", workflow_id=workflow_id,
+                           keep_operator_key=True)
     if "ok" not in result:
         # _run_cli_json's own error shapes (timeout/failed/unparseable) don't
         # set "ok" — normalise so every caller can key off it uniformly.
@@ -513,7 +517,10 @@ def _launch_resume(workflow_id: str, action: str, option: str | None,
     if critique_ref:
         cmd.extend(["--critique-ref", critique_ref])
 
-    env = dict(os.environ)
+    # KEPT: this child (`hydra resume --live`, cli.py _cmd_resume_locked) builds
+    # MCPStdioDispatcher, which expands ${HYDRA_OPERATOR_KEY} for backends from
+    # ITS OWN os.environ (backends_env.expand_spec_env) -- it needs the key.
+    env = child_env(needs_operator_key=True)
     env.setdefault("PYTHONPATH", str(_HYDRA_ROOT))
     # E2-36: force UTF-8 in the detached child so its stdout/stderr (and any
     # CLI output it relays into the log) never depends on the Windows ANSI
@@ -607,7 +614,10 @@ def _launch_ingest(workflow_id: str, envelopes: list[dict[str, Any]]) -> dict[st
         "--live",
     ]
 
-    env = dict(os.environ)
+    # KEPT: this child (`hydra ingest --live`, cli.py _cmd_ingest_locked)
+    # builds MCPStdioDispatcher, which expands ${HYDRA_OPERATOR_KEY} for
+    # backends from ITS OWN os.environ -- it needs the key.
+    env = child_env(needs_operator_key=True)
     env.setdefault("PYTHONPATH", str(_HYDRA_ROOT))
     # E2-36: force UTF-8 in the detached child so its stdout/stderr (and any
     # CLI output it relays into the log) never depends on the Windows ANSI
@@ -692,7 +702,10 @@ def _launch_run(goal: str, *, squad: str | None, budget: float | None,
     if repo_subpath:
         cmd.extend(["--subdir", repo_subpath])
 
-    env = dict(os.environ)
+    # KEPT: this child (`hydra run --live`, cli.py _cmd_run) builds
+    # MCPStdioDispatcher, which expands ${HYDRA_OPERATOR_KEY} for backends
+    # from ITS OWN os.environ -- it needs the key.
+    env = child_env(needs_operator_key=True)
     env.setdefault("PYTHONPATH", str(_HYDRA_ROOT))
     # E2-36: force UTF-8 in the detached child so its stdout/stderr (and any
     # CLI output it relays into the log) never depends on the Windows ANSI
@@ -742,12 +755,15 @@ _FINALIZE_TIMEOUT_S = int(os.environ.get(FINALIZE_TIMEOUT_ENV, str(FINALIZE_TIME
 
 
 def _run_cli_json(cli_args: list[str], *, timeout_s: int,
-                  err_label: str, workflow_id: str | None = None) -> dict[str, Any]:
+                  err_label: str, workflow_id: str | None = None,
+                  keep_operator_key: bool = False) -> dict[str, Any]:
     """Run `python -m hydra_core.cli <cli_args>` SYNCHRONOUSLY and return its
     JSON stdout IN-BAND. The non-detaching transport attended mode uses for
     plan / step / submit-host-result (each prints exactly one JSON object)."""
     cmd = [sys.executable, "-m", "hydra_core.cli", *cli_args]
-    env = dict(os.environ)
+    # Scrubbed unless the CLI subcommand launches MCP stdio backends or checks
+    # the operator key itself (keep_operator_key=True at those call sites).
+    env = child_env(needs_operator_key=keep_operator_key)
     env.setdefault("PYTHONPATH", str(_HYDRA_ROOT))
     # E2-36: force UTF-8 in the detached child so its stdout/stderr (and any
     # CLI output it relays into the log) never depends on the Windows ANSI
@@ -898,8 +914,11 @@ def _run_plan(goal: str, *, squad: str | None, budget: float | None,
 
 def _run_step(workflow_id: str) -> dict[str, Any]:
     """Open the next attended engineering stage and return its host_action."""
+    # KEPT: cli.py _cmd_attended_step -> _attended_live_dispatcher ->
+    # MCPStdioDispatcher (stdio backends expand ${HYDRA_OPERATOR_KEY}).
     return _run_cli_json(["step", workflow_id], timeout_s=_STEP_TIMEOUT_S,
-                         err_label="step", workflow_id=workflow_id)
+                         err_label="step", workflow_id=workflow_id,
+                         keep_operator_key=True)
 
 
 def _run_submit_host_result(workflow_id: str, run_id: str, call_key: str,
@@ -931,7 +950,9 @@ def _run_submit_host_result(workflow_id: str, run_id: str, call_key: str,
     return _run_cli_json(
         ["submit-host-result", workflow_id, "--run-id", run_id,
          "--call-key", call_key, "--result", str(res_file)],
-        timeout_s=_SUBMIT_TIMEOUT_S, err_label="submit", workflow_id=workflow_id)
+        timeout_s=_SUBMIT_TIMEOUT_S, err_label="submit", workflow_id=workflow_id,
+        # KEPT: cli.py _cmd_attended_submit -> _attended_live_dispatcher.
+        keep_operator_key=True)
 
 
 def _ensure_venom_registry() -> int:
@@ -967,8 +988,10 @@ def _ensure_venom_registry() -> int:
 
 def _run_finalize(workflow_id: str) -> dict[str, Any]:
     """Materialise attended results and resume the graph through synthesis."""
+    # KEPT: cli.py _cmd_finalize -> _attended_live_dispatcher.
     return _run_cli_json(["finalize", workflow_id], timeout_s=_FINALIZE_TIMEOUT_S,
-                         err_label="finalize", workflow_id=workflow_id)
+                         err_label="finalize", workflow_id=workflow_id,
+                         keep_operator_key=True)
 
 
 def _tool_handlers() -> dict[str, Any]:
@@ -1654,6 +1677,9 @@ def _tool_handlers() -> dict[str, Any]:
                 timeout_s=60,
                 err_label="budget",
                 workflow_id=workflow_id,
+                # KEPT for --set: cli.py _cmd_budget mints/verifies the
+                # operator capability (budget_set) with HYDRA_OPERATOR_KEY.
+                keep_operator_key=set_budget is not None,
             )
             if not isinstance(result, dict):
                 return {"ok": False, "error": "budget command returned non-object"}

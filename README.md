@@ -320,6 +320,7 @@ The plugin also ships reference skills that are not entry points: `plan`, `hitl-
 | TheEights | `eights-drain`, `eights-hitl-reconcile` |
 | Gateway | `gateway-setup`, `gateway-backup`, `gateway-export-backends`, `gateway-migrate-hooks`, `gateway-remove-old-backends`, `gateway-rollback` |
 | Memory and repos | `memory`, `repo` (administers `~/.hydra/repos.json`) |
+| Operator-only | `operator-key init\|status`, `capability mint` (see [Operator key and gate clearing](#operator-key-and-gate-clearing)) |
 
 ```bash
 hydra doctor
@@ -333,6 +334,18 @@ hydra sweep-worktrees              # dry run by default; never deletes a branch
 Besides the constitution and squad checks, `doctor` reports the episodic database, the venom registry, the eights spool depth (warns above `HYDRA_EIGHTS_SPOOL_WARN`, default 100), the eights dead-letter depth, and the pending HITL backlog in TheEights (warns above `HYDRA_HITL_PENDING_THRESHOLD`, default 25).
 
 The MCP verbs `plan`, `step`, `submit_host_result`, `finalize` and `budget` run this same CLI, so both surfaces share one code path. There is no CLI route to arbitrary gateway tools yet.
+
+### Operator key and gate clearing
+
+W3.4 ([#97](https://github.com/lebobo88/Hydra/issues/97)) moves the operator signing key out of the process environment and puts a capability check in front of every tool that clears a governance gate. Design record: [`docs/design/w3-4-gate-clearing-capability.md`](docs/design/w3-4-gate-clearing-capability.md).
+
+- **Key source.** The key lives in `<HYDRA_HOME or ~/.hydra>/keys/operator.key`. No env var overrides that path. When the file exists it wins over `HYDRA_OPERATOR_KEY`. An insecure or non-regular file (a symlink, a Windows reparse point, a FIFO, or a file over 4096 bytes) fails closed: Hydra reads no key and does not fall back to the env var. `HYDRA_OPERATOR_KEY` remains only as a deprecated fallback for when the file is absent.
+- **Migration, run by the operator in their own terminal.** `hydra operator-key init --from-env` copies the current `HYDRA_OPERATOR_KEY` into the key file (hex-encoded). `hydra operator-key init --generate` writes a new random key. Neither overwrites an existing file. `--from-env` refuses a key whose hex encoding would exceed the reader's 4096-byte limit, which means any key over 2048 bytes. `hydra operator-key status` prints the key source and no secret. Afterwards the operator may remove the old key value from their `backends.json` entry. That is an optional, manual step. Hydra never edits or scripts changes to that file.
+- **Gate-clearing table.** `hydra_core/gate_clearing.py` classifies every tool in the default catalog. Each gate-clearing tool names its verifier, `gateway` or `backend`. A tool missing from the table is refused.
+- **Gateway capability stage.** For a `gateway`-verified tool the gateway requires a signed operator capability. Without a valid one it refuses with `gateway.operator_capability_required`. `hydra.workflow.resume` and `hydra.workflow.budget` are `backend`-verified: the `hydra_control` backend enforces `operator_identity_required` itself.
+- **`hydra capability mint --server <s> --tool <t> [--workflow-id <id>] [--ttl <seconds>]`** prints a short-lived `gateway.gate_clear` token on stdout. It needs `HYDRA_OPERATOR_ID` and a configured key, and otherwise refuses (nothing on stdout, non-zero exit).
+- **Shell hook.** `plugins/hydra/hooks/hydra_gate_shell.py` runs on both the Bash and the PowerShell tool. It denies agent shell commands that invoke `resume`, `approve`, `capability`, `operator-key`, `budget --set`, or `tool call` on a gate-clearing or undeterminable target, It fails closed on an unreadable payload, on any internal exception, and on a command that names a Hydra CLI program but cannot be tokenized. A command that names no Hydra CLI program and fails to tokenize is allowed, so ordinary commands are not blocked by mistake. Claude Code tool permissions and hooks are host-interface controls only. The backend `operator_identity_required` precheck and the gateway capability stage stay authoritative.
+- **Posture change ([#217](https://github.com/lebobo88/Hydra/issues/217)).** `hydra budget <workflow_id> --set <usd>` now refuses with `operator_identity_required` when no operator key is configured. It used to warn and proceed with an unsigned (degraded) token. Read-only `hydra budget` is unchanged. An operator who relied on the no-key path must run `hydra operator-key init` first.
 
 ---
 
