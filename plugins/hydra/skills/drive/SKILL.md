@@ -196,6 +196,16 @@ you get a structured `{error: "<label>_timeout", remediation, ...}`:
   `HYDRA_BASELINE_TIMEOUT_S` writes a degraded `<sha>.timeout.json` marker so
   subsequent stages skip the re-run instead of re-paying it).
 
+## Broker routing (W3.5)
+
+Attended verbs (`step`, `submit`, `finalize`) route through the gateway
+loopback broker (`BrokerDispatcher`) when one is advertised, sharing one pooled
+pp_harness session. If the broker is `absent` the call falls back to stdio and
+logs `dispatch.broker_fallback`. An `auth_failed` or `indeterminate` outcome
+surfaces an error with no fallback and no retry (the call may already have
+executed): report it, do not re-run the verb blindly. `HYDRA_ATTENDED_BROKER=0`
+forces stdio.
+
 ## Hard rules (unchanged)
 
 - You drive the REAL engine MCP tools — never hand-emulate the ledger, never

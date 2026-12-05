@@ -3823,7 +3823,18 @@ def _attended_live_dispatcher(project: Path, verbose: bool = False):
     """Build the live MCP dispatcher attended mode drives (talks to pp_harness).
     Attended mode does NOT set drive_pp_loop — the host drives the stage steps."""
     from .dispatcher import MCPStdioDispatcher
-    dispatcher = MCPStdioDispatcher(project, verbose=verbose)
+    dispatcher: Any = None
+    if os.environ.get("HYDRA_ATTENDED_BROKER") != "0":
+        try:
+            from . import gateway_broker
+            if any(c.problem is None
+                   for c in gateway_broker.read_candidates(os.environ)):
+                from .broker_dispatcher import BrokerDispatcher
+                dispatcher = BrokerDispatcher(project, verbose=verbose)
+        except Exception:  # noqa: BLE001 — any broker probe failure => stdio
+            dispatcher = None
+    if dispatcher is None:
+        dispatcher = MCPStdioDispatcher(project, verbose=verbose)
     packs = discover_squads(project)
     if hasattr(dispatcher, "set_squad_packs"):
         dispatcher.set_squad_packs(packs)
