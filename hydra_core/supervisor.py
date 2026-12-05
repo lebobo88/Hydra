@@ -543,6 +543,8 @@ def materialise_plan_steps(
             envelope_type=step.get("envelope_type"),
             heads=[h for h in (step.get('heads') or []) if isinstance(h, str)],
             expects_no_changes=bool(step.get('expects_no_changes')),  # Hydra#114
+            target_branch=step.get('target_branch') or None,  # Hydra#230
+            base_sha=step.get('base_sha') or None,  # Hydra#230
         )
 
     # Second pass: translate each PlanStep's step_id-keyed `depends_on`
@@ -3132,6 +3134,8 @@ def build_supervisor(
                     or state.target_repo_subpath
                 ),
                 expects_no_changes=bool(getattr(_src_env, 'expects_no_changes', False)),  # Hydra#114
+                target_branch=getattr(_src_env, 'target_branch', None) or None,  # Hydra#230
+                base_sha=getattr(_src_env, 'base_sha', None) or None,  # Hydra#230
             )
             _forwarded_tasks.append(_fwd_task)
             # Redact at the squad boundary BEFORE engineering/garland sees it —
