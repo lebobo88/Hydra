@@ -198,6 +198,13 @@ _ENVELOPE_EXTRA_FIELDS: dict[str, frozenset[str]] = {
     # like every other entry in this dict, but pinned to the model by
     # `tests/test_p5b_plan_lifecycle.py::test_plan_extra_fields_match_model`
     # so the two cannot drift apart silently).
+    # W4.1: every non-base ConsultNote field (pinned by test_consult_note_allow_lists).
+    "CONSULT_NOTE": frozenset({
+        "consult_id", "squad", "head", "agent_type", "status",
+        "question_sha256", "question_ref", "answer_ref", "cost_usd",
+        "tokens_in", "tokens_out", "escalation_trigger",
+        "escalation_reason", "ticket_id",
+    }),
     "PLAN": frozenset({
         "rigor", "goal_restatement", "summary", "steps", "non_goals",
         "open_questions", "risks", "artifact_path", "plan_revision",

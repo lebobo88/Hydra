@@ -52,6 +52,7 @@ _BASE_TIER_BY_TYPE: dict[str, JudgeTier] = {
     "DECISION_RECORD": "same_vendor",
     "HANDOFF": "same_vendor",
     "PLAN": "cross_vendor",
+    "CONSULT_NOTE": "same_vendor",
 }
 
 
