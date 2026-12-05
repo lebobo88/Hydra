@@ -489,7 +489,8 @@ def _resolve(check: StampCheck | None, root: Path, now: datetime,
     norm_target = _normalize(atype)
     live_same_type = 0
     found_raw: Any = None
-    for p in sorted((root / ".hydra").glob("*/attended/tickets/*.json")):
+    # #226: read ONLY the live index; never scan per-workflow history.
+    for p in sorted((root / ".hydra" / "_tickets").glob("*.json")):
         try:
             data = _load_json(p)
         except Exception:

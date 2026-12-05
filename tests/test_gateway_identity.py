@@ -454,6 +454,8 @@ def test_resolve_identity_cases(tmp_path):
     assert reason(_check(ticket_id=tid, agent_type="senate:general-counsel")) == "agent_mismatch"
 
     # invalid_ticket: schema 2
+    # #226: readers read only .hydra/_tickets -- mutate the index entry.
+    path = tmp_path / ".hydra" / "_tickets" / f"{tid[:32]}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data["schema"] = 2
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -470,8 +472,11 @@ def test_resolve_identity_cases(tmp_path):
     assert reason(_check(ticket_id=t4, agent_type="rlm-gaming:the-director")) == "unknown_squad"
 
     # ambiguous
-    a1, _ = _ticket(tmp_path, call_key="amb-1", agent_type="marketbliss:marketing-supervisor", squad="senate")
-    _ticket(tmp_path, call_key="amb-2", agent_type="marketbliss:marketing-supervisor", squad="senate")
+    # #226: readers read only .hydra/_tickets; the writer prunes index entries
+    # expired past the grace window (real clock), so create these at real now.
+    real_now = datetime.now(timezone.utc)
+    a1, _ = _ticket(tmp_path, call_key="amb-1", agent_type="marketbliss:marketing-supervisor", squad="senate", created=real_now)
+    _ticket(tmp_path, call_key="amb-2", agent_type="marketbliss:marketing-supervisor", squad="senate", created=real_now)
     assert reason(_check(ticket_id=a1, agent_type="marketbliss:marketing-supervisor")) == "ambiguous_candidates"
 
     # orchestrator

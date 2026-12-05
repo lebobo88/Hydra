@@ -344,7 +344,7 @@ def test_mu12_pass_unlanded_preserves_branch(tmp_path, monkeypatch):
     # onto the branch (so git show works), but (2) report a failed merge so the
     # pass_unlanded downgrade fires.  We do the real commit part ourselves, then
     # return the failed-merge dict.
-    def _fake_merge(repo_root, worktree_path, branch):
+    def _fake_merge(repo_root, worktree_path, branch, **_kw):
         # Commit the engineer's work to the branch (mirrors what the real helper
         # does before attempting the merge), then lie about the merge result.
         _git_mu12(["add", "-A"], worktree_path)
