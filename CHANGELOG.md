@@ -8,6 +8,10 @@ public-API boundary.
 
 ## [Unreleased]
 
+### Added
+
+- W3.5 (Hydra#98): attended engineering verbs route through the gateway loopback broker via the new `BrokerDispatcher` (`hydra_core/broker_dispatcher.py`) when a broker is advertised, so `step`/`submit`/`finalize` share one pooled pp_harness session. `absent` falls back to stdio per call and logs `dispatch.broker_fallback`; `auth_failed` and `indeterminate` raise `BrokerDispatchError` with no fallback or retry. `HYDRA_ATTENDED_BROKER=0` forces stdio. Adds a `live_daemon` test, `tests/test_broker_dispatcher_live.py`.
+
 ### Fixed
 
 - Hydra#230: attended runs now honor the branch and commit a goal names. The planner (`plan-author`) sets `target_branch` and `base_sha` on every engineering DEV_TASK step when the goal names a branch or commit (the same pair is valid on every step because the base only has to be an ancestor of the landing branch). A step refuses with `wrong_base` (`wrong_branch`, `detached_head`, `base_not_ancestor`, `base_sha_unknown`, `worktree_unavailable`), and a stage whose landing branch moved ends `surfaced` with `landing_branch_changed`, preserving the worktree and attended branch (land them by merging the preserved branch through a new workflow). Operator continuation paths are in `plugins/hydra/skills/run/SKILL.md`.
