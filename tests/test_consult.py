@@ -271,6 +271,63 @@ def test_close_escalated_at_open_charges_nothing(root, agent):
     assert not list((_cd(root) / cid).glob("answer-*.md"))
 
 
+def test_close_escalated_at_open_converges_opened_trace(root, agent, monkeypatch):
+    agent["v"] = "hydra:engineer"
+    real = consult._append_trace_once
+    n = {"c": 0}
+
+    def flaky(*a, **k):
+        n["c"] += 1
+        if n["c"] == 1:
+            raise OSError("trace")
+        return real(*a, **k)
+    monkeypatch.setattr(consult, "_append_trace_once", flaky)
+    with pytest.raises(OSError):
+        consult.open_consult(root, SQUAD, "papinian", "q")
+    (cid,) = _state(root)["entries"]
+    assert not _events(root, cid, "consult.opened")
+    r = consult.close_consult(root, cid, "A", 0.2)
+    assert r["error"] == "escalated_at_open"
+    assert len(_events(root, cid, "consult.opened")) == 1
+    s = _state(root)
+    assert s["spent_usd"] == 0 and s["charged_keys"] == []
+    assert not list((_cd(root) / cid).glob("answer-*.md"))
+
+
+def test_write_overwrite_identical_race_one_winner(tmp_path, monkeypatch):
+    p = tmp_path / "d" / "a.md"
+    bar = threading.Barrier(2)
+    gate = threading.Barrier(2, timeout=5)
+    real_fsync = consult.os.fsync
+
+    def gated(fd):
+        real_fsync(fd)
+        try:
+            gate.wait()  # both writers hold a finished tmp file before publishing
+        except threading.BrokenBarrierError:
+            pass
+    monkeypatch.setattr(consult.os, "fsync", gated)
+    out: list = [None, None]
+
+    def run(i, data):
+        bar.wait()
+        try:
+            consult._write_overwrite_identical(p, data)
+            out[i] = "ok"
+        except FileExistsError:
+            out[i] = "exists"
+        except Exception as exc:  # a non-create-only publish surfaces here
+            out[i] = type(exc).__name__
+    ts = [threading.Thread(target=run, args=(0, b"AAAA" * 1000)),
+          threading.Thread(target=run, args=(1, b"BBBB" * 1000))]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted(out) == ["exists", "ok"]
+    winner = b"AAAA" * 1000 if out[0] == "ok" else b"BBBB" * 1000
+    assert p.read_bytes() == winner
+    assert [x.name for x in p.parent.iterdir()] == ["a.md"]
+
+
 def test_close_crash_before_commit_then_retry_charges_once(root, monkeypatch):
     cid = _open(root)["consult_id"]
     real = consult._commit_state
@@ -319,11 +376,14 @@ def test_trace_append_under_lock_two_processes(tmp_path):
     cid = str(uuid.uuid4())
     bar = _CTX.Barrier(2, timeout=1.5)
     start = _CTX.Barrier(2, timeout=120)
-    ps = [_CTX.Process(target=h.trace_child, args=(str(cd), cid, "ev:1", bar, start))
+    q = _CTX.Queue()
+    ps = [_CTX.Process(target=h.trace_child, args=(str(cd), cid, "ev:1", bar, start, q))
           for _ in range(2)]
     [p.start() for p in ps]
     [p.join(60) for p in ps]
     assert all(p.exitcode == 0 for p in ps)
+    appended = [q.get(timeout=30) for _ in ps]
+    assert sorted(appended) == [False, True]
     lines = (cd / cid / "trace.jsonl").read_text(encoding="utf-8").splitlines()
     assert len([x for x in lines if json.loads(x)["event_id"] == "ev:1"]) == 1
 

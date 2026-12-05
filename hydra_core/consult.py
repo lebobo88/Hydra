@@ -39,6 +39,8 @@ STATE_VERSION = 1
 _STATE_FILE = "state.json"
 _LOCK_FILE = "state.lock"
 _POLL_S = 0.05
+_NO_LINK_ERRNOS = frozenset(
+    {errno.EPERM, errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", errno.EINVAL)})
 
 
 def _default_state() -> dict[str, Any]:
@@ -188,7 +190,6 @@ _TRIGGER_ORDER = (
     "engineer_or_judge_agent", "write_attempt", "venom_tool",
     "second_squad_or_unscoped_tool", "emitted_envelopes", "spend_over_threshold",
 )
-_REPLACE_RETRIES = 8
 
 
 def _parse_consult_id(consult_id: Any) -> Optional[str]:
@@ -222,10 +223,14 @@ def _consult_path(cdir: Path, consult_id: str) -> Path:
 def _write_overwrite_identical(path: Path, data: bytes) -> None:
     """Write ``data`` at ``path`` unless identical bytes exist; never replace different bytes."""
     path = Path(path)
+
+    def _check_existing() -> None:
+        if path.read_bytes() != data:
+            raise FileExistsError(f"{path} exists with different content")
+
     if path.exists():
-        if path.read_bytes() == data:
-            return
-        raise FileExistsError(f"{path} exists with different content")
+        _check_existing()
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
@@ -233,17 +238,23 @@ def _write_overwrite_identical(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        for attempt in range(_REPLACE_RETRIES):
+        try:
+            os.link(tmp, path)  # atomic create-only publish of complete bytes
+        except FileExistsError:
+            _check_existing()
+        except OSError as exc:
+            if exc.errno not in _NO_LINK_ERRNOS:
+                raise
+            # Hard links unsupported: exclusive-create fallback, never replace.
             try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                # Windows: target briefly held open by a concurrent identical writer.
-                if attempt == _REPLACE_RETRIES - 1:
-                    if path.exists() and path.read_bytes() == data:
-                        return
-                    raise
-                time.sleep(0.02)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            except FileExistsError:
+                _check_existing()
+            else:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
     finally:
         try:
             os.unlink(tmp)
@@ -252,10 +263,12 @@ def _write_overwrite_identical(path: Path, data: bytes) -> None:
 
 
 def _append_trace_once(consults_dir: Path, consult_id: str, event_id: str,
-                       record: dict[str, Any]) -> None:
-    """Deduplicated trace append under the consult kernel lock (never inside _transact)."""
+                       record: dict[str, Any]) -> bool:
+    """Deduplicated trace append under the consult kernel lock (never inside _transact).
+
+    Returns True when this call appended the line, False when it was already present."""
     with _with_lock(consults_dir):
-        telemetry.append_trace_line_once(
+        return telemetry.append_trace_line_once(
             Path(consults_dir) / consult_id / "trace.jsonl", event_id, record)
 
 
@@ -476,6 +489,8 @@ def close_consult(project_root: Path, consult_id: str, answer: str, cost_usd: fl
 
     kind, payload, entry = _transact(cdir, preflight)
     if kind == "err":
+        if entry is not None:
+            _converge_trace(cdir, entry, None)
         return payload
     if kind == "done":
         _converge_trace(cdir, entry, payload)
@@ -544,6 +559,8 @@ def close_consult(project_root: Path, consult_id: str, answer: str, cost_usd: fl
 
     kind, payload, entry = _transact(cdir, decide)
     if kind == "err":
+        if entry is not None:
+            _converge_trace(cdir, entry, None)
         return payload
     _converge_trace(cdir, entry, payload)
     return payload
