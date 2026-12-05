@@ -11,6 +11,7 @@ AGENT = ROOT / "plugins" / "hydra" / "agents" / "plan-author.md"
 
 REASONS = (
     "wrong_branch",
+    "detached_head",
     "base_not_ancestor",
     "base_sha_unknown",
     "worktree_unavailable",
@@ -27,7 +28,9 @@ def test_skill_note_names_every_reason() -> None:
     for reason in REASONS:
         assert f"`{reason}`" in text, reason
     assert "check out the named branch" in text
-    assert "re-finalize" in text
+    assert "re-finalize" not in text
+    assert "refinalize" not in text.replace("-", "").lower()
+    assert "preserved_branch" in text
     assert "new workflow" in text
 
 
