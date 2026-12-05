@@ -248,6 +248,24 @@ def test_call_from_running_loop(monkeypatch, disp) -> None:
     assert asyncio.run(main()) == START_STAGE
 
 
+@pytest.mark.parametrize("failure", ["raises", "indeterminate"])
+def test_running_loop_propagates_error(monkeypatch, disp, failure) -> None:
+    if failure == "raises":
+        async def boom(*a, **k):
+            raise ConnectionResetError("fake broker failure")
+        monkeypatch.setattr(gateway_broker, "request", boom)
+        expected: type[BaseException] = ConnectionResetError
+    else:
+        _setup(monkeypatch, disp, BrokerOutcome("indeterminate"))
+        expected = BrokerDispatchError
+
+    async def main():
+        return disp.call_mcp("pp_harness", "start_stage", {})
+
+    with pytest.raises(expected):
+        asyncio.run(asyncio.wait_for(main(), timeout=30))
+
+
 # ---- close_pooled_sessions -------------------------------------------------
 
 def test_close_pooled_sessions_delegates_only_after_fallback(monkeypatch, disp) -> None:
