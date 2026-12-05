@@ -289,8 +289,14 @@ class MCPStdioDispatcher:
 
     # --- sync facade matching the squad_node.Dispatcher Protocol ---
 
-    def call_mcp(self, server: str, tool: str, args: dict[str, Any],
-                 *, squad_id: str | None = None) -> dict[str, Any]:
+    def _precheck(self, server: str, tool: str, args: dict[str, Any],
+                  squad_id: str | None) -> dict[str, Any] | None:
+        """RBAC then Cerberus venom pre-check shared by every dispatcher.
+
+        Returns the refusal dict when the call must not run, or None when it
+        may proceed. Side effects (log, telemetry, tool-usage record) are
+        exactly those call_mcp always performed.
+        """
         rejection = self._check_tool_rbac(server, tool, squad_id)
         if rejection:
             # RA-3: structured warning with the dispatch.rbac_denied event key
@@ -324,6 +330,13 @@ class MCPStdioDispatcher:
         if venom_block is not None:
             self._record_tool_usage(server, tool, squad_id, "rejected")
             return venom_block
+        return None
+
+    def call_mcp(self, server: str, tool: str, args: dict[str, Any],
+                 *, squad_id: str | None = None) -> dict[str, Any]:
+        refusal = self._precheck(server, tool, args, squad_id)
+        if refusal is not None:
+            return refusal
         # E2-26: refuse to fork a stdio daemon under the test guard. Placed
         # AFTER the RBAC and venom gates so their (non-spawning) verdicts keep
         # their exact semantics, and immediately BEFORE the only two code
