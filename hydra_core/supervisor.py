@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import weakref
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -542,6 +543,8 @@ def materialise_plan_steps(
             envelope_type=step.get("envelope_type"),
             heads=[h for h in (step.get('heads') or []) if isinstance(h, str)],
             expects_no_changes=bool(step.get('expects_no_changes')),  # Hydra#114
+            target_branch=step.get('target_branch') or None,  # Hydra#230
+            base_sha=step.get('base_sha') or None,  # Hydra#230
         )
 
     # Second pass: translate each PlanStep's step_id-keyed `depends_on`
@@ -599,14 +602,23 @@ def materialise_plan_steps(
 
 
 # Checkpoint savers whose sqlite connection build_supervisor opened and nobody
-# has closed yet (Hydra#220). sqlite3.Connection is not weak-referenceable, so
-# the SqliteSaver (which owns it as ``.conn``) is what we track.
-_OPEN_SAVERS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+# has closed yet (Hydra#220), mapped to the id of the thread that built them.
+# sqlite3.Connection is not weak-referenceable, so the SqliteSaver (which owns
+# it as ``.conn``) is what we track. Every read and write of the registry is
+# guarded by ``_OPEN_SAVERS_LOCK``; the lock is never held across conn.close().
+_OPEN_SAVERS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+_OPEN_SAVERS_LOCK = threading.Lock()
+
+
+def _register_saver(saver: Any) -> None:
+    with _OPEN_SAVERS_LOCK:
+        _OPEN_SAVERS[saver] = threading.get_ident()
 
 
 def open_checkpoint_savers() -> list[Any]:
     """Snapshot of savers built by ``build_supervisor`` and not yet closed."""
-    return list(_OPEN_SAVERS)
+    with _OPEN_SAVERS_LOCK:
+        return list(_OPEN_SAVERS.keys())
 
 
 def _close_conn_quietly(conn: Any) -> None:
@@ -617,19 +629,19 @@ def _close_conn_quietly(conn: Any) -> None:
 
 
 def _close_saver(saver: Any) -> None:
-    _OPEN_SAVERS.discard(saver)
+    with _OPEN_SAVERS_LOCK:
+        _OPEN_SAVERS.pop(saver, None)
     conn = getattr(saver, "conn", None)
     if conn is not None:
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001 — closing is best-effort, idempotent
-            pass
+        _close_conn_quietly(conn)
 
 
 def close_supervisor(sup: Any) -> None:
     """Close the checkpoint sqlite connection owned by a built supervisor.
 
-    Idempotent; a no-op for the pure-python runner (no checkpointer).
+    Explicit and unconditional: closes whatever the caller hands it, regardless
+    of which thread built it. Idempotent; a no-op for the pure-python runner
+    (no checkpointer).
     """
     saver = getattr(sup, "checkpointer", None)
     if saver is not None:
@@ -637,11 +649,20 @@ def close_supervisor(sup: Any) -> None:
 
 
 def close_supervisors_opened_since(before: list[Any]) -> None:
-    """Close every saver opened after the ``open_checkpoint_savers()`` snapshot."""
+    """Close savers opened after the ``open_checkpoint_savers()`` snapshot.
+
+    Ownership rule: only savers that were created after the snapshot AND by the
+    calling thread are closed. A saver built by another thread (another
+    invocation or background task) may still be in use and is left alone; its
+    owner closes it via ``close_supervisor`` or the weakref finalizer.
+    """
     keep = {id(x) for x in before}
-    for saver in open_checkpoint_savers():
-        if id(saver) not in keep:
-            _close_saver(saver)
+    me = threading.get_ident()
+    with _OPEN_SAVERS_LOCK:
+        mine = [s for s, owner in list(_OPEN_SAVERS.items())
+                if owner == me and id(s) not in keep]
+    for saver in mine:
+        _close_saver(saver)
 
 
 def build_supervisor(
@@ -3113,6 +3134,8 @@ def build_supervisor(
                     or state.target_repo_subpath
                 ),
                 expects_no_changes=bool(getattr(_src_env, 'expects_no_changes', False)),  # Hydra#114
+                target_branch=getattr(_src_env, 'target_branch', None) or None,  # Hydra#230
+                base_sha=getattr(_src_env, 'base_sha', None) or None,  # Hydra#230
             )
             _forwarded_tasks.append(_fwd_task)
             # Redact at the squad boundary BEFORE engineering/garland sees it —
@@ -5095,7 +5118,7 @@ def build_supervisor(
     # register hydra_core.state types and suppress the deprecation warning.
     _serde = make_checkpoint_serde()
     checkpointer = SqliteSaver(conn, serde=_serde) if _serde is not None else SqliteSaver(conn)
-    _OPEN_SAVERS.add(checkpointer)
+    _register_saver(checkpointer)
     # Safety net (Hydra#220): a supervisor dropped without close_supervisor()
     # (a local in a test, a verb that returned early) still releases its
     # connection when the saver is collected, so GC never has to finalize an

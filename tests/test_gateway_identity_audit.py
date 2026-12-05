@@ -236,7 +236,8 @@ class Harness:
         }
         if squad is not None:
             data["squad_slug"] = squad
-        d = self.ticket_root / ".hydra" / wf / "attended" / "tickets"
+        # #226: readers read only .hydra/_tickets
+        d = self.ticket_root / ".hydra" / "_tickets"
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{tid}.json").write_text(json.dumps(data), encoding="utf-8")
 
