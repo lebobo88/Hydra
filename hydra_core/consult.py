@@ -13,6 +13,7 @@ deleted or renamed. Stdlib and ``hydra_core`` only.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
@@ -53,6 +54,18 @@ def consults_dir(project_root: Path) -> Path:
 
 # ---------- kernel lock ----------
 
+if os.name == "nt":
+    # msvcrt.locking reports a held lock as EACCES (or EDEADLK after its retries).
+    _CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EDEADLK})
+else:
+    # fcntl.flock(LOCK_NB) reports a held lock as EACCES or EAGAIN/EWOULDBLOCK.
+    _CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK})
+
+
+def _is_contention(exc: OSError) -> bool:
+    return isinstance(exc, BlockingIOError) or exc.errno in _CONTENTION_ERRNOS
+
+
 def _os_lock(fd: int) -> None:
     """Try-acquire the lock on ``fd`` without blocking; raise OSError if busy."""
     if os.name == "nt":
@@ -81,7 +94,9 @@ def _state_lock(consults_dir: Path, timeout_s: float = 10.0) -> Iterator[None]:
             try:
                 _os_lock(fd)
                 break
-            except OSError:  # BlockingIOError is a subclass: lock is busy
+            except OSError as exc:
+                if not _is_contention(exc):
+                    raise  # permanent failure: bad fd/path/permissions
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"consult state lock busy after {timeout_s}s: {lock_path}"

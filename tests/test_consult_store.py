@@ -161,6 +161,25 @@ def test_lock_killed_holder_released(tmp_path: Path) -> None:
         p.join(10)
 
 
+def test_lock_non_contention_oserror_propagates_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import time
+
+    def _bad_fd(fd):
+        raise OSError(errno.EBADF, "bad file descriptor")
+
+    monkeypatch.setattr(consult, "_os_lock", _bad_fd)
+    t0 = time.monotonic()
+    with pytest.raises(OSError) as ei:
+        with consult._state_lock(tmp_path, timeout_s=10.0):
+            pass
+    assert ei.value.errno == errno.EBADF
+    assert not isinstance(ei.value, TimeoutError)
+    assert time.monotonic() - t0 < 2.0
+
+
 def test_lock_file_never_deleted(tmp_path: Path) -> None:
     lock = tmp_path / "state.lock"
     with consult._state_lock(tmp_path):
