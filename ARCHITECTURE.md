@@ -711,6 +711,24 @@ console reads and acts through. The mesh is the sole writer of
 `~/.hydra/backends.json`; Hydra's gateway and internal dispatcher (§6e)
 remain its readers.
 
+### 6e. Attended broker dispatch (W3.5, Hydra#98)
+
+`cli._attended_live_dispatcher` returns a `BrokerDispatcher`
+(`hydra_core/broker_dispatcher.py`) instead of a bare `MCPStdioDispatcher`
+when a gateway loopback broker is advertised, so every attended verb
+(`step`, `submit`, `finalize`) reuses the gateway's single pooled backend
+session rather than spawning a daemon per call. The RBAC/venom pre-check and
+the per-tool timeout are the stdio dispatcher's, reused unchanged.
+
+- **Advertised:** the call goes to the broker; the response is decoded like a
+  stdio result.
+- **`absent`** (no usable endpoint; nothing was sent): falls back to stdio for
+  that call, once, and logs `dispatch.broker_fallback`.
+- **`auth_failed` and `indeterminate`:** surface a `BrokerDispatchError` with
+  no fallback and no retry. An `indeterminate` call may already have executed,
+  so replaying it on stdio is unsafe.
+- **`HYDRA_ATTENDED_BROKER=0`** forces the stdio dispatcher.
+
 ## 7. Governance plane
 
 `hydra_core/governance.py` is intentionally small and pure. The key
