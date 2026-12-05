@@ -10,6 +10,8 @@ public-API boundary.
 
 ### Fixed
 
+- Hydra#230: attended runs now honor the branch and commit a goal names. The planner (`plan-author`) sets `target_branch` and `base_sha` on every engineering DEV_TASK step when the goal names a branch or commit (the same pair is valid on every step because the base only has to be an ancestor of the landing branch). A step refuses with `wrong_base` (`wrong_branch`, `base_not_ancestor`, `base_sha_unknown`, `worktree_unavailable`), and finalize reports `landing_branch_changed` and preserves the worktree and attended branch. Operator continuation paths are in `plugins/hydra/skills/run/SKILL.md`.
+
 - Hydra#226: dispatch-ticket lookups no longer scan every workflow directory. Every published ticket is mirrored into a live index, `<project>/.hydra/_tickets/<ticket_id[:32]>.json`, and both readers (the hook's `resolve_ticket` and `gateway_identity` resolution) read ONLY `.hydra/_tickets/*.json`. Selection, expiry, type-mismatch, ambiguity and every reason string are unchanged. **Transition:** a ticket that exists only in the old per-workflow location (`.hydra/<workflow>/attended/tickets/`, written before this change) is no longer found; this is acceptable because tickets are short-lived. Expired index entries are pruned after a grace period set by `HYDRA_TICKET_INDEX_GRACE_S` (default `86400`; valid range `3600`-`2592000`; any invalid or out-of-range value falls back to the default).
 
 - Attended worktrees now mirror gitignored squad-pack links (`squads/marketing-*`), so pack-dependent tests pass in engine worktrees (Hydra#119).
