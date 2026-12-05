@@ -60,6 +60,10 @@ agent PlanAuthor under PlanAuthorImported {
          that changes no files); leave it `false` for any step that must
          change files. An unflagged step that produces no diff is surfaced as
          `empty_diff`, not completed.
+       - when the goal names a branch or commit to work on, every engineering
+         DEV_TASK step sets `target_branch` and `base_sha`. Because of ancestry
+         semantics (the base only has to be an ancestor of the landing
+         branch's HEAD), the same pair is valid on every step.
     3. If a step's success cannot be stated as a test, do not include it as
        written — either sharpen it until it can be, or surface the ambiguity
        rather than pass through a step that only sounds actionable.

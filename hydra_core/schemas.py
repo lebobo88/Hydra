@@ -12,6 +12,7 @@ Schema lineage maps to `Enterprise Master AI Orchestration System Architecture.m
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 from uuid import UUID, uuid4
@@ -207,6 +208,19 @@ class ArchRFC(HydraEnvelope):
     requires_approvals: list[str] = Field(default_factory=list)
 
 
+def _none_value(value: object) -> bool:
+    return value is None
+
+
+_BASE_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _check_base_sha(v: Optional[str]) -> Optional[str]:
+    if v is not None and not _BASE_SHA_RE.fullmatch(v):
+        raise ValueError("base_sha must be 7-40 hex characters")
+    return v
+
+
 class DevTask(HydraEnvelope):
     type: Literal["DEV_TASK"] = "DEV_TASK"
     owner: Literal["frontend", "backend", "fullstack", "devops", "data"]
@@ -232,6 +246,18 @@ class DevTask(HydraEnvelope):
     pp_profile: Optional[str] = None
     # Hydra#114: the task is expected to legitimately produce no repo changes.
     expects_no_changes: bool = False
+    # Hydra#230: optional landing-base pin. When set, attended begin_stage
+    # refuses to open unless the repo is on target_branch and base_sha is an
+    # ancestor of (or equal to) HEAD.
+    # Hidden from dumps while None (same as PlanStep) so unpinned DevTask
+    # dumps stay byte-identical.
+    target_branch: Optional[str] = Field(default=None, exclude_if=_none_value)
+    base_sha: Optional[str] = Field(default=None, exclude_if=_none_value)
+
+    @field_validator("base_sha")
+    @classmethod
+    def _base_sha_hex(cls, v: Optional[str]) -> Optional[str]:
+        return _check_base_sha(v)
 
 
 # ---------- garland squad ----------
@@ -365,7 +391,16 @@ class PlanStep(BaseModel):
     # it dumps byte-identically (tests/test_w2_3_planstep_heads.py pins this).
     # Declared BEFORE `heads`, which must stay the last declared field.
     expects_no_changes: bool = Field(default=False, exclude_if=_flag_false)
+    # Hydra#230: landing-base pin (hidden from dumps while None). Declared
+    # BEFORE `heads`, which must stay the last declared field.
+    target_branch: Optional[str] = Field(default=None, exclude_if=_none_value)
+    base_sha: Optional[str] = Field(default=None, exclude_if=_none_value)
     heads: list[str] = Field(default_factory=list, exclude_if=_heads_empty)
+
+    @field_validator("base_sha")
+    @classmethod
+    def _base_sha_hex(cls, v: Optional[str]) -> Optional[str]:
+        return _check_base_sha(v)
 
     @field_validator("envelope_type")
     @classmethod

@@ -5216,7 +5216,21 @@ def _cmd_attended_step(args) -> int:
                 # envelope, not a hardcoded literal.
                 gate_type=_attended_task_gate_type(task, state),
                 # Hydra#114: plumb the task's no-changes expectation.
-                expects_no_changes=bool(getattr(task, 'expects_no_changes', False)))
+                expects_no_changes=bool(getattr(task, 'expects_no_changes', False)),
+                # Hydra#230: landing-base pin (None = no guard).
+                target_branch=getattr(task, 'target_branch', None),
+                base_sha=getattr(task, 'base_sha', None))
+
+            # Hydra#230: a landing-base refusal opened no stage and has no
+            # host action; surface it as a failure (the open pp run stays in
+            # open_pp_runs so postcheck/reap finalize-aborts it).
+            if res.get("state") == "wrong_base":
+                try:
+                    sup.update_state(config, {"open_pp_runs": state.open_pp_runs})
+                except Exception as e:  # noqa: BLE001
+                    emit(project, wf, "attended.persist_failed", {"error": str(e)})
+                print(_cli_json_dumps({"ok": False, **res}, indent=2, default=str))
+                return 1
 
             # W1.2 step B: engineer actions are never altered (host_bridge
             # already redacted them at build time) -- the seam only writes
