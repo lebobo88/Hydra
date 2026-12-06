@@ -245,3 +245,17 @@ def test_escalation_command_parses(agent, tmp_path, capsys):
     ns = cli.build_parser().parse_args(command[3:])
     assert ns.cmd == "plan" and ns.squad == SQUAD
     assert ns.goal == r["escalation"]["goal"]
+
+
+def test_mcp_close_rejects_unconvertible_cost(server, tmp_path):
+    def forbidden(*_a, **_k):
+        raise AssertionError("_run_cli_json must not be called")
+    server._run_cli_json = forbidden
+    h = server._tool_handlers()["hydra.consult.close"]
+    for bad in (10**400, float("nan")):
+        r = h({"consult_id": "x", "answer": "a", "cost_usd": bad,
+               "project": str(tmp_path)})
+        assert r == {"ok": False, "error": "missing or invalid argument 'cost_usd'"}
+    for k in ("tokens_in", "tokens_out"):
+        r = h({"consult_id": "x", "answer": "a", "cost_usd": 0.1, k: True})
+        assert r["ok"] is False

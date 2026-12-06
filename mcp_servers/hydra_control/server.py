@@ -61,6 +61,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -1757,10 +1758,20 @@ def _tool_handlers() -> dict[str, Any]:
         cost = args.get("cost_usd")
         if cost is None or isinstance(cost, bool) or not isinstance(cost, (int, float)):
             return {"ok": False, "error": "missing or invalid argument 'cost_usd'"}
+        try:
+            cost_f = float(cost)
+        except (OverflowError, ValueError):
+            cost_f = float("nan")
+        if not math.isfinite(cost_f):
+            return {"ok": False, "error": "missing or invalid argument 'cost_usd'"}
+        for k in ("tokens_in", "tokens_out"):
+            v = args.get(k)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+                return {"ok": False, "error": f"invalid argument {k!r}"}
         for k in ("emitted_envelopes", "tools_used"):
             if args.get(k) is not None and not isinstance(args[k], list):
                 return {"ok": False, "error": f"{k} must be a list"}
-        tail = ["close", cid, "--cost-usd", repr(float(cost))]
+        tail = ["close", cid, "--cost-usd", repr(cost_f)]
         for k, flag in (("tokens_in", "--tokens-in"), ("tokens_out", "--tokens-out")):
             if args.get(k) is not None:
                 tail += [flag, str(args[k])]
