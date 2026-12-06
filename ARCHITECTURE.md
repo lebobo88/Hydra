@@ -972,6 +972,70 @@ Smoke timeout is controlled by `HYDRA_SMOKE_TIMEOUT_S` (default 600 s, fail-soft
 parse). Full smoke output is persisted to
 `<project>/.harness/smoke/<stage_id>-<ts>.log` for post-mortem access.
 
+## 8b. Consult tier (W4.1, Hydra#99)
+
+A consult is a governed shortcut for a single-head, read-only question. Hydra
+(`hydra_core/consult.py`) is authoritative for consult state and charging; the
+Claude Code host only spawns the one agent that `open` names.
+
+**Lifecycle.** `open` resolves the squad head, redacts the question and records
+an entry. It returns one of two shapes. Success is `{ok, escalate: false,
+consult_id, agent_type, prompt, ticket}`; the host spawns `agent_type` with
+`prompt`. Escalation at open (the head is an engineer or judge agent) is
+`{ok, escalate: true, consult_id, escalation}` and has no `agent_type` or
+`prompt`; no agent is spawned and `close` is refused (`escalated_at_open`).
+`close` takes the answer, `cost_usd`, tokens, any `emitted_envelopes` and
+`tools_used`, and returns either `status: closed` or `status: escalated`.
+
+**State and locking.** All state is one file, `.hydra/consults/state.json`
+(`entries`, `spent_usd`, `charged_keys`, `close_results`). Every
+read-modify-write holds an exclusive kernel byte-range lock on the first byte of
+`.hydra/consults/state.lock` (`msvcrt.locking` on Windows, `fcntl.flock` on
+POSIX) for the whole transaction. The kernel releases the lock when its holder
+dies, so no owner bookkeeping or stale-lock handling exists. `flock` is only
+reliable on a local filesystem; network filesystems are unsupported. Budget
+checks run inside that transaction against `spent_usd`, the consult tier's own
+ledger. Envelope validation happens before the commit. Trace lines are written
+after the commit, under the same lock (`_with_lock`), and deduplicated by
+`event_id`, so exactly one line exists per event.
+
+**Files.** Each consult owns `.hydra/consults/<id>/`: `question.md`,
+content-addressed `answer-<sha16>.md` (MemoryRef key
+`consult:<id>:answer:<sha16>`), `ticket.json` and `trace.jsonl`. The derived
+open files are written before the state commit; the trace converges on `list`
+and `close`. Files are published by a create-only hard link of a fully written
+temp file; if hard links are unsupported the helper raises `OSError` and has no
+fallback, so partial bytes are never exposed. Differing bytes at an existing
+path are refused.
+
+**Charging.** `close` charges exactly once under the key
+`consult-charge:<consult_id>`, recorded in `charged_keys` in the same commit as
+the new `spent_usd`. A crash before the commit leaves nothing charged and a retry
+completes it; a retry after the commit, even with different arguments, returns
+the original pinned result from `close_results`.
+
+**Triggers.** Six codes escalate, in precedence order:
+`engineer_or_judge_agent`, `write_attempt`, `venom_tool`,
+`second_squad_or_unscoped_tool`, `emitted_envelopes`, `spend_over_threshold`.
+The first in that order is the reported trigger; all fired codes are listed.
+Spend triggers when `cost_usd` exceeds `HYDRA_CONSULT_MAX_USD` (default 0.50) or
+the consult budget would be exceeded.
+
+**Tool scope.** A tool is in scope only when it is RBAC-authorized for the squad
+AND classified read-only by `hydra_core/consult_scope.py`. Name hints never
+authorize; anything unknown, ambiguous or unclassified fails closed.
+
+**Escalation.** The escalation object carries the trigger, reason, a `goal`,
+a `question_ref`, a `plan` command (`python -m hydra_core.cli plan --squad ...`,
+never executed by the consult) and a suggested `/hydra:run` line. The operator
+decides whether to launch it.
+
+**Rule 3.** No raw blob crosses a boundary: the redacted answer is stored and
+returned as a MemoryRef, and a second squad escalates instead of being consulted.
+
+**Non-goal.** No hooks and no automatic escalation launch; those are W4.2
+(#100).
+
 ## 9. Failure modes and recovery
 
 | Failure | Detection | Recovery |

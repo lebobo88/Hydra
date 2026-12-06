@@ -118,7 +118,7 @@ class HydraEnvelope(BaseModel):
     created_at: datetime
 ```
 
-`SCHEMA_REGISTRY` in `hydra_core/schemas.py` registers fourteen types: `C_SUITE_DECISION_PACKET`, `PRD`, `ARCH_RFC`, `DEV_TASK`, `CREATIVE_BRIEF`, `SHOT_LIST`, `ASSET_JOB`, `HITL_REQUEST`, `DECISION_RECORD`, `HANDOFF`, `PLAN`, `SUPPORT_TICKET`, `PORTABLE_CONTEXT`, `VOC_REPORT`.
+`SCHEMA_REGISTRY` in `hydra_core/schemas.py` registers fifteen types: `C_SUITE_DECISION_PACKET`, `PRD`, `ARCH_RFC`, `DEV_TASK`, `CREATIVE_BRIEF`, `SHOT_LIST`, `ASSET_JOB`, `HITL_REQUEST`, `DECISION_RECORD`, `HANDOFF`, `PLAN`, `SUPPORT_TICKET`, `PORTABLE_CONTEXT`, `VOC_REPORT`, `CONSULT_NOTE`.
 
 `validate_envelope` is a registry lookup plus `model_validate`. A `PLAN` with duplicate, self-referential, dangling or cyclic step dependencies is rejected at construction.
 
