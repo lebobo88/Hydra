@@ -288,6 +288,9 @@ GATE_CLEARING: dict[tuple[str, str], GateClass] = {
     ('hydra_control', 'hydra.telemetry.tail'): _ng('does not clear a HITL, evolution, breaker, quarantine, lock or constitution gate'),
     ('hydra_control', 'hydra.workflow.budget'): _bk('raises or sets workflow budget caps (operator decision 1)'),
     ('hydra_control', 'hydra.worktree.sweep_status'): _ng('does not clear a HITL, evolution, breaker, quarantine, lock or constitution gate'),
+    ('hydra_control', 'hydra.consult.open'): _ng('does not clear a HITL, evolution, breaker, quarantine, lock or constitution gate'),
+    ('hydra_control', 'hydra.consult.close'): _ng('does not clear a HITL, evolution, breaker, quarantine, lock or constitution gate'),
+    ('hydra_control', 'hydra.consult.list'): _ng('does not clear a HITL, evolution, breaker, quarantine, lock or constitution gate'),
     # xenia
     ('xenia', 'xenia.skill.list'): _ng('does not clear a HITL, evolution, breaker, quarantine, lock or constitution gate'),
     ('xenia', 'xenia.skill.get'): _ng('does not clear a HITL, evolution, breaker, quarantine, lock or constitution gate'),
