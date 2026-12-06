@@ -1071,7 +1071,8 @@ def _validate_consult_state(entries: dict[Any, Any]) -> bool:
     for e in entries.values():
         if not isinstance(e, dict):
             return False
-        if e.get("status") not in CONSULT_STORED_STATUSES:
+        status = e.get("status")
+        if not isinstance(status, str) or status not in CONSULT_STORED_STATUSES:
             return False
         cid = e.get("consult_id")
         if not isinstance(cid, str) or not _CONSULT_ID_RE.fullmatch(cid):

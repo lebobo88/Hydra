@@ -749,7 +749,8 @@ def _invalid_state_deny(tmp_path, capsys, monkeypatch, fn, **payload):
 _MISSING = object()
 
 
-@pytest.mark.parametrize("bad", [_MISSING, "expired", "bogus", 123, None])
+@pytest.mark.parametrize("bad", [_MISSING, "expired", "bogus", 123, None,
+                                  [], ["open"], {}, {"a": 1}])
 @pytest.mark.parametrize("other", [False, True])
 def test_every_record_status_validated(heads, tmp_path, capsys, monkeypatch, bad, other):
     def fn(st, cid):
