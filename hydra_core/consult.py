@@ -695,12 +695,12 @@ def _merge_attempts(cdir: Path, cid: str, entry: dict[str, Any]
     except OSError:
         raw = b""
         bad = True
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        if not line.strip():
+    for bline in raw.splitlines():
+        if not bline.strip():
             continue
         try:
-            add(json.loads(line))
-        except ValueError:
+            add(json.loads(bline.decode("utf-8")))
+        except ValueError:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
             bad = True
     return merged, bad
 
@@ -725,12 +725,12 @@ def close_consult(project_root: Path, consult_id: str, answer: str,
         return {"ok": False, "error": "invalid_tokens"}
     if not _nonneg_int(cache_write_tokens) or not _nonneg_int(cache_read_tokens):
         return {"ok": False, "error": "invalid_tokens"}
+    if cache_write_tokens + cache_read_tokens > tokens_in:
+        return {"ok": False, "error": "invalid_tokens"}
     extra: dict[str, Any] = {}
     if cost_usd is not None:
         cost = float(cost_usd)
     elif model is not None:
-        if cache_write_tokens + cache_read_tokens > tokens_in:
-            return {"ok": False, "error": "invalid_tokens"}
         priced = pricing.price_call(
             model, tokens_in - cache_write_tokens - cache_read_tokens, tokens_out,
             cache_write_tokens=cache_write_tokens, cache_read_tokens=cache_read_tokens,

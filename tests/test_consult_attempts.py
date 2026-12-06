@@ -201,6 +201,26 @@ def test_cost_usd_with_model_rejected_and_none_rejected(agent, tmp_path, capsys)
     assert rc != 0 and r["ok"] is False
 
 
+def test_cache_tokens_over_total_rejected_on_every_path(agent, tmp_path):
+    cid = _open(tmp_path)
+    bad = {"tokens_in": 10, "cache_write_tokens": 8, "cache_read_tokens": 5}
+    r = consult.close_consult(tmp_path, cid, "a", 0.01, **bad)
+    assert r == {"ok": False, "error": "invalid_tokens"}
+    r = consult.close_consult(tmp_path, cid, "a", None, usage_missing=True, **bad)
+    assert r == {"ok": False, "error": "invalid_tokens"}
+    assert _state(tmp_path)["entries"][cid]["status"] == "open"
+
+
+def test_invalid_utf8_inside_json_string_fails_closed(agent, tmp_path):
+    cid = _open(tmp_path)
+    good = json.dumps({"tool": "Read", "tool_use_id": "ok"}).encode("utf-8")
+    badl = b'{"tool": "Read", "tool_use_id": "x\xff"}'
+    _hook_file(tmp_path, cid).write_bytes(good + b"\n" + badl + b"\n")
+    res = _close(tmp_path, cid)
+    assert res["status"] == "escalated"
+    assert res["escalation"]["trigger"] == "write_attempt"
+
+
 def test_cost_usd_path_keeps_key_set(agent, tmp_path):
     res = _close(tmp_path, _open(tmp_path))
     assert "cost_source" not in res and "usage_reason" not in res
