@@ -243,18 +243,13 @@ def _write_overwrite_identical(path: Path, data: bytes) -> None:
         except FileExistsError:
             _check_existing()
         except OSError as exc:
-            if exc.errno not in _NO_LINK_ERRNOS:
-                raise
-            # Hard links unsupported: exclusive-create fallback, never replace.
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-            except FileExistsError:
-                _check_existing()
-            else:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
+            if exc.errno in _NO_LINK_ERRNOS:
+                # Hard links unsupported: refuse rather than expose partial bytes.
+                raise OSError(
+                    exc.errno,
+                    f"hard links unsupported; cannot atomically publish {path}",
+                ) from exc
+            raise
     finally:
         try:
             os.unlink(tmp)

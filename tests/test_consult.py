@@ -81,6 +81,47 @@ def test_write_overwrite_identical(tmp_path):
     assert p.read_bytes() == b"one"
 
 
+def test_write_overwrite_identical_no_link_support_creates_nothing(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    def _no_link(src, dst, *a, **k):
+        raise OSError(errno.EPERM, "no hard links")
+
+    monkeypatch.setattr(os, "link", _no_link)
+    p = tmp_path / "d" / "a.md"
+    raised = None
+    try:
+        consult._write_overwrite_identical(p, b"data")
+    except OSError as exc:
+        raised = exc
+    assert not p.exists(), "destination must never be created"
+    assert raised is not None, "OSError expected when hard links unsupported"
+    assert raised.errno == errno.EPERM
+    assert str(p) in str(raised)
+    assert list(p.parent.iterdir()) == []
+
+
+def test_write_overwrite_identical_publish_failure_leaves_nothing(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    real_link = os.link
+
+    def _boom(src, dst, *a, **k):
+        raise OSError(errno.EIO, "io error")
+
+    p = tmp_path / "d" / "a.md"
+    monkeypatch.setattr(os, "link", _boom)
+    with pytest.raises(OSError):
+        consult._write_overwrite_identical(p, b"data")
+    assert not p.exists()
+    assert list(p.parent.iterdir()) == []
+    monkeypatch.setattr(os, "link", real_link)
+    consult._write_overwrite_identical(p, b"data")
+    assert p.read_bytes() == b"data"
+
+
 # ---------- open ----------
 
 @pytest.mark.parametrize("squad", ["healthcare", "planning", "nope"])
