@@ -995,32 +995,67 @@ def _append_hook_attempt(root: Path, cid: str, tool: str,
         f.write(line)
 
 
-def _record_scope_attempt(root: Path, cid: str, tool: str,
-                          tool_use_id: str | None, command: str | None) -> None:
-    args = ["attempt", cid, "--tool", tool]
-    tmpdir: str | None = None
+_monotonic = time.monotonic
+ATTRIB_BUDGET_ENV: str = "HYDRA_HOOK_ATTRIB_BUDGET_S"
+ATTRIB_BUDGET_DEFAULT_S: float = 20.0
+
+
+def _env_float(environ: Any, name: str, default: float) -> float:
     try:
-        if command is not None:
-            tmpdir = tempfile.mkdtemp(prefix="hydra-scope-")
-            cmd_path = os.path.join(tmpdir, "command.txt")
-            with open(cmd_path, "w", encoding="utf-8") as f:
-                f.write(command)
-            args += ["--command", "@" + cmd_path]
-        if tool_use_id is not None:
-            args += ["--tool-use-id", tool_use_id]
-        try:
-            res = _run_cli(args, root, None)
-        except Exception:
-            res = {"ok": False, "error": "cli_exception"}
-        if isinstance(res, dict) and res.get("ok") is True:
-            return
+        v = float(environ.get(name, default))
+    except (ValueError, TypeError):
+        return default
+    return v if math.isfinite(v) and v >= 0 else default
+
+
+def _record_scope_attempt(root: Path, cid: str, tool: str,
+                          tool_use_id: str | None, command: str | None,
+                          deadline: float | None = None,
+                          environ: Any = None) -> None:
+    """Record one attempt via the CLI, else the jsonl fallback. Any failure
+    (temp file, CLI, deadline) falls back; never raises."""
+    env = os.environ if environ is None else environ
+    tmpdir: str | None = None
+    ok = False
+    try:
+        per_call = _env_float(env, CLI_TIMEOUT_ENV, CLI_TIMEOUT_DEFAULT_S)
+        if deadline is not None:
+            per_call = min(per_call, deadline - _monotonic())
+        if per_call > 0.5:
+            args = ["attempt", cid, "--tool", tool]
+            if command is not None:
+                tmpdir = tempfile.mkdtemp(prefix="hydra-scope-")
+                cmd_path = os.path.join(tmpdir, "command.txt")
+                with open(cmd_path, "w", encoding="utf-8") as f:
+                    f.write(command)
+                args += ["--command", "@" + cmd_path]
+            if tool_use_id is not None:
+                args += ["--tool-use-id", tool_use_id]
+            res = _run_cli(args, root, per_call)
+            ok = isinstance(res, dict) and res.get("ok") is True
+    except Exception:
+        ok = False
+    finally:
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    if not ok:
         try:
             _append_hook_attempt(root, cid, tool, tool_use_id)
         except Exception:
             pass
-    finally:
-        if tmpdir is not None:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _validate_consult_state(entries: dict[Any, Any]) -> bool:
+    for e in entries.values():
+        if not isinstance(e, dict):
+            return False
+        if e.get("status") == "open":
+            cid = e.get("consult_id")
+            if not isinstance(cid, str) or not _CONSULT_ID_RE.fullmatch(cid):
+                return False
+            if "agent_type" in e and not isinstance(e["agent_type"], str):
+                return False
+    return True
 
 
 def _scope_deny(reason: str) -> int:
@@ -1067,7 +1102,7 @@ def _handle_scope(payload: dict[str, Any], environ: Any) -> int:
         except FileNotFoundError:
             return 0
         entries = state.get("entries") if isinstance(state, dict) else None
-        if not isinstance(entries, dict):
+        if not isinstance(entries, dict) or not _validate_consult_state(entries):
             return _scope_deny("consult_state_unreadable")
 
         now = datetime.now(timezone.utc)
@@ -1080,10 +1115,16 @@ def _handle_scope(payload: dict[str, Any], environ: Any) -> int:
         tool, tuid, command = _scope_tool_args(payload)
 
         def deny(reason: str, targets: list[dict[str, Any]]) -> int:
+            deadline = _monotonic() + _env_float(
+                environ, ATTRIB_BUDGET_ENV, ATTRIB_BUDGET_DEFAULT_S)
             for e in targets:
                 cid = e["consult_id"]
-                if not readonly:
-                    _record_scope_attempt(root, cid, tool, tuid, command)
+                try:
+                    if not readonly:
+                        _record_scope_attempt(root, cid, tool, tuid, command,
+                                              deadline, environ)
+                except Exception:
+                    pass
                 _append_jsonl(root, "hydra_hook.audit.jsonl", {
                     "consult_id": _safe_str(cid), "tool_use_id": tuid,
                     "agent_type": atype, "decision": "deny",

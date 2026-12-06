@@ -559,3 +559,83 @@ def test_hook_still_imports_no_hydra_core():
     text = HOOK_PATH.read_text(encoding="utf-8")
     assert "import hydra_core" not in text and "from hydra_core" not in text
     assert sys.executable
+
+
+# ------------------------- s2a retry: deadline / state / tempfile -------------------------
+
+def test_attribution_deadline_skips_cli_and_falls_back(heads, tmp_path, capsys, monkeypatch):
+    a = _open_bound(tmp_path)
+    b = _open_extra(tmp_path)
+    clock = [1000.0]
+    monkeypatch.setattr(hook, "_monotonic", lambda: clock[0])
+    calls: list = []
+
+    def stalled(args, proot, timeout):
+        calls.append(timeout)
+        clock[0] += timeout  # a stalled CLI consumes its whole timeout
+        return {"ok": False, "error": "cli_timeout"}
+
+    monkeypatch.setattr(hook, "_run_cli", stalled)
+    _, out = _scope(capsys, tmp_path, _write_payload(), HYDRA_HOOK_ATTRIB_BUDGET_S="20")
+    assert out is not None and _decision(out)[0] == "deny"
+    assert len(calls) == 1 and calls[0] <= 20  # second target skipped the CLI
+    assert clock[0] - 1000.0 <= 20
+    for cid in (a, b):
+        lines = (_cd(tmp_path) / cid / "hook_attempts.jsonl").read_text().splitlines()
+        assert len(lines) == 1
+    _assert_write_escalated(tmp_path, a)
+    _assert_write_escalated(tmp_path, b)
+
+
+def _mutate_state(root: Path, fn) -> None:
+    st = _state(root)
+    fn(st)
+    _put_state(root, st)
+
+
+@pytest.mark.parametrize("kind", ["no_cid", "non_dict", "bad_cid", "bad_type"])
+def test_malformed_state_denies(heads, tmp_path, capsys, monkeypatch, kind):
+    cid = _open_bound(tmp_path)
+    calls: list = []
+    _stub(monkeypatch, tmp_path, calls)
+
+    def fn(st):
+        if kind == "no_cid":
+            st["entries"][cid].pop("consult_id")
+        elif kind == "non_dict":
+            st["entries"]["junk"] = "x"
+        elif kind == "bad_cid":
+            st["entries"][cid]["consult_id"] = "../../evil"
+        else:
+            st["entries"][cid]["agent_type"] = 5
+
+    _mutate_state(tmp_path, fn)
+    rc, out = _scope(capsys, tmp_path, _write_payload(agent_type="unrelated"))
+    assert rc == 0 and _decision(out) == (
+        "deny", "hydra consult scope: consult_state_unreadable")
+    assert calls == []
+
+
+def test_missing_state_still_allows(tmp_path, capsys):
+    rc, out = _scope(capsys, tmp_path, _write_payload())
+    assert rc == 0 and out is None
+
+
+def test_tempfile_failure_falls_back_for_all_targets(heads, tmp_path, capsys, monkeypatch):
+    a = _open_bound(tmp_path)
+    b = _open_extra(tmp_path)
+
+    def boom(*a, **k):
+        raise OSError("no temp")
+
+    monkeypatch.setattr(hook.tempfile, "mkdtemp", boom)
+    _stub(monkeypatch, tmp_path)
+    _, out = _scope(capsys, tmp_path, _write_payload(
+        tool_name="Bash", tool_input={"command": "echo hi > f"}))
+    assert _decision(out)[0] == "deny"
+    for cid in (a, b):
+        assert len((_cd(tmp_path) / cid / "hook_attempts.jsonl").read_text().splitlines()) == 1
+    # fallback lines carry no command text, so the engine sees a bare Bash
+    # (unscoped) -- the close must still escalate for both targets.
+    assert _close(tmp_path, a).get("status") == "escalated"
+    assert _close(tmp_path, b).get("status") == "escalated"
