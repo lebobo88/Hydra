@@ -497,4 +497,6 @@ def test_hooks_json_gateway_entry_fail_closed():
             for other in g["hooks"]:
                 if "hydra_gate_shell.py" in other["command"]:
                     continue  # W3.4 (Hydra#97): the gate-clearing shell guard is fail-closed too
+                if other["command"].rstrip().endswith("hydra_hook.py\" scope"):
+                    continue  # W4.2 s2a (Hydra#100): the consult scope entry is fail-closed too
                 assert "onFailure" not in other, (event, g.get("matcher"))
