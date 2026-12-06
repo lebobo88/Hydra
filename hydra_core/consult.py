@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -31,7 +32,7 @@ else:
     import fcntl
 
 from . import (
-    consult_scope, dispatch_seam, governance, head_registry, schemas, squad_loader,
+    consult_scope, dispatch_seam, governance, head_registry, pricing, schemas, squad_loader,
     telemetry, venom,
 )
 from .strict_json import dumps_strict
@@ -623,18 +624,127 @@ def _venom_hits(entry_ref: Any) -> list[tuple[str, str]]:
     return [("venom_tool", f"venom capability {hits[0]!r}")] if hits else []
 
 
-def close_consult(project_root: Path, consult_id: str, answer: str, cost_usd: float,
-                  tokens_in: int = 0, tokens_out: int = 0,
-                  emitted_envelopes: Optional[list[Any]] = None,
-                  tools_used: Optional[list[Any]] = None) -> dict[str, Any]:
+def record_attempt(project_root: Path, consult_id: str, tool: str,
+                   command: Optional[str] = None,
+                   tool_use_id: Optional[str] = None) -> dict[str, Any]:
+    """Append a tool attempt to an open consult (deduplicated by ``tool_use_id``)."""
     cid = _parse_consult_id(consult_id)
     if cid is None:
         return {"ok": False, "error": "invalid_consult_id"}
-    if not _finite_nonneg(cost_usd):
+    if not isinstance(tool, str) or not tool.strip():
+        return {"ok": False, "error": "invalid_tool"}
+    if command is not None and not isinstance(command, str):
+        return {"ok": False, "error": "invalid_command"}
+    if tool_use_id is not None and not isinstance(tool_use_id, str):
+        return {"ok": False, "error": "invalid_tool_use_id"}
+    rec: dict[str, Any] = {"tool": tool}
+    if command is not None:
+        rec["command"] = command
+    if tool_use_id is not None:
+        rec["tool_use_id"] = tool_use_id
+
+    def mutate(state: dict[str, Any]):
+        e = state["entries"].get(cid)
+        if e is None:
+            return None, {"ok": False, "error": "unknown_consult"}
+        if e.get("escalated_at_open"):
+            return None, {"ok": False, "error": "escalated_at_open"}
+        if e.get("status") != "open" or f"consult-charge:{cid}" in state["charged_keys"]:
+            return None, {"ok": False, "error": "consult_closed"}
+        attempts = list(e.get("attempts") or [])
+        if tool_use_id is not None and any(
+                isinstance(a, dict) and a.get("tool_use_id") == tool_use_id
+                for a in attempts):
+            return None, {"ok": True, "consult_id": cid, "recorded": False,
+                          "attempts": len(attempts)}
+        attempts.append(rec)
+        new = dict(state)
+        new["entries"] = {**state["entries"], cid: {**e, "attempts": attempts}}
+        return new, {"ok": True, "consult_id": cid, "recorded": True,
+                     "attempts": len(attempts)}
+
+    return _transact(consults_dir(project_root), mutate)
+
+
+def _merge_attempts(cdir: Path, cid: str, entry: dict[str, Any]
+                    ) -> tuple[list[dict[str, Any]], bool]:
+    """Union entry attempts with valid hook_attempts.jsonl lines; flag any bad line."""
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    bad = False
+
+    def add(rec: Any) -> None:
+        nonlocal bad
+        if not isinstance(rec, dict) or not isinstance(rec.get("tool"), str):
+            bad = True
+            return
+        tid = rec.get("tool_use_id")
+        if isinstance(tid, str):
+            if tid in seen:
+                return
+            seen.add(tid)
+        merged.append(rec)
+
+    for rec in entry.get("attempts") or []:
+        add(rec)
+    path = _consult_path(cdir, cid) / "hook_attempts.jsonl"
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raw = b""
+    except OSError:
+        raw = b""
+        bad = True
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            add(json.loads(line))
+        except ValueError:
+            bad = True
+    return merged, bad
+
+
+def close_consult(project_root: Path, consult_id: str, answer: str,
+                  cost_usd: Optional[float] = None,
+                  tokens_in: int = 0, tokens_out: int = 0,
+                  emitted_envelopes: Optional[list[Any]] = None,
+                  tools_used: Optional[list[Any]] = None, *,
+                  model: Optional[str] = None, cache_write_tokens: int = 0,
+                  cache_read_tokens: int = 0, usage_missing: bool = False,
+                  usage_reason: Optional[str] = None) -> dict[str, Any]:
+    cid = _parse_consult_id(consult_id)
+    if cid is None:
+        return {"ok": False, "error": "invalid_consult_id"}
+    modes = (cost_usd is not None) + (model is not None) + bool(usage_missing)
+    if modes != 1:
+        return {"ok": False, "error": "exactly_one_of_cost_usd_model_usage_missing"}
+    if cost_usd is not None and not _finite_nonneg(cost_usd):
         return {"ok": False, "error": "invalid_cost_usd"}
     if not _nonneg_int(tokens_in) or not _nonneg_int(tokens_out):
         return {"ok": False, "error": "invalid_tokens"}
-    cost = float(cost_usd)
+    if not _nonneg_int(cache_write_tokens) or not _nonneg_int(cache_read_tokens):
+        return {"ok": False, "error": "invalid_tokens"}
+    extra: dict[str, Any] = {}
+    if cost_usd is not None:
+        cost = float(cost_usd)
+    elif model is not None:
+        if cache_write_tokens + cache_read_tokens > tokens_in:
+            return {"ok": False, "error": "invalid_tokens"}
+        priced = pricing.price_call(
+            model, tokens_in - cache_write_tokens - cache_read_tokens, tokens_out,
+            cache_write_tokens=cache_write_tokens, cache_read_tokens=cache_read_tokens,
+        ) if model else None
+        if priced is None:
+            cost, extra = 0.0, {"cost_source": "usage_unpriced"}
+        else:
+            cost, extra = float(priced), {"cost_source": "priced"}
+    else:
+        reason = usage_reason if usage_reason is not None else "no_usage_in_response"
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", reason):
+            return {"ok": False, "error": "invalid_usage_reason"}
+        cost = 0.0
+        extra = {"cost_source": "usage_unavailable", "usage_reason": reason}
     key = f"consult-charge:{cid}"
     cdir = consults_dir(project_root)
 
@@ -654,7 +764,9 @@ def close_consult(project_root: Path, consult_id: str, answer: str, cost_usd: fl
         g = _gate(state)
         if g is not None:
             return None, g
-        return None, ("go", None, state["entries"][cid])
+        # Attempt merge happens under the state lock, before trigger evaluation.
+        e = state["entries"][cid]
+        return None, ("go", _merge_attempts(cdir, cid, e), e)
 
     kind, payload, entry = _transact(cdir, preflight)
     if kind == "err":
@@ -673,7 +785,15 @@ def close_consult(project_root: Path, consult_id: str, answer: str, cost_usd: fl
     fired: list[tuple[str, str]] = []
     if _is_engineer_or_judge(entry["agent_type"]):
         fired.append(("engineer_or_judge_agent", "engineer or judge agent"))
+    merged_attempts, attempts_bad = payload
+    if attempts_bad:
+        fired.append(("write_attempt", "unreadable hook attempt record"))
     tools = list(tools_used or [])
+    for a in merged_attempts:
+        ref: Any = ({"name": a["tool"], "command": a["command"]}
+                    if a.get("command") is not None else a["tool"])
+        if ref not in tools:
+            tools.append(ref)
     if tools:
         packs = _load_packs()
         for t in tools:
@@ -714,9 +834,9 @@ def close_consult(project_root: Path, consult_id: str, answer: str, cost_usd: fl
                "escalate": esc is not None,
                "reason": esc["reason"] if esc else None,
                "suggested": esc["suggested"] if esc else None,
-               "escalation": esc}
+               "escalation": esc, **extra}
         new_e = {**e, "status": status, "cost_usd": cost, "tokens_in": tokens_in,
-                 "tokens_out": tokens_out, "answer_ref": answer_ref}
+                 "tokens_out": tokens_out, "answer_ref": answer_ref, **extra}
         if esc:
             new_e["escalation"] = esc
         new = dict(state)
