@@ -70,6 +70,20 @@ NATIVE_LEADS: frozenset[str] = frozenset({
 })
 
 
+# Mirrors {p.plugin for s, p in native_packs.NATIVE_PACKS.items() if s != 'planning'}.
+# Fast path for QUALIFIED agent types only; pinned by a parity test. Eligibility,
+# adoption and staleness are decided by the engine (``consult open --agent-type``).
+CONSULT_PLUGINS: frozenset[str] = frozenset({
+    "executive-suite", "marketbliss", "rlm-creative", "rlm-gaming", "senate",
+})
+
+# Claude Code built-in agent types: never offered to the consult engine.
+CLAUDE_BUILTIN_AGENT_TYPES: frozenset[str] = frozenset({
+    "general-purpose", "Explore", "Plan", "claude-code-guide",
+    "statusline-setup", "web-fetch", "claude",
+})
+
+
 def normalize(t: Any) -> str:
     """Strip one leading ``'hydra:'`` and nothing else."""
     if not isinstance(t, str):
@@ -387,7 +401,7 @@ def _handle_pre(
     subagent_type: str, environ: dict[str, str],
 ) -> int:
     if not is_governed(subagent_type):
-        return 0
+        return _consult_pre(root, payload, tool_input, subagent_type, environ)
 
     now = datetime.now(timezone.utc)
     decision, reason, ticket, live_candidates = resolve_ticket(root, subagent_type, now)
@@ -432,7 +446,10 @@ def _handle_pre(
             sys.stdout.write(json.dumps(out))
         except Exception:
             pass
-    return 0
+    if decision == "found" and ticket is not None:
+        return 0
+    # No live ticket: the spawn is ungoverned; the consult tier decides (W4.2 s2b).
+    return _consult_pre(root, payload, tool_input, subagent_type, environ)
 
 
 def _usage_fields(tool_response: Any) -> dict[str, Any]:
@@ -491,15 +508,15 @@ def _handle_post(
     root: Path, payload: dict[str, Any], tool_input: dict[str, Any],
     subagent_type: str, environ: dict[str, str],
 ) -> int:
+    tool_response = payload.get("tool_response")
+    usage_line = _usage_fields(tool_response)
     if not is_governed(subagent_type):
+        _consult_post(root, payload, subagent_type, tool_response, usage_line, environ)
         return 0
 
     now = datetime.now(timezone.utc)
     decision, reason, ticket, live_candidates = resolve_ticket(root, subagent_type, now)
     del decision, reason, live_candidates  # post audit line does not carry these
-
-    tool_response = payload.get("tool_response")
-    usage_line = _usage_fields(tool_response)
 
     line: dict[str, Any] = {
         "event": "post",
@@ -510,6 +527,7 @@ def _handle_post(
     }
     line.update(usage_line)
     _append_jsonl(root, "hydra_hook.audit.jsonl", line)
+    _consult_post(root, payload, subagent_type, tool_response, usage_line, environ)
     return 0
 
 
@@ -954,6 +972,14 @@ def _run_cli(args: list[str], root: Any, timeout: Any = None) -> dict[str, Any]:
     except OSError:
         return {"ok": False, "error": "cli_oserror"}
     if proc.returncode != 0:
+        # The CLI prints its typed refusal as JSON before exiting 1; keep it.
+        try:
+            refusal = json.loads((proc.stdout or "").strip())
+        except ValueError:
+            refusal = None
+        if (isinstance(refusal, dict) and refusal.get("ok") is False
+                and isinstance(refusal.get("error"), str)):
+            return refusal
         return {"ok": False, "error": "cli_nonzero_exit"}
     out = (proc.stdout or "").strip()
     try:
@@ -1170,6 +1196,198 @@ def _handle_scope(payload: dict[str, Any], environ: Any) -> int:
         return deny("consult_write_attempt", matches)
     except Exception:
         return _scope_deny("consult_scope_internal_error")
+
+
+# --------------------------------------------------------------------------- #
+# Consult open/close at Agent Pre/PostToolUse (W4.2 s2b, Hydra#100)          #
+# --------------------------------------------------------------------------- #
+
+_REASON_CAP = 400
+
+
+def _one_line(text: Any, cap: int = _REASON_CAP) -> str:
+    return " ".join(str(text).split())[:cap]
+
+
+def _pre_deny(reason: str) -> int:
+    out = {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": f"hydra consult: {_one_line(reason)}"}}
+    try:
+        sys.stdout.write(json.dumps(out))
+    except Exception:
+        pass
+    return 0
+
+
+def _consult_audit(root: Path, cid: Any, tuid: Any, atype: Any,
+                   decision: str, reason: Any, trigger: str) -> None:
+    """Consult audit line: ids and tokens only, never prompt/answer/goal text."""
+    try:
+        _append_jsonl(root, "hydra_hook.audit.jsonl", {
+            "consult_id": _safe_str(cid), "tool_use_id": _safe_str(tuid),
+            "agent_type": _safe_str(atype), "decision": decision,
+            "reason": _safe_str(reason), "trigger": trigger})
+    except Exception:
+        pass
+
+
+def _consult_pre(
+    root: Path, payload: dict[str, Any], tool_input: dict[str, Any],
+    subagent_type: str, environ: Any,
+) -> int:
+    """Unticketed Agent spawn. Deny on any internal error (never allow/empty)."""
+    tuid = payload.get("tool_use_id")
+    try:
+        if normalize(subagent_type) in BARE_GOVERNED:
+            reason = f"ungoverned_spawn:{subagent_type}"
+            _consult_audit(root, None, tuid, subagent_type, "deny", reason, "pre")
+            return _pre_deny(reason)
+        if subagent_type in CLAUDE_BUILTIN_AGENT_TYPES:
+            return 0
+        if ":" in subagent_type and subagent_type.split(":", 1)[0] not in CONSULT_PLUGINS:
+            return 0
+        spawn_id = _safe_str(tuid)
+        if spawn_id is None or spawn_id.startswith("-"):
+            _consult_audit(root, None, tuid, subagent_type, "deny",
+                           "missing_tool_use_id", "pre")
+            return _pre_deny("missing_tool_use_id: cannot bind a consult to this spawn")
+        prompt = tool_input.get("prompt")
+        tmpdir = tempfile.mkdtemp(prefix="hydra-consult-")
+        try:
+            qpath = os.path.join(tmpdir, "question.txt")
+            with open(qpath, "w", encoding="utf-8") as f:
+                f.write(prompt if isinstance(prompt, str) else "")
+            res = _run_cli(["open", "--agent-type", subagent_type,
+                            "--spawn-id", spawn_id, "--question", "@" + qpath], root)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        if not isinstance(res, dict):
+            res = {"ok": False, "error": "cli_bad_json"}
+        if res.get("ok") is not True:
+            err = res.get("error")
+            if err == "not_a_consult_head":
+                _consult_audit(root, None, tuid, subagent_type, "allow",
+                               "not_a_consult_head", "pre")
+                return 0
+            err_s = err if isinstance(err, str) else "consult_open_failed"
+            bits = [err_s]
+            for k in ("hint", "consult_id"):
+                if isinstance(res.get(k), str):
+                    bits.append(res[k])
+            if isinstance(res.get("consult_ids"), list):
+                bits.append("consult_ids=" + ",".join(str(x) for x in res["consult_ids"]))
+            _consult_audit(root, res.get("consult_id"), tuid, subagent_type,
+                           "deny", err_s, "pre")
+            return _pre_deny(" | ".join(bits))
+        cid = res.get("consult_id")
+        if res.get("escalate") is True:
+            esc = res.get("escalation")
+            goal = esc.get("goal") if isinstance(esc, dict) else None
+            _consult_audit(root, cid, tuid, subagent_type, "deny", "escalate", "pre")
+            return _pre_deny(f"escalate: run as a full workflow instead: {goal}")
+        new_prompt = res.get("prompt")
+        if res.get("escalate") is not False or not isinstance(new_prompt, str):
+            _consult_audit(root, cid, tuid, subagent_type, "deny",
+                           "consult_open_bad_result", "pre")
+            return _pre_deny("consult_open_bad_result")
+        updated = dict(tool_input)
+        updated["prompt"] = new_prompt
+        updated["run_in_background"] = False
+        out = {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "allow",
+            "updatedInput": updated}}
+        sys.stdout.write(json.dumps(out))
+        _consult_audit(root, cid, tuid, subagent_type, "allow", "opened", "pre")
+        return 0
+    except Exception:
+        try:
+            _consult_audit(root, None, tuid, subagent_type, "deny",
+                           "consult_pre_internal_error", "pre")
+        except Exception:
+            pass
+        return _pre_deny("consult_pre_internal_error")
+
+
+def _response_text(tool_response: Any) -> str:
+    """Join the text blocks of an Agent tool_response (never raises)."""
+    if isinstance(tool_response, str):
+        return tool_response
+    if not isinstance(tool_response, dict):
+        return ""
+    content = tool_response.get("content")
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "text" \
+                    and isinstance(b.get("text"), str):
+                parts.append(b["text"])
+            elif isinstance(b, str):
+                parts.append(b)
+    return "\n".join(parts)
+
+
+def _int_or_zero(v: Any) -> int:
+    return int(v) if isinstance(v, (int, float)) and math.isfinite(v) and v > 0 else 0
+
+
+def _consult_post(
+    root: Path, payload: dict[str, Any], subagent_type: str,
+    tool_response: Any, usage: dict[str, Any], environ: Any,
+) -> None:
+    """Close the consult bound to this spawn. Never emits a decision; never raises."""
+    tmpdir: str | None = None
+    try:
+        tuid = payload.get("tool_use_id")
+        if not isinstance(tuid, str) or not tuid:
+            return
+        with open(str(root.joinpath(*CONSULT_STATE_PARTS)), "r", encoding="utf-8") as f:
+            state = json.load(f)
+        entries = state.get("entries") if isinstance(state, dict) else None
+        if not isinstance(entries, dict):
+            return
+        cid: str | None = None
+        for e in entries.values():
+            if (isinstance(e, dict) and e.get("spawn_id") == tuid
+                    and e.get("status") == "open"
+                    and isinstance(e.get("consult_id"), str)
+                    and _CONSULT_ID_RE.fullmatch(e["consult_id"])):
+                cid = e["consult_id"]
+                break
+        if cid is None:
+            return
+        tmpdir = tempfile.mkdtemp(prefix="hydra-consult-")
+        apath = os.path.join(tmpdir, "answer.txt")
+        with open(apath, "w", encoding="utf-8") as f:
+            f.write(_response_text(tool_response))
+        args = ["close", cid, "--answer", "@" + apath]
+        if usage.get("usage_status") == "recorded":
+            cw = _int_or_zero(usage.get("cache_creation_input_tokens"))
+            cr = _int_or_zero(usage.get("cache_read_input_tokens"))
+            tin = _int_or_zero(usage.get("input_tokens")) + cw + cr
+            model = usage.get("resolved_model")
+            args += ["--model", model if isinstance(model, str) else "",
+                     "--tokens-in", str(tin),
+                     "--tokens-out", str(_int_or_zero(usage.get("output_tokens"))),
+                     "--cache-write-tokens", str(cw), "--cache-read-tokens", str(cr)]
+        else:
+            reason = usage.get("reason")
+            args += ["--usage-missing", "--usage-reason",
+                     reason if isinstance(reason, str) else "no_usage_in_response"]
+        res = _run_cli(args, root)
+        status = res.get("status") if isinstance(res, dict) else None
+        err = res.get("error") if isinstance(res, dict) else None
+        ok = isinstance(res, dict) and res.get("ok") is True
+        _consult_audit(root, cid, tuid, subagent_type,
+                       "close" if ok else "close_failed",
+                       status if ok else err, "post")
+    except Exception:
+        pass
+    finally:
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- #
