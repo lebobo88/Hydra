@@ -998,6 +998,8 @@ def _append_hook_attempt(root: Path, cid: str, tool: str,
 _monotonic = time.monotonic
 ATTRIB_BUDGET_ENV: str = "HYDRA_HOOK_ATTRIB_BUDGET_S"
 ATTRIB_BUDGET_DEFAULT_S: float = 20.0
+ATTRIB_BUDGET_MAX_S: float = 20.0
+CONSULT_STORED_STATUSES: frozenset[str] = frozenset({"open", "escalated", "closed"})
 
 
 def _env_float(environ: Any, name: str, default: float) -> float:
@@ -1006,6 +1008,22 @@ def _env_float(environ: Any, name: str, default: float) -> float:
     except (ValueError, TypeError):
         return default
     return v if math.isfinite(v) and v >= 0 else default
+
+
+def _attrib_budget(environ: Any) -> float:
+    """Effective attribution budget: env value clamped to ATTRIB_BUDGET_MAX_S;
+    invalid or non-positive values fall back to the default."""
+    v = _env_float(environ, ATTRIB_BUDGET_ENV, ATTRIB_BUDGET_DEFAULT_S)
+    if v <= 0:
+        v = ATTRIB_BUDGET_DEFAULT_S
+    return min(v, ATTRIB_BUDGET_MAX_S)
+
+
+def _remaining_before_launch(deadline: float | None, fallback: float) -> float:
+    """Time left immediately before launching the CLI (monotonic clock)."""
+    if deadline is None:
+        return fallback
+    return deadline - _monotonic()
 
 
 def _record_scope_attempt(root: Path, cid: str, tool: str,
@@ -1018,7 +1036,8 @@ def _record_scope_attempt(root: Path, cid: str, tool: str,
     tmpdir: str | None = None
     ok = False
     try:
-        per_call = _env_float(env, CLI_TIMEOUT_ENV, CLI_TIMEOUT_DEFAULT_S)
+        per_call = min(_env_float(env, CLI_TIMEOUT_ENV, CLI_TIMEOUT_DEFAULT_S),
+                       ATTRIB_BUDGET_MAX_S)
         if deadline is not None:
             per_call = min(per_call, deadline - _monotonic())
         if per_call > 0.5:
@@ -1031,8 +1050,11 @@ def _record_scope_attempt(root: Path, cid: str, tool: str,
                 args += ["--command", "@" + cmd_path]
             if tool_use_id is not None:
                 args += ["--tool-use-id", tool_use_id]
-            res = _run_cli(args, root, per_call)
-            ok = isinstance(res, dict) and res.get("ok") is True
+            # Preparation may have consumed the deadline: recompute.
+            launch_t = min(per_call, _remaining_before_launch(deadline, per_call))
+            if launch_t > 0.5:
+                res = _run_cli(args, root, launch_t)
+                ok = isinstance(res, dict) and res.get("ok") is True
     except Exception:
         ok = False
     finally:
@@ -1049,12 +1071,13 @@ def _validate_consult_state(entries: dict[Any, Any]) -> bool:
     for e in entries.values():
         if not isinstance(e, dict):
             return False
-        if e.get("status") == "open":
-            cid = e.get("consult_id")
-            if not isinstance(cid, str) or not _CONSULT_ID_RE.fullmatch(cid):
-                return False
-            if "agent_type" in e and not isinstance(e["agent_type"], str):
-                return False
+        if e.get("status") not in CONSULT_STORED_STATUSES:
+            return False
+        cid = e.get("consult_id")
+        if not isinstance(cid, str) or not _CONSULT_ID_RE.fullmatch(cid):
+            return False
+        if "agent_type" in e and not isinstance(e["agent_type"], str):
+            return False
     return True
 
 
@@ -1115,8 +1138,7 @@ def _handle_scope(payload: dict[str, Any], environ: Any) -> int:
         tool, tuid, command = _scope_tool_args(payload)
 
         def deny(reason: str, targets: list[dict[str, Any]]) -> int:
-            deadline = _monotonic() + _env_float(
-                environ, ATTRIB_BUDGET_ENV, ATTRIB_BUDGET_DEFAULT_S)
+            deadline = _monotonic() + _attrib_budget(environ)
             for e in targets:
                 cid = e["consult_id"]
                 try:

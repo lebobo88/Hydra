@@ -639,3 +639,221 @@ def test_tempfile_failure_falls_back_for_all_targets(heads, tmp_path, capsys, mo
     # (unscoped) -- the close must still escalate for both targets.
     assert _close(tmp_path, a).get("status") == "escalated"
     assert _close(tmp_path, b).get("status") == "escalated"
+
+
+# ------------------------- s2a finish: deadline recheck / clamp / full validation -------------------------
+
+def _keys_exact(path: Path) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1, lines
+    assert set(json.loads(lines[0])) == {"tool", "tool_use_id", "ts"}
+
+
+def _prep_consumed(heads, tmp_path, capsys, monkeypatch, left: float) -> tuple:
+    """Bash payload; the temp-dir creation advances the injected clock so that
+    `left` seconds remain of the 20s budget once preparation is done."""
+    cid = _open_bound(tmp_path)
+    clock = [1000.0]
+    monkeypatch.setattr(hook, "_monotonic", lambda: clock[0])
+    real_mkdtemp = hook.tempfile.mkdtemp
+    made: list = []
+
+    def mk(*a, **k):
+        d = real_mkdtemp(*a, **k)
+        made.append(d)
+        clock[0] += 20.0 - left
+        return d
+
+    monkeypatch.setattr(hook.tempfile, "mkdtemp", mk)
+    calls: list = []
+
+    def runner(args, proot, timeout):
+        calls.append(timeout)
+        return {"ok": False, "error": "cli_nonzero_exit"}
+
+    monkeypatch.setattr(hook, "_run_cli", runner)
+    _, out = _scope(capsys, tmp_path, _write_payload(
+        tool_name="Bash", tool_input={"command": "echo hi"}),
+        HYDRA_HOOK_ATTRIB_BUDGET_S="20")
+    return cid, out, calls, made
+
+
+@pytest.mark.parametrize("left", [0.4, 0.5])
+def test_preparation_consumed_deadline_skips_launch(heads, tmp_path, capsys, monkeypatch, left):
+    cid, out, calls, made = _prep_consumed(heads, tmp_path, capsys, monkeypatch, left)
+    assert _decision(out)[0] == "deny"
+    assert calls == []
+    assert len(made) == 1 and not os.path.exists(made[0])
+    _keys_exact(_cd(tmp_path) / cid / "hook_attempts.jsonl")
+
+
+def test_preparation_with_time_left_launches_once_within_remaining(heads, tmp_path, capsys, monkeypatch):
+    cid, out, calls, made = _prep_consumed(heads, tmp_path, capsys, monkeypatch, 0.6)
+    assert _decision(out)[0] == "deny"
+    assert len(calls) == 1 and calls[0] <= 0.6 + 1e-6
+    assert not os.path.exists(made[0])
+
+
+def test_removal_check_prelaunch_recompute(heads, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(hook, "_remaining_before_launch", lambda deadline, fallback: fallback)
+    try:
+        test_preparation_consumed_deadline_skips_launch(
+            heads, tmp_path, capsys, monkeypatch, 0.4)
+        failed = False
+    except AssertionError:
+        failed = True
+    assert failed
+
+
+@pytest.mark.parametrize("val", ["100", "20.5", "20"])
+def test_budget_clamped_to_max(heads, tmp_path, capsys, monkeypatch, val):
+    assert hook._attrib_budget({hook.ATTRIB_BUDGET_ENV: val}) == 20.0
+    _open_bound(tmp_path)
+    calls: list = []
+
+    def runner(args, proot, timeout):
+        calls.append(timeout)
+        return {"ok": True}
+
+    monkeypatch.setattr(hook, "_run_cli", runner)
+    _scope(capsys, tmp_path, _write_payload(), HYDRA_HOOK_ATTRIB_BUDGET_S=val,
+           HYDRA_HOOK_CLI_TIMEOUT_S="500")
+    assert len(calls) == 1 and calls[0] <= 20.0
+
+
+@pytest.mark.parametrize("val", ["abc", "0", "-5", "nan"])
+def test_budget_invalid_falls_back_to_default(val):
+    b = hook._attrib_budget({hook.ATTRIB_BUDGET_ENV: val})
+    assert b == hook.ATTRIB_BUDGET_DEFAULT_S <= 20.0
+
+
+def test_budget_max_below_hooks_json_timeout():
+    cfg = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
+    entries = [h for grp in cfg["hooks"]["PreToolUse"] for h in grp["hooks"]
+               if "scope" in h["command"]]
+    assert len(entries) == 1
+    assert hook.ATTRIB_BUDGET_MAX_S == 20.0 < entries[0]["timeout"]
+
+
+def _invalid_state_deny(tmp_path, capsys, monkeypatch, fn, **payload):
+    cid = _open_bound(tmp_path)
+    calls: list = []
+    _stub(monkeypatch, tmp_path, calls)
+    _mutate_state(tmp_path, lambda st: fn(st, cid))
+    rc, out = _scope(capsys, tmp_path, _write_payload(**payload))
+    assert rc == 0 and out is not None
+    assert _decision(out) == ("deny", "hydra consult scope: consult_state_unreadable")
+    assert calls == []
+
+
+_MISSING = object()
+
+
+@pytest.mark.parametrize("bad", [_MISSING, "expired", "bogus", 123, None])
+@pytest.mark.parametrize("other", [False, True])
+def test_every_record_status_validated(heads, tmp_path, capsys, monkeypatch, bad, other):
+    def fn(st, cid):
+        if other:  # invalid record is NOT the one matching the payload
+            st["entries"]["zzz"] = {"consult_id": "33333333-3333-4333-8333-333333333333", "agent_type": "other:thing",
+                                    "status": "closed"}
+            tgt = st["entries"]["zzz"]
+        else:
+            tgt = st["entries"][cid]
+        if bad is _MISSING:
+            tgt.pop("status", None)
+        else:
+            tgt["status"] = bad
+
+    _invalid_state_deny(tmp_path, capsys, monkeypatch, fn)
+
+
+@pytest.mark.parametrize("kind", ["list", "cid_int", "cid_bad", "closed_type_int"])
+def test_other_schema_violations_deny(heads, tmp_path, capsys, monkeypatch, kind):
+    def fn(st, cid):
+        if kind == "list":
+            st["entries"]["junk"] = []
+        elif kind == "cid_int":
+            st["entries"][cid]["consult_id"] = 7
+        elif kind == "cid_bad":
+            st["entries"][cid]["consult_id"] = "../x"
+        else:
+            st["entries"]["zzz"] = {"consult_id": "33333333-3333-4333-8333-333333333333", "status": "closed",
+                                    "agent_type": 5}
+
+    _invalid_state_deny(tmp_path, capsys, monkeypatch, fn)
+
+
+def test_valid_closed_and_escalated_not_enforced(heads, tmp_path, capsys, monkeypatch):
+    st = {"version": hook.CONSULT_STATE_VERSION, "entries": {
+        "11111111-1111-4111-8111-111111111111": {"consult_id": "11111111-1111-4111-8111-111111111111", "status": "closed", "agent_type": ATYPE},
+        "22222222-2222-4222-8222-222222222222": {"consult_id": "22222222-2222-4222-8222-222222222222", "status": "escalated", "agent_type": ATYPE}}}
+    (_cd(tmp_path)).mkdir(parents=True)
+    _put_state(tmp_path, st)
+    rc, out = _scope(capsys, tmp_path, _write_payload())
+    assert rc == 0 and out is None
+
+
+def test_closed_record_beside_open_other_type_no_overdeny(heads, tmp_path, capsys, monkeypatch):
+    _open_bound(tmp_path)
+    _mutate_state(tmp_path, lambda st: st["entries"].update({
+        "11111111-1111-4111-8111-111111111111": {"consult_id": "11111111-1111-4111-8111-111111111111", "status": "closed", "agent_type": "other:thing"}}))
+    _stub(monkeypatch, tmp_path)
+    rc, out = _scope(capsys, tmp_path, _write_payload(agent_type="other:thing"))
+    assert rc == 0 and out is None
+
+
+def test_no_agent_id_corrupt_state_no_output(tmp_path, capsys):
+    (_cd(tmp_path)).mkdir(parents=True)
+    (_cd(tmp_path) / "state.json").write_text("{not json", encoding="utf-8")
+    env = {"CLAUDE_PROJECT_DIR": str(tmp_path)}
+    capsys.readouterr()
+    rc = hook.main(["hydra_hook.py", "scope"], json.dumps(
+        {"tool_name": "Write", "tool_input": {"file_path": "x"}}), env)
+    assert rc == 0 and capsys.readouterr().out == ""
+
+
+def test_status_parity_with_engine(heads, tmp_path):
+    assert hook.CONSULT_STORED_STATUSES == {"open", "escalated", "closed"}
+    a = _open_bound(tmp_path, "toolu_a")
+    b = _open_extra(tmp_path)
+    c = _open_extra(tmp_path)
+    assert consult.close_consult(tmp_path, b, "ans", cost_usd=0.0)["status"] == "closed"
+    assert consult.record_attempt(tmp_path, c, "Write", None, "tw")["ok"] is True
+    assert _close(tmp_path, c)["status"] == "escalated"
+    ents = _state(tmp_path)["entries"]
+    got = {ents[a]["status"], ents[b]["status"], ents[c]["status"]}
+    assert got == {"open", "closed", "escalated"}
+    assert got <= hook.CONSULT_STORED_STATUSES
+    assert hook._validate_consult_state(ents) is True
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("target", ["mkdtemp", "write"])
+def test_command_file_failure_matrix(heads, tmp_path, capsys, monkeypatch, tool, target):
+    cid = _open_bound(tmp_path)
+    calls: list = []
+    _stub(monkeypatch, tmp_path, calls)
+    real = hook.tempfile.mkdtemp
+    if target == "mkdtemp":
+        def boom(*a, **k):
+            raise OSError("no temp")
+        monkeypatch.setattr(hook.tempfile, "mkdtemp", boom)
+    else:
+        def blocked(*a, **k):  # command.txt is a directory -> write raises OSError
+            d = real(*a, **k)
+            os.mkdir(os.path.join(d, "command.txt"))
+            return d
+        monkeypatch.setattr(hook.tempfile, "mkdtemp", blocked)
+    cmd = "echo " + SENTINEL
+    _, out = _scope(capsys, tmp_path, _write_payload(
+        tool_name=tool, tool_input={"command": cmd}))
+    assert _decision(out)[0] == "deny"
+    assert calls == []
+    path = _cd(tmp_path) / cid / "hook_attempts.jsonl"
+    _keys_exact(path)
+    assert SENTINEL not in path.read_text(encoding="utf-8")
+    # The command-less fallback line is an unscoped built-in to the engine, so
+    # the engine's recorded trigger is second_squad_or_unscoped_tool.
+    r = _close(tmp_path, cid)
+    assert r.get("status") == "escalated", r
+    assert "second_squad_or_unscoped_tool" in json.dumps(r.get("escalation")), r
