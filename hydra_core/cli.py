@@ -9573,14 +9573,28 @@ def build_parser() -> argparse.ArgumentParser:
     cc = cons_sub.add_parser("close", help="Close a consult with the head's answer.")
     cc.add_argument("consult_id")
     cc.add_argument("--answer", required=True, help="Answer text, or @file (UTF-8).")
-    cc.add_argument("--cost-usd", dest="cost_usd", required=True,
+    cc.add_argument("--cost-usd", dest="cost_usd", default=None,
                     type=finite_float_arg("--cost-usd"))
-    cc.add_argument("--tokens-in", dest="tokens_in", type=int, default=0)
+    cc.add_argument("--model", default=None,
+                    help="Price the call from token usage (exclusive with --cost-usd).")
+    cc.add_argument("--cache-write-tokens", dest="cache_write_tokens", type=int, default=0)
+    cc.add_argument("--cache-read-tokens", dest="cache_read_tokens", type=int, default=0)
+    cc.add_argument("--usage-missing", dest="usage_missing", action="store_true",
+                    help="No usage data available; charge 0.0 (exclusive with --cost-usd).")
+    cc.add_argument("--usage-reason", dest="usage_reason", default=None,
+                    help="Safe token recorded with --usage-missing.")
+    cc.add_argument("--tokens-in", dest="tokens_in", type=int, default=0,
+                    help="TOTAL input tokens (input + cache write + cache read).")
     cc.add_argument("--tokens-out", dest="tokens_out", type=int, default=0)
     cc.add_argument("--emitted-envelopes", dest="emitted_envelopes", default=None,
                     help="@file holding a JSON list.")
     cc.add_argument("--tools-used", dest="tools_used", default=None,
                     help="@file holding a JSON list.")
+    ca = cons_sub.add_parser("attempt", help="Record a tool attempt against an open consult.")
+    ca.add_argument("consult_id")
+    ca.add_argument("--tool", required=True)
+    ca.add_argument("--command", default=None, help="Command text, or @file (UTF-8).")
+    ca.add_argument("--tool-use-id", dest="tool_use_id", default=None)
     cons_sub.add_parser("list", help="List consult entries.")
 
     # W3.4 (Hydra#97): curated verbs for control tools without a subcommand.
@@ -9634,7 +9648,15 @@ def _cmd_consult(args) -> int:
                 project, args.consult_id, _consult_at_file(args.answer),
                 args.cost_usd, args.tokens_in, args.tokens_out,
                 _consult_json_list(args.emitted_envelopes, "--emitted-envelopes"),
-                _consult_json_list(args.tools_used, "--tools-used"))
+                _consult_json_list(args.tools_used, "--tools-used"),
+                model=args.model, cache_write_tokens=args.cache_write_tokens,
+                cache_read_tokens=args.cache_read_tokens,
+                usage_missing=args.usage_missing, usage_reason=args.usage_reason)
+        elif args.conscmd == "attempt":
+            result = consult.record_attempt(
+                project, args.consult_id, args.tool,
+                None if args.command is None else _consult_at_file(args.command),
+                args.tool_use_id)
         else:
             result = {"ok": True, "consults": consult.list_consults(project)}
     except TimeoutError:
