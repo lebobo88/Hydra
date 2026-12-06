@@ -20,6 +20,7 @@ import math
 import os
 import time
 import uuid
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -375,6 +376,7 @@ def open_consult(project_root: Path, squad: str, head: str, question: str,
         "question_ref": question_ref,
         "question_sha256": hashlib.sha256(q_bytes).hexdigest(),
         "budget_usd": budget, "cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0,
+        "opened_at": datetime.now(timezone.utc).isoformat(), "attempts": [],
     }
     cdir = consults_dir(project_root)
     cpath = _consult_path(cdir, consult_id)
@@ -427,6 +429,178 @@ def open_consult(project_root: Path, squad: str, head: str, question: str,
         return out
     _converge_trace(cdir, out["entry"], None)
     return result
+
+
+CONSULT_TTL_DEFAULT_S = 1800
+_INELIGIBLE_NAMES = frozenset({"engineer", "plan-author"})
+
+
+def _ttl_s() -> float:
+    try:
+        v = float(os.environ.get("HYDRA_CONSULT_TTL_S", CONSULT_TTL_DEFAULT_S))
+    except ValueError:
+        return float(CONSULT_TTL_DEFAULT_S)
+    return v if math.isfinite(v) and v >= 0 else float(CONSULT_TTL_DEFAULT_S)
+
+
+def _strip_hydra(t: str) -> str:
+    return t[len("hydra:"):] if t.startswith("hydra:") else t
+
+
+def _type_matches(entry_agent_type: str, requested: str) -> bool:
+    if entry_agent_type == requested:
+        return True
+    if _strip_hydra(entry_agent_type) == _strip_hydra(requested):
+        return True
+    return entry_agent_type.split(":")[-1] == requested.split(":")[-1]
+
+
+def _is_ineligible_type(agent_type: str) -> bool:
+    return (_is_engineer_or_judge(agent_type)
+            or agent_type.split(":")[-1] in _INELIGIBLE_NAMES)
+
+
+def _is_bound(entry: dict[str, Any]) -> bool:
+    return bool(entry.get("spawn_id"))
+
+
+def _age_s(entry: dict[str, Any]) -> Optional[float]:
+    """Seconds since opened_at, or None when missing/unparseable."""
+    raw = entry.get("opened_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - dt).total_seconds()
+
+
+def _past_ttl(entry: dict[str, Any]) -> bool:
+    age = _age_s(entry)
+    return age is None or age > _ttl_s()
+
+
+def _is_expired(entry: dict[str, Any]) -> bool:
+    """UNBOUND open entry past its TTL (bound entries never expire)."""
+    return (entry.get("status") == "open" and not _is_bound(entry)
+            and _past_ttl(entry))
+
+
+def _is_stale_bound(entry: dict[str, Any]) -> bool:
+    return (entry.get("status") == "open" and _is_bound(entry)
+            and _past_ttl(entry))
+
+
+def resolve_agent_type(agent_type: str,
+                       packs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Map an agent type to exactly one consultable (squad, head), or a typed refusal."""
+    if _is_ineligible_type(agent_type):
+        return {"ok": False, "error": "ineligible_agent_type", "agent_type": agent_type}
+    if packs is None:
+        packs = _load_packs()
+    stripped = _strip_hydra(agent_type)
+    bare = ":" not in agent_type
+    matches = []
+    for r in head_registry.resolve_all_heads(packs):
+        if r.rule == "unresolved" or r.error:
+            continue
+        if bare:
+            hit = r.agent_name == agent_type
+        else:
+            hit = r.qualified_name in (agent_type, stripped)
+        if hit:
+            matches.append(r)
+    if not matches:
+        return {"ok": False, "error": "not_a_consult_head", "agent_type": agent_type}
+    ok_matches = []
+    for r in matches:
+        pack = packs.get(r.squad)
+        if r.squad == "planning" or getattr(pack, "entrypoint", "stub") == "stub":
+            continue
+        ok_matches.append(r)
+    if not ok_matches:
+        return {"ok": False, "error": "squad_not_consultable", "agent_type": agent_type,
+                "squads": sorted({r.squad for r in matches})}
+    pairs = sorted({(r.squad, r.head) for r in ok_matches})
+    if len(pairs) > 1:
+        squads = sorted({sq for sq, _ in pairs})
+        sq, hd = pairs[0]
+        return {"ok": False, "error": "agent_type_ambiguous", "agent_type": agent_type,
+                "squads": squads, "candidates": [{"squad": a, "head": b} for a, b in pairs],
+                "hint": ("agent type matches several squads; pick one with "
+                         f"`hydra consult open --squad {sq} --head {hd}`")}
+    return {"ok": True, "squad": pairs[0][0], "head": pairs[0][1]}
+
+
+def open_consult_by_agent_type(project_root: Path, agent_type: str, question: str,
+                               spawn_id: Optional[str] = None,
+                               budget_usd: Optional[float] = None) -> dict[str, Any]:
+    if _is_ineligible_type(agent_type):
+        return {"ok": False, "error": "ineligible_agent_type", "agent_type": agent_type}
+    cdir = consults_dir(project_root)
+
+    def decide(state: dict[str, Any]):
+        open_matching = [e for e in state["entries"].values()
+                         if e.get("status") == "open"
+                         and _type_matches(str(e.get("agent_type", "")), agent_type)]
+        for e in open_matching:
+            if _is_stale_bound(e):
+                cid = e["consult_id"]
+                return None, ("stale", {
+                    "ok": False, "error": "stale_bound_consult", "consult_id": cid,
+                    "hint": (f"hydra consult close {cid} --usage-missing "
+                             "--usage-reason abandoned")})
+        adoptable = [e for e in open_matching
+                     if not _is_bound(e) and not _past_ttl(e)]
+        if len(adoptable) > 1:
+            return None, ("ambig", {
+                "ok": False, "error": "adoption_ambiguous", "agent_type": agent_type,
+                "consult_ids": sorted(e["consult_id"] for e in adoptable)})
+        if len(adoptable) == 1:
+            e = dict(adoptable[0])
+            if spawn_id:
+                e["spawn_id"] = spawn_id
+            new = dict(state)
+            new["entries"] = {**state["entries"], e["consult_id"]: e}
+            return (new if spawn_id else None), ("adopt", e)
+        return None, ("none", None)
+
+    kind, payload = _transact(cdir, decide)
+    if kind in ("stale", "ambig"):
+        return payload
+    if kind == "adopt":
+        e = payload
+        cid = e["consult_id"]
+        packs = _load_packs()
+        pack = packs.get(e["squad"])
+        question_text = (_consult_path(cdir, cid) / "question.md").read_text(encoding="utf-8")
+        action, _ = dispatch_seam.prepare_host_action(
+            {"prompt": question_text}, kind="squad", pack=pack)
+        ticket = json.loads(
+            (_consult_path(cdir, cid) / "ticket.json").read_text(encoding="utf-8"))
+        return {"ok": True, "escalate": False, "consult_id": cid,
+                "agent_type": e["agent_type"], "prompt": action["prompt"],
+                "ticket": ticket}
+    res = resolve_agent_type(agent_type)
+    if not res["ok"]:
+        return res
+    out = open_consult(project_root, res["squad"], res["head"], question, budget_usd)
+    if out.get("ok") and spawn_id and out.get("consult_id"):
+        cid = out["consult_id"]
+
+        def bind(state: dict[str, Any]):
+            e = state["entries"].get(cid)
+            if e is None:
+                return None, None
+            new = dict(state)
+            new["entries"] = {**state["entries"], cid: {**e, "spawn_id": spawn_id}}
+            return new, None
+
+        _transact(cdir, bind)
+    return out
 
 
 def _same_squad_violation(squad: str, envs: list[Any]) -> list[tuple[str, str]]:
@@ -567,5 +741,8 @@ def list_consults(project_root: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for cid, entry in state["entries"].items():
         _converge_trace(cdir, entry, state["close_results"].get(cid))
-        out.append(dict(entry))
+        listed = dict(entry)
+        if _is_expired(entry):
+            listed["status"] = "expired"
+        out.append(listed)
     return out

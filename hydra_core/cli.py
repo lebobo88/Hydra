@@ -9561,8 +9561,12 @@ def build_parser() -> argparse.ArgumentParser:
     cons_p = sub.add_parser("consult", help="Consult-tier lifecycle: open / close / list.")
     cons_sub = cons_p.add_subparsers(dest="conscmd", required=True)
     co = cons_sub.add_parser("open", help="Open a consult against a squad head.")
-    co.add_argument("--squad", required=True)
-    co.add_argument("--head", required=True)
+    co_target = co.add_mutually_exclusive_group(required=True)
+    co_target.add_argument("--agent-type", dest="agent_type", default=None,
+                           help="Resolve the head from an agent type (adopts a matching open consult).")
+    co_target.add_argument("--squad", default=None)
+    co.add_argument("--head", default=None)
+    co.add_argument("--spawn-id", dest="spawn_id", default=None)
     co.add_argument("--question", required=True, help="Question text, or @file (UTF-8).")
     co.add_argument("--budget-usd", dest="budget_usd",
                     type=finite_float_arg("--budget-usd"), default=None)
@@ -9611,9 +9615,20 @@ def _cmd_consult(args) -> int:
     project = Path(args.project) if args.project else Path.cwd()
     try:
         if args.conscmd == "open":
-            result = consult.open_consult(
-                project, args.squad, args.head, _consult_at_file(args.question),
-                args.budget_usd)
+            if args.agent_type:
+                if args.squad or args.head:
+                    result = {"ok": False,
+                              "error": "--agent-type excludes --squad/--head"}
+                else:
+                    result = consult.open_consult_by_agent_type(
+                        project, args.agent_type, _consult_at_file(args.question),
+                        args.spawn_id, args.budget_usd)
+            elif not (args.squad and args.head):
+                result = {"ok": False, "error": "--squad and --head are required"}
+            else:
+                result = consult.open_consult(
+                    project, args.squad, args.head, _consult_at_file(args.question),
+                    args.budget_usd)
         elif args.conscmd == "close":
             result = consult.close_consult(
                 project, args.consult_id, _consult_at_file(args.answer),
