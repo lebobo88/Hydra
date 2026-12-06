@@ -15,7 +15,7 @@ trace; the host only spawns the agent.
 
 1. Open: `hydra consult open` (or the `hydra.consult.open` MCP verb) with the
    squad, head and question.
-2. If open returns `escalate: true`, do not spawn any agent. There is no
+2. If open returns escalate: true, do not spawn any agent. There is no
    `agent_type` or `prompt`, and you must not call close. Show the escalation
    to the operator.
 3. If open returns `escalate: false`, spawn the returned `agent_type` with the
