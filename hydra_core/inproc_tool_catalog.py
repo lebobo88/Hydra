@@ -510,6 +510,71 @@ HYDRA_CONTROL_TOOL_SPECS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "hydra.consult.open": {
+        "description": (
+            "Open a consult against a squad head (W4.1). Returns one of two "
+            "shapes, unchanged from the engine. Success: {ok: true, "
+            "escalate: false, consult_id, agent_type, prompt, ticket} -- the "
+            "host may spawn exactly that agent_type with that prompt. "
+            "Escalation: {ok: true, escalate: true, consult_id, escalation} "
+            "-- there is NO agent_type or prompt, so the host must not "
+            "spawn: do not spawn any agent; surface the escalation "
+            "(its `suggested` /hydra:run goal) to the operator instead. "
+            "This tool never spawns an agent and never runs the escalation "
+            "command. Refusals return {ok: false, error}."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "squad": {"type": "string", "description": "Squad slug to consult."},
+                "head": {"type": "string", "description": "Head (lead agent) slug."},
+                "question": {"type": "string", "description": "The question text."},
+                "budget_usd": {"type": "number", "minimum": 0,
+                               "description": "Optional consult budget ceiling in USD."},
+                "project": {"type": "string",
+                            "description": "Project root (defaults to this Hydra checkout)."},
+            },
+            "required": ["squad", "head", "question"],
+        },
+    },
+    "hydra.consult.close": {
+        "description": (
+            "Close a consult with the head's answer and charge its cost "
+            "(W4.1). Idempotent per consult. Returns {ok, consult_id, "
+            "status, answer_ref, cost_usd, escalate, reason, suggested, "
+            "escalation}. When escalate is true the `escalation.command` "
+            "`plan` command is returned for the operator and is NOT "
+            "executed by this tool. Scope: only RBAC-authorized, "
+            "read-only-classified tools may appear in tools_used; any other "
+            "tool, any emitted envelope, or a cost over the threshold "
+            "escalates. Refusals return {ok: false, error}."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "consult_id": {"type": "string"},
+                "answer": {"type": "string"},
+                "cost_usd": {"type": "number", "minimum": 0},
+                "tokens_in": {"type": "integer", "minimum": 0},
+                "tokens_out": {"type": "integer", "minimum": 0},
+                "emitted_envelopes": {"type": "array", "items": {}},
+                "tools_used": {"type": "array", "items": {}},
+                "project": {"type": "string",
+                            "description": "Project root (defaults to this Hydra checkout)."},
+            },
+            "required": ["consult_id", "answer", "cost_usd"],
+        },
+    },
+    "hydra.consult.list": {
+        "description": (
+            "READ-ONLY list of consult entries for the project: "
+            "{ok: true, consults: [entry, ...]}."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string",
+                            "description": "Project root (defaults to this Hydra checkout)."},
+            },
+        },
+    },
 }
 
 # ---------------------------------------------------------------- hydra_memory

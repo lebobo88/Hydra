@@ -202,7 +202,7 @@ In-repo MCP servers under `mcp_servers/`:
 | Server | Purpose |
 |---|---|
 | `hydra_gateway` | The single MCP registration. Proxies to the backends listed in `~/.hydra/backends.json`. |
-| `hydra_control` | Workflow verbs: `hydra.workflow.plan`, `step`, `submit_host_result`, `finalize`, `launch`, `resume`, `submit_envelopes`, `budget`; plus `hydra.squad.list`, `hydra.repo.list`, `hydra.repo.resolve`, `hydra.telemetry.tail`, `hydra.envelope.record`, `hydra.venom.cross_check`, `hydra.cockpit.audit`, `hydra.worktree.sweep_status`, `hydra.control.ping`. |
+| `hydra_control` | Workflow verbs: `hydra.workflow.plan`, `step`, `submit_host_result`, `finalize`, `launch`, `resume`, `submit_envelopes`, `budget`; plus `hydra.squad.list`, `hydra.repo.list`, `hydra.repo.resolve`, `hydra.telemetry.tail`, `hydra.envelope.record`, `hydra.venom.cross_check`, `hydra.cockpit.audit`, `hydra.worktree.sweep_status`, `hydra.consult.open`, `hydra.consult.close`, `hydra.consult.list`, `hydra.control.ping`. |
 | `hydra_memory` | `hydra-mem.*`: episodic read and write, `semantic_search`, `query_eights`, `tag_memory`, workflow listing and status. |
 | `hydra_toolshed` | Search, describe and execute meta-tools over large tool catalogs. |
 | `executive_suite`, `senate`, `marketbliss`, `rlm_creative`, `rlm_gaming`, `xenia` | Thin read-and-persist shims over each squad pack (agents or roster, skills, commands, output read and write). |

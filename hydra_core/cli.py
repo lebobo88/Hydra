@@ -9145,7 +9145,7 @@ def _cmd_eights_hitl_reconcile(args) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="hydra", description="Enterprise Agent Mesh supervisor")
     ap.add_argument("--project", help="Project root (defaults to cwd)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -9557,10 +9557,88 @@ def main(argv: list[str] | None = None) -> int:
     tcall.add_argument("tool")
     tcall.add_argument("json_args", nargs="*", metavar="json-args|-")
 
+    # W4.1 f2: consult-tier lifecycle (hydra_core/consult.py).
+    cons_p = sub.add_parser("consult", help="Consult-tier lifecycle: open / close / list.")
+    cons_sub = cons_p.add_subparsers(dest="conscmd", required=True)
+    co = cons_sub.add_parser("open", help="Open a consult against a squad head.")
+    co.add_argument("--squad", required=True)
+    co.add_argument("--head", required=True)
+    co.add_argument("--question", required=True, help="Question text, or @file (UTF-8).")
+    co.add_argument("--budget-usd", dest="budget_usd",
+                    type=finite_float_arg("--budget-usd"), default=None)
+    cc = cons_sub.add_parser("close", help="Close a consult with the head's answer.")
+    cc.add_argument("consult_id")
+    cc.add_argument("--answer", required=True, help="Answer text, or @file (UTF-8).")
+    cc.add_argument("--cost-usd", dest="cost_usd", required=True,
+                    type=finite_float_arg("--cost-usd"))
+    cc.add_argument("--tokens-in", dest="tokens_in", type=int, default=0)
+    cc.add_argument("--tokens-out", dest="tokens_out", type=int, default=0)
+    cc.add_argument("--emitted-envelopes", dest="emitted_envelopes", default=None,
+                    help="@file holding a JSON list.")
+    cc.add_argument("--tools-used", dest="tools_used", default=None,
+                    help="@file holding a JSON list.")
+    cons_sub.add_parser("list", help="List consult entries.")
+
     # W3.4 (Hydra#97): curated verbs for control tools without a subcommand.
     from . import curated_cli
     curated_cli.register(sub)
+    return ap
 
+
+def _consult_at_file(value: str) -> str:
+    """'@path' reads a UTF-8 file; any other value is literal text."""
+    if value.startswith("@"):
+        return Path(value[1:]).read_text(encoding="utf-8")
+    return value
+
+
+def _consult_json_list(value: str | None, flag: str) -> list | None:
+    if value is None:
+        return None
+    if not value.startswith("@"):
+        raise ValueError(f"{flag} requires an @file holding a JSON list")
+    data = json.loads(Path(value[1:]).read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError(f"{flag} file must hold a JSON list")
+    return data
+
+
+def _cmd_consult(args) -> int:
+    """`hydra consult open|close|list` -- prints the consult.py result verbatim
+    (no keys added/removed). Exit 0 iff ok is True (escalate included)."""
+    from . import consult
+
+    project = Path(args.project) if args.project else Path.cwd()
+    try:
+        if args.conscmd == "open":
+            result = consult.open_consult(
+                project, args.squad, args.head, _consult_at_file(args.question),
+                args.budget_usd)
+        elif args.conscmd == "close":
+            result = consult.close_consult(
+                project, args.consult_id, _consult_at_file(args.answer),
+                args.cost_usd, args.tokens_in, args.tokens_out,
+                _consult_json_list(args.emitted_envelopes, "--emitted-envelopes"),
+                _consult_json_list(args.tools_used, "--tools-used"))
+        else:
+            result = {"ok": True, "consults": consult.list_consults(project)}
+    except TimeoutError:
+        result = {"ok": False, "error": "consult_state_locked"}
+    except Exception as exc:  # noqa: BLE001 - CLI contract: one JSON object, exit 1
+        result = {"ok": False, "error": f"consult_failed: {exc}"}
+    text = _cli_json_dumps(result, indent=2)
+    print(text)
+    if result.get("ok") is True:
+        return 0
+    # Refusals also go to stderr: the MCP transport only keeps stderr on a
+    # non-zero exit, and the handler recovers the refusal from it.
+    print(text, file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    from . import curated_cli
+    ap = build_parser()
     args = ap.parse_args(argv)
 
     if curated_cli.handles(args.cmd):
@@ -9572,6 +9650,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "repo":
         return _cmd_repo(args)
+
+    if args.cmd == "consult":
+        return _cmd_consult(args)
 
     if args.cmd == "operator-key":
         return _cmd_operator_key(args)

@@ -41,6 +41,9 @@ CONTROL_TOOL_TO_CLI: dict[str, Optional[str]] = {
     "hydra.worktree.sweep_status": "sweep-worktrees",
     "hydra.envelope.record": None,
     "hydra.telemetry.tail": None,
+    "hydra.consult.open": "consult open",
+    "hydra.consult.close": "consult close",
+    "hydra.consult.list": "consult list",
 }
 
 # curated verb -> the control tool whose handler it wraps (one per None entry).

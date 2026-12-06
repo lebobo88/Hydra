@@ -86,3 +86,16 @@ def test_launch_and_plan_schemas_declare_risk_and_repo_params() -> None:
         props = overrides[tool_name]["properties"]
         for field in ("risk", "repo", "repos", "repo_subpath"):
             assert field in props, f"{tool_name} toolshed schema missing {field!r}"
+
+
+def test_consult_verbs_have_matching_server_and_toolshed_schemas() -> None:
+    server = _load_hydra_control_server()
+    overrides = SCHEMA_OVERRIDES["hydra_control"]
+    for name in ("hydra.consult.open", "hydra.consult.close", "hydra.consult.list"):
+        assert name in HYDRA_CONTROL_TOOLS, name
+        assert name in server._tool_handlers(), name
+        assert overrides[name] == server._TOOL_SCHEMAS[name]["inputSchema"], name
+    open_props = overrides["hydra.consult.open"]["properties"]
+    assert {"squad", "head", "question", "budget_usd"} <= set(open_props)
+    close = overrides["hydra.consult.close"]
+    assert set(close["required"]) == {"consult_id", "answer", "cost_usd"}

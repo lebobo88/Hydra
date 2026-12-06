@@ -61,6 +61,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -1696,7 +1697,97 @@ def _tool_handlers() -> dict[str, Any]:
             logger.exception("workflow_budget failed")
             return {"ok": False, "error": f"budget_failed: {e}"}
 
+    def _consult_cli(args: dict[str, Any], cli_tail: list[str],
+                     files: dict[str, Any]) -> dict[str, Any]:
+        """Run `hydra consult ...` via `_run_cli_json`. Free-text and JSON-list
+        values travel as '@file' temp files (never as raw '@'-prefixed argv, so
+        a caller cannot make the CLI read an arbitrary path). Never spawns an
+        agent and never runs an escalation command: the CLI result is returned
+        unchanged."""
+        import tempfile  # noqa: PLC0415 - only the consult verbs need it
+        from hydra_core.strict_json import dumps_strict  # noqa: PLC0415
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="hydra-consult-") as td:
+                argv: list[str] = []
+                project = args.get("project")
+                if project:
+                    argv += ["--project", str(project)]
+                argv += ["consult", *cli_tail]
+                for i, (flag, value) in enumerate(files.items()):
+                    if value is None:
+                        continue
+                    path = Path(td) / f"arg{i}"
+                    text = (value if isinstance(value, str)
+                            else dumps_strict(value, label="consult_arg"))
+                    path.write_text(text, encoding="utf-8")
+                    argv += [flag, f"@{path}"]
+                result = _run_cli_json(argv, timeout_s=60, err_label="consult")
+            if (isinstance(result, dict) and result.get("error") == "consult_failed"
+                    and isinstance(result.get("detail"), str)):
+                # Non-zero exit = refusal; the CLI printed the refusal JSON to
+                # stderr, which _run_cli_json relays as `detail`.
+                try:
+                    inner = json.loads(result["detail"])
+                except ValueError:
+                    inner = None
+                if isinstance(inner, dict) and inner.get("ok") is False:
+                    return inner
+            if not isinstance(result, dict):
+                return {"ok": False, "error": "consult command returned non-object"}
+            return result
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("consult verb failed")
+            return {"ok": False, "error": f"consult_failed: {exc}"}
+
+    def consult_open(args: dict[str, Any]) -> dict[str, Any]:
+        for k in ("squad", "head", "question"):
+            if not isinstance(args.get(k), str) or not args.get(k):
+                return {"ok": False, "error": f"missing required argument {k!r}"}
+        tail = ["open", "--squad", args["squad"], "--head", args["head"]]
+        if args.get("budget_usd") is not None:
+            tail += ["--budget-usd", str(args["budget_usd"])]
+        return _consult_cli(args, tail, {"--question": args["question"]})
+
+    def consult_close(args: dict[str, Any]) -> dict[str, Any]:
+        cid, answer = args.get("consult_id"), args.get("answer")
+        if not isinstance(cid, str) or not cid:
+            return {"ok": False, "error": "missing required argument 'consult_id'"}
+        if not isinstance(answer, str):
+            return {"ok": False, "error": "missing required argument 'answer'"}
+        cost = args.get("cost_usd")
+        if cost is None or isinstance(cost, bool) or not isinstance(cost, (int, float)):
+            return {"ok": False, "error": "missing or invalid argument 'cost_usd'"}
+        try:
+            cost_f = float(cost)
+        except (OverflowError, ValueError):
+            cost_f = float("nan")
+        if not math.isfinite(cost_f):
+            return {"ok": False, "error": "missing or invalid argument 'cost_usd'"}
+        for k in ("tokens_in", "tokens_out"):
+            v = args.get(k)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+                return {"ok": False, "error": f"invalid argument {k!r}"}
+        for k in ("emitted_envelopes", "tools_used"):
+            if args.get(k) is not None and not isinstance(args[k], list):
+                return {"ok": False, "error": f"{k} must be a list"}
+        tail = ["close", cid, "--cost-usd", repr(cost_f)]
+        for k, flag in (("tokens_in", "--tokens-in"), ("tokens_out", "--tokens-out")):
+            if args.get(k) is not None:
+                tail += [flag, str(args[k])]
+        return _consult_cli(args, tail, {
+            "--answer": answer,
+            "--emitted-envelopes": args.get("emitted_envelopes"),
+            "--tools-used": args.get("tools_used"),
+        })
+
+    def consult_list(args: dict[str, Any]) -> dict[str, Any]:
+        return _consult_cli(args, ["list"], {})
+
     return {
+        "hydra.consult.open": consult_open,
+        "hydra.consult.close": consult_close,
+        "hydra.consult.list": consult_list,
         "hydra.control.ping": ping,
         "hydra.workflow.launch": workflow_launch,
         "hydra.workflow.plan": workflow_plan,
