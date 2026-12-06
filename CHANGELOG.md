@@ -10,6 +10,8 @@ public-API boundary.
 
 ### Added
 
+- W4.1 (Hydra#99): governed consult tier for single-head, read-only questions. `hydra consult open|close|list` and the `hydra.consult.*` MCP verbs (`hydra_core/consult.py`, `hydra_core/consult_scope.py`) keep one lock-guarded state file (`.hydra/consults/state.json`), charge each consult exactly once under `consult-charge:<consult_id>`, trace every event once, and escalate to a normal workflow (a non-executed `plan` command plus a suggested `/hydra:run` goal) on a write, spend over `HYDRA_CONSULT_MAX_USD`, second squad, emitted envelope, venom-class tool, or engineer/judge agent. Registers the `CONSULT_NOTE` envelope type (15 registered types). Adds `plugins/hydra/skills/consult/SKILL.md`. Hooks and automatic escalation launch are out of scope (W4.2, #100).
+
 - W3.5 (Hydra#98): attended engineering verbs route through the gateway loopback broker via the new `BrokerDispatcher` (`hydra_core/broker_dispatcher.py`) when a broker is advertised, so `step`/`submit`/`finalize` share one pooled pp_harness session. `absent` falls back to stdio per call and logs `dispatch.broker_fallback`; `auth_failed` and `indeterminate` raise `BrokerDispatchError` with no fallback or retry. `HYDRA_ATTENDED_BROKER=0` forces stdio. Adds a `live_daemon` test, `tests/test_broker_dispatcher_live.py`.
 
 ### Fixed

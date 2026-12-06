@@ -29,7 +29,7 @@ with task-specific runbooks or restate Hydra runtime implementation details.
 
 ## MANDATORY WORKFLOW ROUTING — READ EVERY TURN
 
-ALL productive work MUST flow through Hydra. Hydra is the sole orchestration entry point.
+ALL productive work MUST flow through Hydra. A single-head, read-only question may use a governed consult (`hydra consult open|close`): read-only scope, charged once, traced; it escalates to a workflow on any write, spend over threshold, second squad, emitted envelope, venom-class tool, or engineer/judge agent. Hydra is the sole orchestration entry point.
 Do NOT invoke /pp:run, /pp:team, or any pair-programmer command directly.
 Hydra dispatches to pair-programmer via the engineering squad internally.
 
@@ -37,6 +37,7 @@ Hydra dispatches to pair-programmer via the engineering squad internally.
 
 | Request type | Command |
 |---|---|
+| Quick read-only question to one head | `hydra consult` |
 | Any code change, engineering, bug fix, refactor | `/hydra:run "goal"` |
 | Strategy, budgets, M&A, risk, executive decisions | `/hydra:run "goal"` |
 | Creative work (video, brand, copy, design) | `/hydra:run "goal"` |
