@@ -22,6 +22,7 @@ default_tier_by_envelope:
   HITL_REQUEST: cross_vendor
   DECISION_RECORD: same_vendor
   HANDOFF: same_vendor
+  CONSULT_NOTE: same_vendor
 
 escalation_keywords:
   - capital_allocation

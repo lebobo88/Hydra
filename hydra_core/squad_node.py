@@ -1471,6 +1471,7 @@ def _pp_gate_type(kind: str, gate_type: str | None = None) -> str:
 # ``_gate_type_for_envelope`` below can resolve a real gate_type end-to-end
 # (envelope -> kind -> pp gate_type) instead of always falling through to the
 # code_style default.
+# CONSULT_NOTE is deliberately absent: a consult note is never judged as a work product.
 _ENVELOPE_TYPE_TO_KIND = {
     "PRD": "spec",
     "ARCH_RFC": "design",
@@ -4513,6 +4514,7 @@ def _resolve_skill_shim(slug: str) -> dict[str, str] | None:
 # Envelope types a claude-skill orchestrator (e.g. rlm-gaming) may emit for
 # delegation to a sibling squad. The supervisor routes these onward
 # (DEV_TASK/PRD -> engineering; CREATIVE_BRIEF/SHOT_LIST/ASSET_JOB -> garland).
+# CONSULT_NOTE is deliberately absent: consult notes are written by the consult store, not emitted for delegation.
 _DELEGATION_EMIT_TYPES: frozenset[str] = frozenset({
     "PRD", "DEV_TASK", "ARCH_RFC",
     "CREATIVE_BRIEF", "SHOT_LIST", "ASSET_JOB", "HANDOFF",

@@ -43,7 +43,9 @@ PREVIOUS_MEMORY_TOOLS = [
     "hydra-mem.list_workflow", "hydra-mem.semantic_search",
     "hydra-mem.query_eights", "hydra-mem.tag_memory",
 ]
-NEW_CONTROL_TOOLS = ["hydra.workflow.budget", "hydra.worktree.sweep_status"]
+NEW_CONTROL_TOOLS = ["hydra.workflow.budget", "hydra.worktree.sweep_status",
+                     "hydra.consult.open", "hydra.consult.close",
+                     "hydra.consult.list"]
 NEW_MEMORY_TOOLS = [
     "hydra-mem.ping", "hydra-mem.workflows_list", "hydra-mem.workflow_status",
     "hydra-mem.squad_list", "hydra-mem.hitl_pending",
@@ -97,7 +99,7 @@ def test_hydra_control_server_schemas_equal_catalog() -> None:
     server = _load_server("hc_schema_under_test",
                           "mcp_servers", "hydra_control", "server.py")
     names = sorted(server._tool_handlers().keys())
-    assert len(names) == 17
+    assert len(names) == 20
     assert server._TOOL_SCHEMAS == HYDRA_CONTROL_TOOL_SPECS
     overrides = SCHEMA_OVERRIDES["hydra_control"]
     bad = [n for n in names
@@ -153,7 +155,7 @@ def test_new_tools_surface_through_gateway() -> None:
         [("hydra_control", n, HYDRA_CONTROL_TOOL_SPECS) for n in NEW_CONTROL_TOOLS]
         + [("hydra_memory", n, HYDRA_MEMORY_TOOL_SPECS) for n in NEW_MEMORY_TOOLS]
     )
-    assert len(expected) == 7
+    assert len(expected) == 10
     for server, tool, specs in expected:
         name = f"{server}__{tool}"
         assert name in by_name, (

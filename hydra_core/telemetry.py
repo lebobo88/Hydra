@@ -68,6 +68,45 @@ def emit(
     )
 
 
+def _trace_has_event(path: Path, event_id: str) -> bool:
+    """Seam: True when any existing JSON line at ``path`` carries ``event_id``."""
+    try:
+        with Path(path).open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("event_id") == event_id:
+                    return True
+    except FileNotFoundError:
+        return False
+    return False
+
+
+def append_trace_line_once(path: Path, event_id: str, record: dict[str, Any]) -> bool:
+    """Append one JSON line carrying ``event_id`` unless it is already present.
+
+    Creates parent dirs, flushes and fsyncs. Returns True if appended, False if
+    skipped. NOT locked: callers needing cross-thread/process atomicity must
+    wrap it in ``hydra_core.consult._with_lock``.
+    """
+    from .strict_json import dumps_tool_response_safe
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _trace_has_event(path, event_id):
+        return False
+    line = dumps_tool_response_safe({**record, "event_id": event_id}, label="trace_record")
+    with path.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    return True
+
+
 @contextmanager
 def span(
     project_root: Path,

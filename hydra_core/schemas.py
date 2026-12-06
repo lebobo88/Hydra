@@ -355,6 +355,51 @@ class Handoff(HydraEnvelope):
     expires_at: Optional[datetime] = None
 
 
+class ConsultNote(HydraEnvelope):
+    """Read-only consult ledger note (W4.1). Carries handles, never the raw question.
+
+    `consult_id` doubles as the envelope's workflow_id. Persist with
+    ``model_dump(mode="json", exclude_none=True)``.
+    """
+    type: Literal["CONSULT_NOTE"] = "CONSULT_NOTE"
+    consult_id: UUID
+    squad: str
+    head: str
+    agent_type: str  # plugin-scoped agent name
+    status: Literal["open", "closed", "escalated"]
+    question_sha256: str
+    question_ref: Optional[MemoryRef] = None
+    answer_ref: Optional[MemoryRef] = None
+    cost_usd: float = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    escalation_trigger: Optional[Literal[
+        "engineer_or_judge_agent", "write_attempt", "venom_tool",
+        "second_squad_or_unscoped_tool", "emitted_envelopes",
+        "spend_over_threshold",
+    ]] = None
+    escalation_reason: Optional[str] = None
+    ticket_id: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _shape_per_status(self) -> "ConsultNote":
+        esc = (self.escalation_trigger, self.escalation_reason)
+        if self.status == "open":
+            if self.answer_ref is not None or any(e is not None for e in esc):
+                raise ValueError(
+                    "open CONSULT_NOTE must not carry answer_ref or escalation fields")
+        elif self.status == "closed":
+            if self.answer_ref is None:
+                raise ValueError("closed CONSULT_NOTE requires answer_ref")
+            if any(e is not None for e in esc):
+                raise ValueError("closed CONSULT_NOTE must not carry escalation fields")
+        else:  # escalated
+            if self.escalation_trigger is None or self.escalation_reason is None:
+                raise ValueError(
+                    "escalated CONSULT_NOTE requires escalation_trigger and escalation_reason")
+        return self
+
+
 # ---------- planning ----------
 
 def _heads_empty(value: list[str]) -> bool:
@@ -411,6 +456,10 @@ class PlanStep(BaseModel):
         # constructed. Do NOT snapshot the registry into a frozenset here —
         # "JUDGE_VERDICT" is registered lazily via `_register_judge_verdict`
         # after package init, and a snapshot taken now would miss it.
+        if v == "CONSULT_NOTE":
+            raise ValueError(
+                "CONSULT_NOTE is a read-only consult ledger note, not a plannable step type"
+            )
         if v not in SCHEMA_REGISTRY:
             raise ValueError(
                 f"Unknown envelope_type: {v!r}. Known: {list(SCHEMA_REGISTRY)}"
@@ -624,6 +673,7 @@ AnyEnvelope = (
     | HITLRequest | DecisionRecord | Handoff
     | Plan
     | SupportTicket | PortableContext | VocReport
+    | ConsultNote
 )
 
 
@@ -642,6 +692,7 @@ SCHEMA_REGISTRY: dict[str, type[HydraEnvelope]] = {
     "SUPPORT_TICKET": SupportTicket,
     "PORTABLE_CONTEXT": PortableContext,
     "VOC_REPORT": VocReport,
+    "CONSULT_NOTE": ConsultNote,
 }
 
 # M7: COCKPIT_WRITE is an internal audit event type (not a cross-squad pydantic

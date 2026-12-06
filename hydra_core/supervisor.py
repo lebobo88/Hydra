@@ -140,6 +140,7 @@ def _truncate_plan_critique(critique_md: Any) -> Optional[str]:
 # returns before it ever reaches `_resolve_forward_target`, so an entry here
 # would never be read. Do not add one "for completeness" -- an unread map
 # entry is exactly the kind of fiction this feature exists to close.
+# CONSULT_NOTE is deliberately absent: it is a read-only consult ledger note, never forwarded to a squad.
 _FORWARD_TARGET_BY_TYPE: dict[str, str] = {
     "DEV_TASK": "engineering",
     "PRD": "engineering",
