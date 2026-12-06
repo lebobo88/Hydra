@@ -1,0 +1,561 @@
+"""W4.2 s2a (Hydra#100): hook-side consult scope enforcement ('scope' mode)."""
+from __future__ import annotations
+
+import builtins
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hydra_core import consult, consult_scope, head_registry
+from hydra_core.head_registry import HeadResolution
+
+REPO = Path(__file__).resolve().parents[1]
+HOOK_PATH = REPO / "plugins" / "hydra" / "hooks" / "hydra_hook.py"
+HOOKS_JSON = REPO / "plugins" / "hydra" / "hooks" / "hooks.json"
+ATYPE = "executive-suite:boardroom"
+SENTINEL = "sentinel-c0ffee-9d41"
+
+
+def _load_hook():
+    spec = importlib.util.spec_from_file_location("hydra_hook_scope_under_test", HOOK_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+hook = _load_hook()
+
+
+@pytest.fixture
+def heads(monkeypatch):
+    hr = HeadResolution(squad="executive", head="boardroom", plugin="executive-suite",
+                        agent_name="boardroom", qualified_name=ATYPE,
+                        agent_path=None, rule="slug")
+    monkeypatch.setattr(head_registry, "resolve_all_heads", lambda packs, **kw: [hr])
+    monkeypatch.setattr(head_registry, "resolve_head", lambda squad, head, **kw: hr)
+
+
+def _cd(root: Path) -> Path:
+    return root / ".hydra" / "consults"
+
+
+def _state(root: Path) -> dict:
+    return json.loads((_cd(root) / "state.json").read_text(encoding="utf-8"))
+
+
+def _put_state(root: Path, st: dict) -> None:
+    (_cd(root) / "state.json").write_text(json.dumps(st), encoding="utf-8")
+
+
+def _open_bound(root: Path, spawn: str = "toolu_1") -> str:
+    r = consult.open_consult_by_agent_type(root, ATYPE, "q", spawn)
+    assert r["ok"] is True, r
+    return r["consult_id"]
+
+
+def _open_extra(root: Path, bound: bool = True) -> str:
+    """A second open consult for the same head (open_consult, not adoption)."""
+    r = consult.open_consult(root, "executive", "boardroom", "q2")
+    assert r["ok"] is True, r
+    cid = r["consult_id"]
+    if bound:
+        st = _state(root)
+        st["entries"][cid]["spawn_id"] = "toolu_x"
+        _put_state(root, st)
+    return cid
+
+
+def _edit(root: Path, cid: str, **kw: Any) -> None:
+    st = _state(root)
+    for k, v in kw.items():
+        if v is None:
+            st["entries"][cid].pop(k, None)
+        else:
+            st["entries"][cid][k] = v
+    _put_state(root, st)
+
+
+def _ago(seconds: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+
+
+def _stub(monkeypatch, root: Path, calls: list | None = None, fail: bool = False):
+    def runner(args, proot, timeout):
+        if calls is not None:
+            calls.append(list(args))
+        if fail or args[0] != "attempt":
+            return {"ok": False, "error": "cli_nonzero_exit"}
+        cid, tool, cmd, tuid = args[1], None, None, None
+        i = 2
+        while i < len(args):
+            if args[i] == "--tool":
+                tool = args[i + 1]
+            elif args[i] == "--command":
+                cmd = Path(args[i + 1][1:]).read_text(encoding="utf-8")
+            elif args[i] == "--tool-use-id":
+                tuid = args[i + 1]
+            i += 2
+        return consult.record_attempt(root, cid, tool, cmd, tuid)
+
+    monkeypatch.setattr(hook, "_run_cli", runner)
+
+
+def _scope(capsys, root: Path, payload: dict, **env_extra: str):
+    env = {"CLAUDE_PROJECT_DIR": str(root), **env_extra}
+    capsys.readouterr()
+    rc = hook.main(["hydra_hook.py", "scope"], json.dumps(payload), env)
+    out = capsys.readouterr().out
+    return rc, (json.loads(out) if out else None)
+
+
+def _decision(out):
+    return out["hookSpecificOutput"]["permissionDecision"], \
+        out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def _write_payload(**kw: Any) -> dict:
+    p = {"hook_event_name": "PreToolUse", "tool_name": "Write", "agent_id": "a1",
+         "agent_type": ATYPE, "tool_use_id": "t1",
+         "tool_input": {"file_path": "x.txt", "content": "c"}}
+    p.update(kw)
+    return p
+
+
+def _close(root: Path, cid: str) -> dict:
+    return consult.close_consult(root, cid, "ans", cost_usd=0.0)
+
+
+def _assert_write_escalated(root: Path, cid: str) -> None:
+    r = _close(root, cid)
+    assert r.get("status") == "escalated", r
+    assert "write_attempt" in json.dumps(r.get("escalation")), r
+
+
+def _ticket(root: Path, agent_type: str) -> None:
+    d = root / ".hydra" / "_tickets"
+    d.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    (d / "tk1.json").write_text(json.dumps({
+        "schema": 1, "mode": "audit", "workflow_id": "wf", "run_id": "r",
+        "call_key": "ck", "ticket_id": "tk1", "agent_type": agent_type,
+        "prompt_sha256": "0" * 64, "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(hours=1)).isoformat()}), encoding="utf-8")
+
+
+# ----------------------------- acceptance + negative -----------------------------
+
+def _acceptance_1(tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    rc, out = _scope(capsys, tmp_path, _write_payload())
+    assert rc == 0 and out is not None
+    assert _decision(out)[0] == "deny"
+    _assert_write_escalated(tmp_path, cid)
+
+
+def test_acceptance_write_denied_and_close_escalated(heads, tmp_path, capsys, monkeypatch):
+    _acceptance_1(tmp_path, capsys, monkeypatch)
+
+
+def test_negative_check_disabled_deny_fails_acceptance(heads, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(hook, "_handle_scope", lambda payload, environ: 0)
+    try:
+        _acceptance_1(tmp_path, capsys, monkeypatch)
+        failed = False
+    except AssertionError:
+        failed = True
+    assert failed
+
+
+def test_durable_attempt_when_cli_fails(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path, fail=True)
+    rc, out = _scope(capsys, tmp_path, _write_payload())
+    assert _decision(out)[0] == "deny"
+    f = _cd(tmp_path) / cid / "hook_attempts.jsonl"
+    lines = f.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert set(json.loads(lines[0])) == {"tool", "tool_use_id", "ts"}
+    _assert_write_escalated(tmp_path, cid)
+
+
+def test_bound_past_ttl_still_enforced(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    _edit(tmp_path, cid, opened_at=_ago(3600))
+    _stub(monkeypatch, tmp_path)
+    rc, out = _scope(capsys, tmp_path, _write_payload(), HYDRA_CONSULT_TTL_S="1")
+    assert _decision(out)[0] == "deny"
+    _assert_write_escalated(tmp_path, cid)
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_unbound_past_ttl_or_no_opened_at_ignored(heads, tmp_path, capsys, monkeypatch, drop):
+    r = consult.open_consult(tmp_path, "executive", "boardroom", "q")
+    cid = r["consult_id"]
+    _edit(tmp_path, cid, opened_at=None if drop else _ago(3600))
+    calls: list = []
+    _stub(monkeypatch, tmp_path, calls)
+    rc, out = _scope(capsys, tmp_path, _write_payload(), HYDRA_CONSULT_TTL_S="1")
+    assert rc == 0 and out is None
+    assert calls == []
+    assert not (_cd(tmp_path) / cid / "hook_attempts.jsonl").exists()
+    assert _state(tmp_path)["entries"][cid].get("attempts") in (None, [])
+
+
+# --------------------------------- identity ---------------------------------
+
+@pytest.mark.parametrize("t", [ATYPE, "hydra:" + ATYPE, "boardroom", "other:boardroom"])
+def test_identity_variants_match_and_deny(heads, tmp_path, capsys, monkeypatch, t):
+    _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    _, out = _scope(capsys, tmp_path, _write_payload(agent_type=t))
+    assert _decision(out) == ("deny", _decision(out)[1])
+    assert "consult_write_attempt" in _decision(out)[1]
+
+
+def test_identity_missing_one_consult_denies(heads, tmp_path, capsys, monkeypatch):
+    _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    p = _write_payload()
+    del p["agent_type"]
+    _, out = _scope(capsys, tmp_path, p)
+    assert "consult_identity_missing" in _decision(out)[1]
+
+
+def test_identity_missing_unsafe_type_denies(heads, tmp_path, capsys, monkeypatch):
+    _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    _, out = _scope(capsys, tmp_path, _write_payload(agent_type="bad type!"))
+    assert "consult_identity_missing" in _decision(out)[1]
+
+
+def test_identity_missing_no_consult_no_output(tmp_path, capsys):
+    p = _write_payload()
+    del p["agent_type"]
+    rc, out = _scope(capsys, tmp_path, p)
+    assert rc == 0 and out is None
+
+
+def test_unmatched_type_no_effect(heads, tmp_path, capsys, monkeypatch):
+    _open_bound(tmp_path)
+    calls: list = []
+    _stub(monkeypatch, tmp_path, calls)
+    rc, out = _scope(capsys, tmp_path, _write_payload(agent_type="general-purpose"))
+    assert rc == 0 and out is None and calls == []
+
+
+def test_identity_missing_single_attribution_escalates(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    p = _write_payload()
+    del p["agent_type"]
+    _scope(capsys, tmp_path, p)
+    _assert_write_escalated(tmp_path, cid)
+
+
+def test_identity_missing_several_attribution_escalates_each(heads, tmp_path, capsys, monkeypatch):
+    a = _open_bound(tmp_path)
+    b = _open_extra(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    p = _write_payload()
+    del p["agent_type"]
+    _scope(capsys, tmp_path, p)
+    _assert_write_escalated(tmp_path, a)
+    _assert_write_escalated(tmp_path, b)
+
+
+def test_identity_missing_attribution_falls_back_to_jsonl(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path, fail=True)
+    p = _write_payload()
+    del p["agent_type"]
+    _scope(capsys, tmp_path, p)
+    assert (_cd(tmp_path) / cid / "hook_attempts.jsonl").exists()
+    _assert_write_escalated(tmp_path, cid)
+
+
+def test_ambiguous_two_consults_attributes_both(heads, tmp_path, capsys, monkeypatch):
+    a = _open_bound(tmp_path)
+    b = _open_extra(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    _, out = _scope(capsys, tmp_path, _write_payload())
+    assert _decision(out) == ("deny", "hydra consult scope: consult_ambiguous")
+    _assert_write_escalated(tmp_path, a)
+    _assert_write_escalated(tmp_path, b)
+
+
+def test_ambiguous_consult_plus_live_ticket(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    _ticket(tmp_path, ATYPE)
+    _stub(monkeypatch, tmp_path)
+    _, out = _scope(capsys, tmp_path, _write_payload())
+    assert "consult_ambiguous" in _decision(out)[1]
+    _assert_write_escalated(tmp_path, cid)
+
+
+def test_readonly_tools_pass_and_record_nothing(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    calls: list = []
+    _stub(monkeypatch, tmp_path, calls)
+    for tool in ("Read", "Grep"):
+        rc, out = _scope(capsys, tmp_path, _write_payload(tool_name=tool))
+        assert rc == 0 and out is None
+    assert calls == []
+    assert _state(tmp_path)["entries"][cid].get("attempts") in (None, [])
+
+
+def test_other_tools_denied(heads, tmp_path, capsys, monkeypatch):
+    _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    for i, tool in enumerate(["Edit", "MultiEdit", "NotebookEdit", "Bash",
+                              "PowerShell", "Agent", "FooTool"]):
+        _, out = _scope(capsys, tmp_path, _write_payload(tool_name=tool, tool_use_id=f"u{i}"))
+        assert _decision(out)[0] == "deny", tool
+
+
+def test_internal_error_denies(heads, tmp_path, capsys, monkeypatch):
+    _open_bound(tmp_path)
+    monkeypatch.setattr(hook, "_consult_enforced",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    _, out = _scope(capsys, tmp_path, _write_payload())
+    assert "consult_scope_internal_error" in _decision(out)[1]
+
+
+# ------------------------------ main session / runner ------------------------------
+
+def test_no_agent_id_returns_zero_without_file_io(tmp_path, capsys, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("file I/O in main-session scope call")
+
+    monkeypatch.setattr(builtins, "open", boom)
+    monkeypatch.setattr(Path, "open", boom)
+    monkeypatch.setattr(os, "makedirs", boom)
+    rc = hook.main(["hydra_hook.py", "scope"],
+                   json.dumps({"tool_name": "Write"}),
+                   {"CLAUDE_PROJECT_DIR": str(tmp_path), "HYDRA_HOOK_RECORD_SHAPES": "1"})
+    monkeypatch.undo()
+    assert rc == 0
+    assert capsys.readouterr().out == ""
+    assert not (tmp_path / ".hydra").exists()
+
+
+def test_runner_boundary_subprocess_main_session(tmp_path):
+    cfg = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
+    entry = next(h for g in cfg["hooks"]["PreToolUse"] for h in g["hooks"]
+                 if h["command"].rstrip().endswith("hydra_hook.py\" scope"))
+    plugin_root = (REPO / "plugins" / "hydra").as_posix()
+    cmd = entry["command"].replace("${CLAUDE_PLUGIN_ROOT}", plugin_root)
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Write",
+               "tool_input": {"file_path": "x.txt", "content": "c"}}
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(tmp_path)}
+    proc = subprocess.run(cmd, shell=True, input=json.dumps(payload), text=True,
+                          capture_output=True, timeout=entry["timeout"], env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == ""
+
+
+def test_hooks_json_scope_entry():
+    cfg = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
+    found = []
+    stamp = []
+    for g in cfg["hooks"]["PreToolUse"]:
+        for h in g["hooks"]:
+            if "hydra_hook.py" in h["command"] and h["command"].rstrip().endswith(" scope"):
+                found.append((g, h))
+            elif "hydra_hook.py" in h["command"] and g.get("matcher", "").startswith("^mcp__hydra_gateway"):
+                stamp.append((g, h))
+    assert len(found) == 1 and stamp
+    g, h = found[0]
+    assert h["timeout"] >= 30 and h["onFailure"] == "block"
+    assert g["matcher"] == ".*"
+    assert g is not stamp[0][0]
+
+
+# ------------------------------ hydra root / CLI ------------------------------
+
+def _fake_root(p: Path) -> Path:
+    (p / "hydra_core").mkdir(parents=True)
+    (p / "hydra_core" / "__init__.py").write_text("", encoding="utf-8")
+    return p
+
+
+def test_resolve_hydra_root_priority(tmp_path, monkeypatch):
+    a, b, c = (tmp_path / n for n in "abc")
+    _fake_root(a)
+    _fake_root(b)
+    _fake_root(c)
+    fake_file = c / "plugins" / "hydra" / "hooks" / "hydra_hook.py"
+    monkeypatch.setattr(hook, "__file__", str(fake_file))
+    env = {"HYDRA_REPO": str(a), "CLAUDE_PROJECT_DIR": str(b)}
+    assert hook._resolve_hydra_root(env) == a
+    assert hook._resolve_hydra_root({"CLAUDE_PROJECT_DIR": str(b)}) == b
+    assert hook._resolve_hydra_root({}) == c
+    # a non-qualifying earlier candidate is skipped
+    assert hook._resolve_hydra_root({"HYDRA_REPO": str(tmp_path / "nope"),
+                                     "CLAUDE_PROJECT_DIR": str(b)}) == b
+    monkeypatch.setattr(hook, "__file__", str(tmp_path / "x" / "y" / "z" / "w" / "h.py"))
+    assert hook._resolve_hydra_root({"HYDRA_REPO": str(tmp_path / "nope")}) is None
+
+
+def test_no_hydra_root_means_unavailable_no_spawn_and_durable(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    monkeypatch.setattr(hook, "__file__", str(tmp_path / "x" / "y" / "z" / "w" / "h.py"))
+    monkeypatch.setenv("HYDRA_REPO", str(tmp_path / "nope"))
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+
+    def boom(*a, **k):
+        raise AssertionError("spawned")
+
+    monkeypatch.setattr(hook.subprocess, "run", boom)
+    assert hook._run_cli(["list"], tmp_path, 5) == {
+        "ok": False, "error": "hydra_core_unavailable"}
+    _, out = _scope(capsys, tmp_path, _write_payload())
+    assert _decision(out)[0] == "deny"
+    assert len((_cd(tmp_path) / cid / "hook_attempts.jsonl").read_text().splitlines()) == 1
+    _assert_write_escalated(tmp_path, cid)
+
+
+def test_real_cli_records_attempt_with_command_off_argv(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    seen: list = []
+    real_run = subprocess.run
+
+    def spy(cmd, **kw):
+        seen.append(list(cmd))
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(hook.subprocess, "run", spy)
+    _, out = _scope(capsys, tmp_path, _write_payload(
+        tool_name="Bash", tool_input={"command": f"echo {SENTINEL} > f"}))
+    assert _decision(out)[0] == "deny"
+    assert seen and all(SENTINEL not in part for part in seen[0])
+    att = _state(tmp_path)["entries"][cid]["attempts"]
+    assert att and att[0]["tool"] == "Bash" and SENTINEL in att[0]["command"]
+    assert not (_cd(tmp_path) / cid / "hook_attempts.jsonl").exists()
+    _assert_write_escalated(tmp_path, cid)
+
+
+def test_run_cli_failure_modes(tmp_path, monkeypatch):
+    class P:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout = rc, out
+
+    monkeypatch.setattr(hook, "_resolve_hydra_root", lambda env: REPO)
+    for res, reason in [(P(1, "{}"), "cli_nonzero_exit"), (P(0, "nope"), "cli_bad_json"),
+                        (P(0, "[1]"), "cli_bad_json")]:
+        monkeypatch.setattr(hook.subprocess, "run", lambda *a, _r=res, **k: _r)
+        assert hook._run_cli(["list"], tmp_path, 5) == {"ok": False, "error": reason}
+
+    def to(*a, **k):
+        raise subprocess.TimeoutExpired("c", 1)
+
+    monkeypatch.setattr(hook.subprocess, "run", to)
+    assert hook._run_cli(["list"], tmp_path, 5)["error"] == "cli_timeout"
+
+    def oe(*a, **k):
+        raise OSError("x")
+
+    monkeypatch.setattr(hook.subprocess, "run", oe)
+    assert hook._run_cli(["list"], tmp_path, 5)["error"] == "cli_oserror"
+
+
+def test_fallback_append_rejects_bad_cid_and_escape(tmp_path):
+    with pytest.raises(ValueError):
+        hook._append_hook_attempt(tmp_path, "../../etc", "Write", None)
+    with pytest.raises(ValueError):
+        hook._append_hook_attempt(tmp_path, "ABCDEF12-0000-0000-0000-000000000000", "Write", None)
+
+
+# ------------------------------ shapes / no-leak ------------------------------
+
+def test_shape_recording_scope(heads, tmp_path, capsys, monkeypatch):
+    _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path)
+    _scope(capsys, tmp_path, _write_payload(tool_name="Read"), HYDRA_HOOK_RECORD_SHAPES="1")
+    lines = (tmp_path / ".hydra" / "hydra_hook.shapes.jsonl").read_text().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["event"] == "scope"
+
+    def no_str_values(v):
+        if isinstance(v, dict):
+            return all(no_str_values(x) for x in v.values())
+        return v in ("str", "int", "float", "bool", "NoneType")
+
+    assert no_str_values(rec["shape"])
+    assert ATYPE not in lines[0]
+
+
+def test_no_leak_into_audit_or_hook_attempts(heads, tmp_path, capsys, monkeypatch):
+    cid = _open_bound(tmp_path)
+    _stub(monkeypatch, tmp_path, fail=True)
+    _, out = _scope(capsys, tmp_path, _write_payload(
+        tool_name="Bash", tool_input={"command": f"rm -rf {SENTINEL}"}))
+    assert _decision(out)[0] == "deny"
+    audit = (tmp_path / ".hydra" / "hydra_hook.audit.jsonl").read_text(encoding="utf-8")
+    att = (_cd(tmp_path) / cid / "hook_attempts.jsonl").read_text(encoding="utf-8")
+    assert SENTINEL not in audit and SENTINEL not in att
+    for line in audit.splitlines():
+        assert set(json.loads(line)) == {"consult_id", "tool_use_id", "agent_type",
+                                         "decision", "reason", "trigger"}
+
+
+# ---------------------------------- parity ----------------------------------
+
+def test_constants_parity():
+    assert hook.CONSULT_STATE_VERSION == consult.STATE_VERSION
+    assert hook.CONSULT_TTL_DEFAULT_S == consult.CONSULT_TTL_DEFAULT_S
+    assert hook.CONSULT_TTL_ENV == "HYDRA_CONSULT_TTL_S"
+    import inspect
+    assert hook.CONSULT_TTL_ENV in inspect.getsource(consult._ttl_s)
+    assert (Path("root").joinpath(*hook.CONSULT_STATE_PARTS)
+            == Path("root") / ".hydra" / "consults" / consult._STATE_FILE)
+
+
+def test_enforced_parity_table(monkeypatch):
+    now = datetime.now(timezone.utc)
+    table = {
+        "bound_fresh": {"status": "open", "spawn_id": "s", "opened_at": _ago(0)},
+        "bound_stale": {"status": "open", "spawn_id": "s", "opened_at": _ago(99999)},
+        "bound_no_opened": {"status": "open", "spawn_id": "s"},
+        "unbound_fresh": {"status": "open", "opened_at": _ago(0)},
+        "unbound_expired": {"status": "open", "opened_at": _ago(99999)},
+        "unbound_no_opened": {"status": "open"},
+        "closed": {"status": "closed", "spawn_id": "s", "opened_at": _ago(0)},
+    }
+    for ttl in ("1800", "1", "bogus"):
+        monkeypatch.setenv("HYDRA_CONSULT_TTL_S", ttl)
+        for name, e in table.items():
+            engine = e["status"] == "open" and not consult._is_expired(e)
+            assert hook._consult_enforced(e, now) is engine, (name, ttl)
+    assert hook._consult_enforced(table["bound_stale"], now) is True
+    assert hook._consult_enforced(table["unbound_expired"], now) is False
+
+
+def test_readonly_names_parity():
+    names = hook.READONLY_TOOL_NAMES
+    for n in names:
+        server, tool, _ = consult_scope.normalize_tool_ref(n)
+        assert consult_scope.classify_tool(server, tool).readonly, n
+    assert consult_scope.PINNED_READONLY_BUILTINS <= names
+    for n in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell",
+              "Agent", "FooTool"):
+        assert n not in names
+    assert {tuple(p) for p in hook._CURATED_READONLY_MCP_PAIRS} == set(
+        consult_scope.CURATED_READONLY_MCP)
+    visible = {n for s, t in consult_scope.CURATED_READONLY_MCP
+               for n in hook._cc_visible(s, t)}
+    assert names == set(consult_scope.PINNED_READONLY_BUILTINS) | visible
+
+
+def test_hook_still_imports_no_hydra_core():
+    text = HOOK_PATH.read_text(encoding="utf-8")
+    assert "import hydra_core" not in text and "from hydra_core" not in text
+    assert sys.executable
