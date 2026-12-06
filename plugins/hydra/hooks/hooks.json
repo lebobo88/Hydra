@@ -91,7 +91,8 @@
           {
             "type": "command",
             "command": "python \"${CLAUDE_PLUGIN_ROOT}/hooks/hydra_hook.py\" pre",
-            "timeout": 10
+            "timeout": 30,
+            "onFailure": "block"
           }
         ]
       },
@@ -170,7 +171,7 @@
           {
             "type": "command",
             "command": "python \"${CLAUDE_PLUGIN_ROOT}/hooks/hydra_hook.py\" post",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       },

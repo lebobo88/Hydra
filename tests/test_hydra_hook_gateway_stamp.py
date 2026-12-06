@@ -58,7 +58,8 @@ class Result(NamedTuple):
     def updated(self) -> dict[str, Any] | None:
         if self.out is None:
             return None
-        return self.out["hookSpecificOutput"]["updatedInput"]
+        # W4.2 s2b: an Agent-spawn deny carries no updatedInput.
+        return self.out["hookSpecificOutput"].get("updatedInput")
 
     @property
     def stamp(self) -> dict[str, Any] | None:
@@ -220,8 +221,10 @@ def test_stamps_only_gateway_tools(tmp_path, capsys):
         assert res.rc == 0
         assert res.stamp is None, p["tool_name"]
         assert gi.STAMP_FIELD not in res.raw_out
-    # Agent path unchanged: a ticketless governed spawn produces no stdout.
-    assert run(capsys, agent_payload, env).raw_out == ""
+    # W4.2 s2b: a ticketless governed spawn is now an explicit consult deny (never a stamp).
+    agent_res = run(capsys, agent_payload, env)
+    assert agent_res.out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert agent_res.stamp is None
 
 
 @pytest.mark.parametrize("source", ["project", "plugin", "", None])
@@ -421,7 +424,8 @@ def test_output_never_grants_permission(tmp_path, capsys):
     for name in FIXTURE_NAMES:
         for extra in ({}, {gi.STAMP_FIELD: forged}):
             res = run(capsys, with_input(fixture(name), **extra), env)
-            assert "permissionDecision" not in res.raw_out
+            if fixture(name).get("tool_name") != "Agent":  # W4.2 s2b: Agent pre may deny
+                assert "permissionDecision" not in res.raw_out
             if res.out is not None:
                 seen += 1
                 assert res.out["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
@@ -493,6 +497,8 @@ def test_hooks_json_gateway_entry_fail_closed():
         for g in groups:
             if g is group:
                 continue
+            if g.get("matcher") == "Agent" and event == "PreToolUse":
+                continue  # W4.2 s2b (Hydra#100): the Agent consult-open pre hook is fail-closed
             assert "onFailure" not in g, (event, g.get("matcher"))
             for other in g["hooks"]:
                 if "hydra_gate_shell.py" in other["command"]:
