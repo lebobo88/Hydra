@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import shlex
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -233,6 +234,22 @@ def test_stale_bound(heads, tmp_path, monkeypatch):
     assert r["consult_id"] == cid
     assert "--usage-missing --usage-reason abandoned" in r["hint"]
     assert len(_state(tmp_path)["entries"]) == 1
+
+
+def test_stale_bound_hint_is_a_runnable_command(heads, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HYDRA_CONSULT_TTL_S", "1")
+    a = consult.open_consult(tmp_path, "executive", "boardroom", "q")
+    cid = a["consult_id"]
+    consult.open_consult_by_agent_type(tmp_path, "boardroom", "q", "toolu_B")
+    _backdate(tmp_path, cid)
+    r = consult.open_consult_by_agent_type(tmp_path, "boardroom", "q", "toolu_C")
+    argv = shlex.split(r["hint"])
+    assert argv[:3] == ["hydra", "consult", "close"]
+    args = cli.build_parser().parse_args(argv[1:])
+    assert args.consult_id == cid and args.answer
+    rc, closed = _cli(tmp_path, capsys, *argv[2:])
+    assert rc == 0, closed
+    assert _state(tmp_path)["entries"][cid]["status"] == "closed"
 
 
 def test_open_consult_stores_opened_at_attempts(heads, tmp_path):
