@@ -1,8 +1,0 @@
-#!/bin/sh
-# Refusing stand-in for agy, first on the test suite's PATH (Hydra#246).
-vg="refused to start vendor CLI 'agy' through the PATH stand-in (cwd='$PWD') under the test suite; give the test a fake, or mark it live_daemon"
-if [ -n "$HYDRA_TEST_VENDOR_LOG" ]; then
-    printf 'stand-in\t%s\n' "$vg" >>"$HYDRA_TEST_VENDOR_LOG"
-fi
-printf 'vendor guard: %s\n' "$vg" >&2
-exit 97

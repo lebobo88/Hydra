@@ -17,6 +17,15 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 def _install_guard():
     if os.environ.get("HYDRA_TEST_NO_DAEMONS") != "1":
         return
+    # A child whose environment lost the log's name still finds it: the plugin
+    # puts a directory holding it on PYTHONPATH.
+    for entry in sys.path:
+        try:
+            with open(os.path.join(entry, "vendor-guard-log"), encoding="utf-8") as fh:
+                os.environ.setdefault("HYDRA_TEST_VENDOR_LOG", fh.read())
+            break
+        except OSError:
+            pass
     name = "hydra_core.vendor_guard"
     try:
         path = os.path.join(_HERE, os.pardir, os.pardir, "hydra_core", "vendor_guard.py")

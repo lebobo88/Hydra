@@ -20,17 +20,22 @@ A shell's command line is read too (``bash -lc``, ``cmd /k``, ``pwsh -co``, a
 positional ``powershell`` command), including a program behind ``VAR=value``,
 ``call``, ``start``, ``exec``, ``env`` or ``&``. Matching is by program name.
 
-**Stand-ins on PATH.** ``tests/_vendor_guard_bin`` holds refusing ``claude``,
-``codex`` and ``agy`` scripts, first on the suite's ``PATH``, so they do not
-depend on how a child is launched. On Windows ``tests/_vendor_guard_plugin.py``
-also builds ``.exe`` ones for each session, with the launcher inside pip, since
-a bare name handed to ``CreateProcess`` finds nothing else; and it drops the
-``PATH`` directories holding the real ones. If the launchers cannot be built the
-run warns, and such a start is refused by that removal but not recorded.
+**Stand-ins on PATH.** ``tests/_vendor_guard_plugin.py`` writes refusing
+``claude``, ``codex`` and ``agy`` stand-ins for each session and puts them first
+on the suite's ``PATH``, so they do not depend on how a child is launched: shell
+scripts, and on Windows ``.cmd`` files and ``.exe`` launchers built with the one
+inside pip (a bare name handed to ``CreateProcess`` finds nothing else). A
+session that cannot build the ``.exe`` ones does not start. On Windows it also
+drops the ``PATH`` directories holding a real CLI, and refuses to start if a
+real ``.exe`` or ``.com`` would still win: in a directory it has to keep, or in
+one ``CreateProcess`` searches before ``PATH``. The stand-ins stay after the
+session, so a process that outlives it is still refused; a later session removes
+them once they are a day old.
 
-Both layers report through the file named by ``HYDRA_TEST_VENDOR_LOG``, which
-the pytest plugin sets to a new path for each session. A process without a
-usable log writes the attempt to stderr and still refuses.
+Both layers report to the session's log. A stand-in has the path written into
+it. This hook gets it from ``HYDRA_TEST_VENDOR_LOG``, which a Python child
+started under the suite can also recover through its ``PYTHONPATH``. A process
+without a usable log writes the attempt to stderr and still refuses.
 
 Once installed the hook stays armed for the life of the process, so a test that
 deletes the variable to exercise a gateway path keeps the protection. The only
@@ -41,16 +46,18 @@ Out of scope:
 
 * An absolute path to a real CLI, started by a process this hook cannot see
   (``-I``, ``-S``, ``-E``, a replaced ``PYTHONPATH``, anything not Python).
-* A child given a replaced ``PATH``.
-* A login shell (``bash -l``) whose profile puts a real CLI's directory back on
-  ``PATH``, run by a process this hook cannot see: it reaches the real CLI. No
-  test starts one.
-* Windows: ``CreateProcess`` also searches the caller's own directory, its cwd
-  and the system directories before ``PATH``; a real CLI there is found.
-* Recording for a child whose environment lacks ``HYDRA_TEST_VENDOR_LOG``.
-* Reporting an attempt made by a process that outlives pytest. It is refused,
-  but once the session's ``.exe`` stand-ins are removed a bare ``CreateProcess``
-  start finds nothing and leaves no message.
+* A replaced ``PATH``, including a login shell (``bash -l``) whose profile puts
+  a real CLI's directory back on it. No test starts a login shell.
+* A caller whose cwd, or own directory, itself holds a real CLI: Windows looks
+  there before ``PATH``. The interpreter's, the needed tools' and the checkout's
+  directories are checked at startup.
+* Reporting an attempt made by a process that outlives pytest. It is still
+  refused and written to its session's log, but nothing reads that log, and
+  after a day a later session removes it and the stand-ins.
+
+This hook alone, in a child that lost both ``HYDRA_TEST_VENDOR_LOG`` and the
+``PYTHONPATH`` it is recovered from, refuses and says so on stderr only. The
+stand-ins do not depend on either.
 """
 from __future__ import annotations
 
