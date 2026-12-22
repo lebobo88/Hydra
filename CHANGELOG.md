@@ -8,6 +8,10 @@ public-API boundary.
 
 ## [Unreleased]
 
+### Changed - Claude pricing and default models
+
+- Hydra#240: the Claude rows in `hydra_core/pricing.py` now carry Anthropic's published rates (vendor pricing page, checked 2026-12-22), and `claude-opus-5-6`, `claude-opus-5-5`, `claude-sonnet-5-6` and `claude-sonnet-5-5` are added. Estimated costs change: for example `claude-opus-5` drops from $15/$75 to $5/$25 per Mtok and `claude-fable-5-1` rises from $3/$15 to $10/$50. `get_rate` prices an id ending in `[1m]` as its base id when there is no exact match. The default headless generation model is now `claude-opus-5-6` and the same-vendor judge model is `claude-sonnet-5-6`; `HYDRA_CLAUDE_MODEL` and an explicit `model` argument still win.
+
 ### Added
 
 - W4.2 (Hydra#100): consult hooks. The Agent hook (`plugins/hydra/hooks/hydra_hook.py`) now opens a consult automatically for an unticketed eligible head spawn (adopting a single unbound, unexpired manual consult of the same type first) and closes it at PostToolUse with priced cost (`cost_source` `priced`, `usage_unpriced`, `usage_unavailable`). New CLI surface (verb and flag names, not complete commands): `--agent-type` and `--spawn-id` on `consult open`; the `consult attempt` verb; `--model`, `--cache-write-tokens`, `--cache-read-tokens`, `--usage-missing` and `--usage-reason` on `consult close`. Denies unticketed engineer/judge/plan-author, `missing_tool_use_id`, escalation, CLI failure, ambiguity (`agent_type_ambiguous`, `adoption_ambiguous`, `consult_ambiguous`), `consult_identity_missing`, `stale_bound_consult` and any non-read-only tool inside a consult agent; a malformed state file denies every tool in every subagent; attempts are recorded via `consult attempt`, with `hook_attempts.jsonl` as the fallback when that call fails or the attribution deadline is reached; `HYDRA_CONSULT_TTL_S` (default 1800s) expires only unbound consults. Automatic escalation launch remains out of scope.
