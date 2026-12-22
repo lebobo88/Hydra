@@ -321,12 +321,11 @@ def later_fakes(tmp_path, monkeypatch) -> Path:
         fake.chmod(0o755)
         if os.name == "nt":
             (bindir / f"{name}.cmd").write_bytes(f'@echo {name}>>"{log}"\r\n'.encode())
-    # Nothing but the stand-ins and these fakes may answer to the names.
-    for entry in os.environ["PATH"].split(os.pathsep):
-        if Path(entry) != BIN:
-            assert not [n for n in CLIS for s in ("", ".exe", ".cmd")
-                        if os.path.isfile(os.path.join(entry, n + s))], entry
-    monkeypatch.setenv("PATH", f"{os.environ['PATH']}{os.pathsep}{bindir}")
+    # Directly behind the stand-ins, so that they also shadow any real CLI that
+    # is still on PATH (POSIX keeps those directories).
+    entries = os.environ["PATH"].split(os.pathsep)
+    entries.insert(1 if Path(entries[0]) == BIN else 0, str(bindir))
+    monkeypatch.setenv("PATH", os.pathsep.join(entries))
     return log
 
 
