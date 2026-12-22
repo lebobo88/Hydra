@@ -29,8 +29,8 @@ def test_sums_and_prices_known_model_turns(tmp_path: Path) -> None:
     assert summary.turns == 2
     assert summary.tokens_in == 1_000_000
     assert summary.tokens_out == 1_000_000
-    # Sonnet: $3/Mtok in + $15/Mtok out => $18.0 total across both turns.
-    assert summary.cost_usd == pytest.approx(18.0)
+    # Sonnet 5: $2/Mtok in + $10/Mtok out => $12.0 total across both turns.
+    assert summary.cost_usd == pytest.approx(12.0)
     assert summary.fully_priced is True
 
 
@@ -92,4 +92,4 @@ def test_non_integer_token_values_do_not_raise(tmp_path: Path) -> None:
     assert summary.turns == 2
     assert summary.tokens_in == 1_000_000
     assert summary.tokens_out == 500_000
-    assert summary.cost_usd == pytest.approx((3.0 * 1.0) + (15.0 * 0.5))
+    assert summary.cost_usd == pytest.approx((2.0 * 1.0) + (10.0 * 0.5))
