@@ -1,0 +1,40 @@
+"""Arm the vendor CLI guard in the suite's Python children (Hydra#246).
+
+``tests/_vendor_guard_plugin.py`` puts this directory first on ``PYTHONPATH``,
+so it also runs in a child that never imports ``hydra_core``. It loads
+``hydra_core/vendor_guard.py`` by path, without the rest of the package, and
+registers it under its normal name so a later ``import hydra_core`` reuses the
+same instance. It then runs whatever ``sitecustomize`` it shadows.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _install_guard():
+    if os.environ.get("HYDRA_TEST_NO_DAEMONS") != "1":
+        return
+    name = "hydra_core.vendor_guard"
+    try:
+        path = os.path.join(_HERE, os.pardir, os.pardir, "hydra_core", "vendor_guard.py")
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.install()
+        sys.modules[name] = module
+    except Exception as exc:  # never break the child
+        sys.stderr.write(f"vendor guard: NOT installed in this process: {exc!r}\n")
+
+
+def _chain():
+    others = [p for p in sys.path if os.path.abspath(p or os.curdir) != _HERE]
+    spec = importlib.machinery.PathFinder.find_spec("sitecustomize", others)
+    if spec and spec.loader:
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+
+_install_guard()
+_chain()
