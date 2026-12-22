@@ -188,14 +188,16 @@ def _unexpected_modules(module: str, allowed: set[str]) -> list[str]:
 
 def test_toolshed_import_adds_only_expected_modules() -> None:
     allowed = {"hydra_core", "hydra_core.toolshed",
-               "hydra_core.inproc_tool_catalog", "hydra_core.eights"}
+               "hydra_core.inproc_tool_catalog", "hydra_core.eights",
+               "hydra_core.vendor_guard"}
     unexpected = _unexpected_modules("hydra_core.toolshed", allowed)
     assert not unexpected, (
         f"importing hydra_core.toolshed loaded unexpected modules: {unexpected}")
 
 
 def test_eights_package_import_adds_only_stdlib() -> None:
-    allowed = {"hydra_core", "hydra_core.eights"}
+    # vendor_guard: loaded by hydra_core/__init__ (Hydra#246), stdlib only.
+    allowed = {"hydra_core", "hydra_core.eights", "hydra_core.vendor_guard"}
     unexpected = _unexpected_modules("hydra_core.eights", allowed)
     assert not unexpected, (
         f"importing hydra_core.eights loaded unexpected modules: {unexpected}")

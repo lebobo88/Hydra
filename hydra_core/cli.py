@@ -9364,7 +9364,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="MODEL_ID",
         help=(
-            "Model id to use instead of the original (e.g. 'claude-opus-5-6')."
+            "Model id to use instead of the original (e.g. 'claude-opus-5-6'). "
             "Must match [A-Za-z0-9][A-Za-z0-9\\-_./:]{{0,127}}."
         ),
     )
