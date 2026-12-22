@@ -507,7 +507,7 @@ def test_usage_captured(tmp_path):
         },
         "totalDurationMs": 5678.5,
         "totalToolUseCount": 3,
-        "resolvedModel": "claude-opus-5-5[1m]",
+        "resolvedModel": "claude-opus-5-6[1m]",
         "agentId": "a1b2c3",
     }
     res = _run_hook("post", _post_payload("engineer", tool_response), root)
@@ -524,7 +524,7 @@ def test_usage_captured(tmp_path):
     assert line["cache_read_input_tokens"] == 40
     assert line["total_duration_ms"] == 5678.5
     assert line["total_tool_use_count"] == 3
-    assert line["resolved_model"] == "claude-opus-5-5[1m]"
+    assert line["resolved_model"] == "claude-opus-5-6[1m]"
     assert line["status"] == "completed"
     assert line["agent_id"] == "a1b2c3"
     assert "usage" not in line
