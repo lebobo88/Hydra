@@ -21,6 +21,10 @@ from hydra_core.proc import popen_detached, run_text
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "tests" / "_vendor_guard_site"
 BIN = ROOT / "tests" / "_vendor_guard_bin"
+# Where a PATH lookup lands: the built .exe stand-ins, else the scripts.
+FIRST = Path(plugin._EXE_BIN or BIN)
+needs_exe = pytest.mark.skipif(os.name == "nt" and not plugin._EXE_BIN,
+                               reason="no .exe stand-ins could be built")
 CLIS = ("claude", "codex", "agy")
 # Windows CreateProcess only appends ".exe" itself, so a batch fake needs its
 # extension spelled out. The guard matches on the stem either way.
@@ -233,19 +237,27 @@ def test_shim_load_failure_is_reported_and_child_still_runs(tmp_path):
     assert "vendor guard: NOT installed" in recorded
 
 
-def _nested_pytest(tmp_path: Path, test_code: str, conftest: str = ""):
+def _nested_pytest(tmp_path: Path, test_code: str, conftest: str = "",
+                   before: str = ""):
+    """Run one test file under the guard; ``before`` is a plugin loaded first."""
     nested = tmp_path / "nested"
-    nested.mkdir()
+    nested.mkdir(parents=True)
+    plugins = ["-p", "_vendor_guard_plugin", "-p", "no:cacheprovider"]
+    if before:
+        (nested / "_before.py").write_text(before, encoding="utf-8")
+        plugins = ["-p", "_before", *plugins]
     (nested / "pytest.ini").write_text(
         "[pytest]\nmarkers =\n    live_daemon: opt out\n", encoding="utf-8")
     (nested / "conftest.py").write_text(conftest, encoding="utf-8")
     (nested / "test_nested.py").write_text(test_code, encoding="utf-8")
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
-        [env["PYTHONPATH"], str(ROOT), str(ROOT / "tests")])
+        [env["PYTHONPATH"], str(ROOT), str(ROOT / "tests"), str(nested)])
+    # So that a run failed on purpose leaves nothing behind.
+    env["HYDRA_TEST_VENDOR_ROOT"] = str(nested / "vg")
     return run_text(
-        [sys.executable, "-m", "pytest", "-p", "_vendor_guard_plugin",
-         "-p", "no:cacheprovider", "-q", "-s", "--basetemp", str(nested / "bt"),
+        [sys.executable, "-m", "pytest", *plugins,
+         "-q", "-s", "--basetemp", str(nested / "bt"),
          "test_nested.py"],
         cwd=str(nested), env=env, capture_output=True, timeout=120,
     )
@@ -321,10 +333,20 @@ def later_fakes(tmp_path, monkeypatch) -> Path:
         fake.chmod(0o755)
         if os.name == "nt":
             (bindir / f"{name}.cmd").write_bytes(f'@echo {name}>>"{log}"\r\n'.encode())
+    if plugin._EXE_BIN:
+        # The .exe fakes are built the way the .exe stand-ins are.
+        plugin.build_launchers(bindir, (
+            "def main():\n"
+            f"    with open({str(log)!r}, 'a') as fh:\n".replace("%", "%%")
+            + "        fh.write('%(module)s\\n')\n\n"
+            "main()\n"))
     # Directly behind the stand-ins, so that they also shadow any real CLI that
     # is still on PATH (POSIX keeps those directories).
     entries = os.environ["PATH"].split(os.pathsep)
-    entries.insert(1 if Path(entries[0]) == BIN else 0, str(bindir))
+    at = 0
+    while at < len(entries) and Path(entries[at]) in (FIRST, BIN):
+        at += 1
+    entries.insert(at, str(bindir))
     monkeypatch.setenv("PATH", os.pathsep.join(entries))
     return log
 
@@ -357,7 +379,7 @@ def _bash() -> str:
 
 @pytest.mark.parametrize("name", CLIS)
 def test_the_three_clis_resolve_to_the_stand_ins(name):
-    assert Path(shutil.which(name)).parent == BIN
+    assert Path(shutil.which(name)).parent == FIRST
 
 
 @pytest.mark.parametrize("name", CLIS)
@@ -367,6 +389,17 @@ def test_each_stand_in_refuses_and_records(later_fakes, name):
         f"sys.exit(subprocess.run([shutil.which('{name}'), '--version']).returncode)"))
 
 
+@pytest.mark.parametrize("name", CLIS)
+def test_script_stand_ins_refuse_and_record(later_fakes, name):
+    """The committed scripts, which the .exe ones shadow on Windows."""
+    argvs = [[str(BIN / name)]]
+    if os.name == "nt":
+        argvs = [[str(BIN / f"{name}.cmd")], [_bash(), str(BIN / name)]]
+    for argv in argvs:
+        _refused(later_fakes, _unguarded(f"import subprocess; subprocess.run({argv!r})"))
+
+
+@needs_exe
 @pytest.mark.parametrize("mode", ["-I", "-S", "-E", "PYTHONPATH"])
 def test_unguarded_python_child_meets_the_stand_in(later_fakes, tmp_path, mode):
     code = (
@@ -374,27 +407,25 @@ def test_unguarded_python_child_meets_the_stand_in(later_fakes, tmp_path, mode):
         "assert 'hydra_core.vendor_guard' not in sys.modules\n"
         "subprocess.run('claude --version', shell=True)\n"
         "subprocess.run([shutil.which('claude'), '--version'])\n"
+        # The shape production uses: on Windows only a .exe answers it.
+        "subprocess.run(['claude', '--version'])\n"
     )
-    count = 2
-    if os.name != "nt":
-        code += "subprocess.run(['claude', '--version'])\n"
-        count = 3
     if mode == "PYTHONPATH":
-        _refused(later_fakes, [sys.executable, "-c", code], count=count,
+        _refused(later_fakes, [sys.executable, "-c", code], count=3,
                  env=dict(os.environ, PYTHONPATH=str(tmp_path)))
     else:
-        _refused(later_fakes, _unguarded(code, mode), count=count)
+        _refused(later_fakes, _unguarded(code, mode), count=3)
 
 
-@pytest.mark.skipif(os.name != "nt", reason="CreateProcess is Windows only")
-def test_bare_name_create_process_finds_nothing(later_fakes):
-    """The recorded limit: refused, but a ``.cmd`` stand-in cannot log it."""
+def test_spawnv_does_not_search_path(later_fakes, tmp_path):
+    """A bare name starts nothing, so there is nothing to record."""
     res = run_text(_unguarded(
-        "import subprocess\n"
-        "try: subprocess.run(['claude', '--version'])\n"
+        "import os\n"
+        "try: print(os.spawnv(os.P_WAIT, 'claude', ['claude', '--version']))\n"
         "except FileNotFoundError: print('not found')\n"),
-        capture_output=True, timeout=60)
-    assert res.stdout.strip() == "not found", res.stdout + res.stderr
+        cwd=str(tmp_path), capture_output=True, timeout=60)
+    # POSIX reports the failed exec as status 127.
+    assert res.stdout.strip() in ("not found", "127"), res.stdout + res.stderr
     assert not later_fakes.exists()
     assert vendor_guard.drain() == []
 
@@ -444,7 +475,7 @@ def test_os_exec_and_spawn_meet_the_stand_in(later_fakes, call):
     "{shell: true, stdio: 'inherit'})",
     pytest.param(
         "require('child_process').spawnSync('claude', ['--version'], {stdio: 'inherit'})",
-        marks=pytest.mark.skipif(os.name == "nt", reason="node looks for .exe only")),
+        marks=needs_exe),
 ], ids=["execSync", "spawn-shell", "spawn"])
 def test_node_child_process_meets_the_stand_in(later_fakes, js):
     node = shutil.which("node")
@@ -487,6 +518,51 @@ def test_suite_path_refuses_to_run_beside_an_unremovable_executable(tmp_path):
         plugin.suite_path(shared, windows=True)
 
 
+def test_exe_stand_ins_make_that_refusal_unnecessary(tmp_path):
+    shared = _dir_with(tmp_path, "shared", "claude.exe", "git.exe")
+    built = _dir_with(tmp_path, "built", *(f"{n}.exe" for n in CLIS))
+    assert plugin.suite_path(shared, windows=True, exe_dir=built).split(os.pathsep) == [
+        built, str(BIN), shared]
+
+
+@pytest.mark.skipif(os.name != "nt", reason=".exe stand-ins are Windows only")
+def test_without_the_launcher_builder_the_run_warns_and_falls_back(tmp_path):
+    attempt = ("subprocess.run([sys.executable, '-I', '-c', CODE], "
+               "capture_output=True, text=True, timeout=60)")
+    bare = ("try: subprocess.run(['claude', '--version'])\n"
+            "except FileNotFoundError: print('not found')")
+    shell = "subprocess.run('claude --version', shell=True)"
+    res = _nested_pytest(tmp_path, (
+        "import os, subprocess, sys\n"
+        "from hydra_core import vendor_guard\n\n"
+        "def test_fallback():\n"
+        "    first = os.environ['PATH'].split(os.pathsep)[0]\n"
+        "    assert os.path.basename(first) == '_vendor_guard_bin'\n"
+        f"    res = {attempt.replace('CODE', repr('import subprocess' + chr(10) + bare))}\n"
+        "    assert res.stdout.strip() == 'not found', res.stdout + res.stderr\n"
+        "    assert vendor_guard.drain() == []\n"
+        f"    {attempt.replace('CODE', repr('import subprocess; ' + shell))}\n"
+        "    assert 'stand-in' in vendor_guard.drain()[0]\n"
+    ), before="import sys\nsys.modules['pip._vendor.distlib.scripts'] = None\n")
+    assert res.returncode == 0 and "1 passed" in res.stdout, res.stdout + res.stderr
+    assert res.stdout.count("WARNING vendor guard: no .exe stand-ins") == 1, res.stdout
+
+
+def test_the_session_directory_stays_only_after_an_attempt(tmp_path):
+    clean = _nested_pytest(tmp_path / "clean", "def test_ok():\n    pass\n")
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert list((tmp_path / "clean" / "nested" / "vg").iterdir()) == []
+    leaked = _nested_pytest(tmp_path / "leaked", (
+        "import contextlib\n"
+        "from hydra_core.proc import run_text\n\n"
+        "def test_swallowed():\n"
+        "    with contextlib.suppress(Exception):\n"
+        f"        run_text(['claude{EXT}'])\n"))
+    assert leaked.returncode == 1, leaked.stdout + leaked.stderr
+    (kept,) = (tmp_path / "leaked" / "nested" / "vg").iterdir()
+    assert "refused to start vendor CLI" in (kept / "attempts.log").read_text()
+
+
 def test_only_live_daemon_gets_the_original_path(tmp_path, monkeypatch):
     marker = _dir_with(tmp_path, "marker")
     given = os.pathsep.join([marker, os.environ["PATH"].split(os.pathsep, 1)[1]])
@@ -494,11 +570,12 @@ def test_only_live_daemon_gets_the_original_path(tmp_path, monkeypatch):
     monkeypatch.setenv("GIVEN_PATH", given)
     res = _nested_pytest(tmp_path, (
         "import os, pytest\n\n"
-        "def _first():\n"
-        "    return os.path.basename(os.environ['PATH'].split(os.pathsep)[0])\n\n"
-        "def test_before():\n    assert _first() == '_vendor_guard_bin'\n\n"
+        "def _guarded():\n"
+        "    first = os.environ['PATH'].split(os.pathsep)[:2]\n"
+        "    return '_vendor_guard_bin' in map(os.path.basename, first)\n\n"
+        "def test_before():\n    assert _guarded()\n\n"
         "@pytest.mark.live_daemon\n"
         "def test_live():\n    assert os.environ['PATH'] == os.environ['GIVEN_PATH']\n\n"
-        "def test_after():\n    assert _first() == '_vendor_guard_bin'\n"
+        "def test_after():\n    assert _guarded()\n"
     ))
     assert res.returncode == 0 and "3 passed" in res.stdout, res.stdout + res.stderr

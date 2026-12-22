@@ -23,7 +23,10 @@ positional ``powershell`` command), including a program behind ``VAR=value``,
 **Stand-ins on PATH.** ``tests/_vendor_guard_bin`` holds refusing ``claude``,
 ``codex`` and ``agy`` scripts, first on the suite's ``PATH``, so they do not
 depend on how a child is launched. On Windows ``tests/_vendor_guard_plugin.py``
-also drops the ``PATH`` directories holding the real ones.
+also builds ``.exe`` ones for each session, with the launcher inside pip, since
+a bare name handed to ``CreateProcess`` finds nothing else; and it drops the
+``PATH`` directories holding the real ones. If the launchers cannot be built the
+run warns, and such a start is refused by that removal but not recorded.
 
 Both layers report through the file named by ``HYDRA_TEST_VENDOR_LOG``, which
 the pytest plugin sets to a new path for each session. A process without a
@@ -38,15 +41,16 @@ Out of scope:
 
 * An absolute path to a real CLI, started by a process this hook cannot see
   (``-I``, ``-S``, ``-E``, a replaced ``PYTHONPATH``, anything not Python).
-* A child given a replaced ``PATH``, including a login shell whose profile puts
-  the real CLI's directory back in front.
-* Windows: a bare-name start that goes straight to ``CreateProcess`` (an
-  argument list in Python, ``spawn`` without a shell in node) from a process
-  this hook cannot see. ``CreateProcess`` only looks for ``.exe``, so it skips
-  the ``.cmd`` stand-in: with the real directory dropped it finds nothing, but
-  the attempt is not recorded. It also searches the caller's own directory, its
-  cwd and the system directories, which the suite cannot change.
-* Reporting an attempt made by a process that outlives pytest (still refused).
+* A child given a replaced ``PATH``.
+* A login shell (``bash -l``) whose profile puts a real CLI's directory back on
+  ``PATH``, run by a process this hook cannot see: it reaches the real CLI. No
+  test starts one.
+* Windows: ``CreateProcess`` also searches the caller's own directory, its cwd
+  and the system directories before ``PATH``; a real CLI there is found.
+* Recording for a child whose environment lacks ``HYDRA_TEST_VENDOR_LOG``.
+* Reporting an attempt made by a process that outlives pytest. It is refused,
+  but once the session's ``.exe`` stand-ins are removed a bare ``CreateProcess``
+  start finds nothing and leaves no message.
 """
 from __future__ import annotations
 
