@@ -552,8 +552,9 @@ def open_consult_by_agent_type(project_root: Path, agent_type: str, question: st
                 cid = e["consult_id"]
                 return None, ("stale", {
                     "ok": False, "error": "stale_bound_consult", "consult_id": cid,
-                    "hint": (f"hydra consult close {cid} --usage-missing "
-                             "--usage-reason abandoned")})
+                    "hint": (f"hydra consult close {cid} "
+                             '--answer "Abandoned consult; no answer available" '
+                             "--usage-missing --usage-reason abandoned")})
         adoptable = [e for e in open_matching
                      if not _is_bound(e) and not _past_ttl(e)]
         if len(adoptable) > 1:
