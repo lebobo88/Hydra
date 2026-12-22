@@ -1,7 +1,8 @@
 """The suite-wide guard against real vendor CLIs (Hydra#246).
 
-Every program that could start here is a recording fake in ``tmp_path``, first
-on ``PATH``.
+Every program that could start here is a stand-in from ``_vendor_guard_bin`` or a
+recording fake in ``tmp_path``: ``fakes`` puts it first on ``PATH``,
+``later_fakes`` behind the stand-ins.
 """
 from __future__ import annotations
 
@@ -13,11 +14,13 @@ from pathlib import Path
 
 import pytest
 
+import _vendor_guard_plugin as plugin
 from hydra_core import vendor_guard
 from hydra_core.proc import popen_detached, run_text
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "tests" / "_vendor_guard_site"
+BIN = ROOT / "tests" / "_vendor_guard_bin"
 CLIS = ("claude", "codex", "agy")
 # Windows CreateProcess only appends ".exe" itself, so a batch fake needs its
 # extension spelled out. The guard matches on the stem either way.
@@ -96,6 +99,11 @@ SHELL_FORMS = [
     ["pwsh", "-NoProfile", "-Com", "& claude -p"],
     ["pwsh", "-Command", "& { claude }"],
     ["env", "A=1", "claude"],
+    ["powershell", "claude"],
+    ["powershell", "-NoProfile", "claude", "-p", "x"],
+    ["powershell", "-ExecutionPolicy", "Bypass", "-w", "Hidden", "claude"],
+    ["powershell", "-NoProfile", "& claude -p x"],
+    ["pwsh", "-wd", "somewhere", "-c", "claude"],
 ]
 
 
@@ -113,6 +121,9 @@ def test_sees_a_vendor_cli_behind_a_shell(argv, joined):
     ["bash", "script.sh", "-c", "claude"],
     ["cmd", "/c", "echo claude"],
     ["pwsh", "-File", "x.ps1", "claude"],
+    ["pwsh", "-NoProfile", "claude"],
+    ["powershell", "-NoProfile", "Write-Output", "claude"],
+    ["powershell", "-ExecutionPolicy", "Bypass", "-File", "x.ps1", "claude"],
     ["git", "commit", "-m", "claude & codex"],
 ], ids=subprocess.list2cmdline)
 def test_does_not_flag_a_mere_mention(argv):
@@ -218,6 +229,8 @@ def test_shim_load_failure_is_reported_and_child_still_runs(tmp_path):
     res = _child("print('body')", dict(os.environ, PYTHONPATH=str(broken)))
     assert res.stdout.strip() == "body" and res.returncode == 0
     assert "vendor guard: NOT installed" in res.stderr
+    (recorded,) = vendor_guard.drain()
+    assert "vendor guard: NOT installed" in recorded
 
 
 def _nested_pytest(tmp_path: Path, test_code: str, conftest: str = ""):
@@ -278,3 +291,215 @@ def test_attempt_after_the_last_teardown_fails_the_session(fakes, tmp_path):
     assert "1 passed" in res.stdout and "1 error" not in res.stdout, res.stdout
     assert "[child process " in res.stdout, res.stdout
     assert not fakes.exists()
+
+
+# 6. A child whose guard did not install fails the parent.
+def test_failed_install_in_a_child_fails_the_run(tmp_path):
+    broken = tmp_path / "a" / "b"
+    broken.mkdir(parents=True)
+    shutil.copy(SITE / "sitecustomize.py", broken)
+    res = _nested_pytest(tmp_path, (
+        "import os, subprocess, sys\n\n"
+        "def test_child():\n"
+        "    subprocess.run([sys.executable, '-c', 'pass'], check=True, timeout=60,\n"
+        f"                   env=dict(os.environ, PYTHONPATH={str(broken)!r}))\n"
+    ))
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "vendor guard: NOT installed" in res.stdout, res.stdout
+
+
+# 7. The PATH stand-ins, which do not depend on how a child is launched.
+@pytest.fixture
+def later_fakes(tmp_path, monkeypatch) -> Path:
+    """Recording fakes standing for the real CLIs, behind the stand-ins."""
+    bindir = tmp_path / "real"
+    bindir.mkdir()
+    log = tmp_path / "real-calls.log"
+    for name in CLIS:
+        fake = bindir / name
+        fake.write_bytes(f'#!/bin/sh\necho {name} >>"{log.as_posix()}"\n'.encode())
+        fake.chmod(0o755)
+        if os.name == "nt":
+            (bindir / f"{name}.cmd").write_bytes(f'@echo {name}>>"{log}"\r\n'.encode())
+    # Nothing but the stand-ins and these fakes may answer to the names.
+    for entry in os.environ["PATH"].split(os.pathsep):
+        if Path(entry) != BIN:
+            assert not [n for n in CLIS for s in ("", ".exe", ".cmd")
+                        if os.path.isfile(os.path.join(entry, n + s))], entry
+    monkeypatch.setenv("PATH", f"{os.environ['PATH']}{os.pathsep}{bindir}")
+    return log
+
+
+def _refused(later_fakes: Path, argv: list[str], *, count: int = 1,
+             cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    """Run ``argv``; the stand-in must record it and the fake must stay unused."""
+    res = run_text(argv, cwd=str(cwd or ROOT), env=env, capture_output=True,
+                   stdin=subprocess.DEVNULL, timeout=60)
+    said = res.stdout + res.stderr
+    assert not later_fakes.exists(), said
+    attempts = vendor_guard.drain()
+    assert len(attempts) == count, (attempts, said)
+    assert all(a.startswith("[child process stand-in] refused to start vendor CLI")
+               for a in attempts), attempts
+    assert "vendor guard: refused to start vendor CLI" in res.stderr, said
+
+
+def _unguarded(code: str, flag: str = "-I") -> list[str]:
+    """A Python child that the in-process guard is not in."""
+    return [sys.executable, flag, "-c", code]
+
+
+def _bash() -> str:
+    bash = shutil.which("bash")
+    if not bash or "system32" in bash.lower():
+        pytest.skip("no bash (WSL's does not share this PATH)")
+    return bash
+
+
+@pytest.mark.parametrize("name", CLIS)
+def test_the_three_clis_resolve_to_the_stand_ins(name):
+    assert Path(shutil.which(name)).parent == BIN
+
+
+@pytest.mark.parametrize("name", CLIS)
+def test_each_stand_in_refuses_and_records(later_fakes, name):
+    _refused(later_fakes, _unguarded(
+        "import shutil, subprocess, sys\n"
+        f"sys.exit(subprocess.run([shutil.which('{name}'), '--version']).returncode)"))
+
+
+@pytest.mark.parametrize("mode", ["-I", "-S", "-E", "PYTHONPATH"])
+def test_unguarded_python_child_meets_the_stand_in(later_fakes, tmp_path, mode):
+    code = (
+        "import shutil, subprocess, sys\n"
+        "assert 'hydra_core.vendor_guard' not in sys.modules\n"
+        "subprocess.run('claude --version', shell=True)\n"
+        "subprocess.run([shutil.which('claude'), '--version'])\n"
+    )
+    count = 2
+    if os.name != "nt":
+        code += "subprocess.run(['claude', '--version'])\n"
+        count = 3
+    if mode == "PYTHONPATH":
+        _refused(later_fakes, [sys.executable, "-c", code], count=count,
+                 env=dict(os.environ, PYTHONPATH=str(tmp_path)))
+    else:
+        _refused(later_fakes, _unguarded(code, mode), count=count)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="CreateProcess is Windows only")
+def test_bare_name_create_process_finds_nothing(later_fakes):
+    """The recorded limit: refused, but a ``.cmd`` stand-in cannot log it."""
+    res = run_text(_unguarded(
+        "import subprocess\n"
+        "try: subprocess.run(['claude', '--version'])\n"
+        "except FileNotFoundError: print('not found')\n"),
+        capture_output=True, timeout=60)
+    assert res.stdout.strip() == "not found", res.stdout + res.stderr
+    assert not later_fakes.exists()
+    assert vendor_guard.drain() == []
+
+
+@pytest.mark.parametrize("wrapper", ["timeout 30", "nohup"])
+def test_wrapper_meets_the_stand_in(later_fakes, tmp_path, wrapper):
+    bash, tool = _bash(), wrapper.split()[0]
+    if run_text([bash, "-c", f"command -v {tool}"], capture_output=True).returncode:
+        pytest.skip(f"no {tool} in bash")
+    _refused(later_fakes, [bash, "-c", f"{wrapper} claude --version"], cwd=tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["cmd", "ps1"] if os.name == "nt" else ["sh"])
+def test_script_file_meets_the_stand_in(later_fakes, tmp_path, kind):
+    script = tmp_path / f"route.{kind}"
+    script.write_text("claude --version\n", encoding="ascii")
+    if kind == "ps1":
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        argv = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+    else:
+        argv = [str(script)] if kind == "cmd" else ["/bin/sh", str(script)]
+    _refused(later_fakes, argv)
+
+
+_ARGV = "['claude', '--version']"
+
+
+@pytest.mark.parametrize("call", ["spawnvp", "spawnvpe", "execvp", "spawnv", "spawnve"])
+def test_os_exec_and_spawn_meet_the_stand_in(later_fakes, call):
+    if not hasattr(os, call):
+        pytest.skip(f"os.{call} does not exist on this platform")
+    if os.name == "nt" and call == "spawnve":
+        pytest.skip("os.spawnve crashes the interpreter on Windows (seen on 3.14, any program)")
+    env = ", dict(os.environ)" if call.endswith("e") else ""
+    if call == "execvp":
+        line = f"os.execvp('claude', {_ARGV})"
+    elif "vp" in call:
+        line = f"sys.exit(os.{call}(os.P_WAIT, 'claude', {_ARGV}{env}))"
+    else:
+        line = f"sys.exit(os.{call}(os.P_WAIT, shutil.which('claude'), {_ARGV}{env}))"
+    _refused(later_fakes, _unguarded(f"import os, shutil, sys\n{line}"))
+
+
+@pytest.mark.parametrize("js", [
+    "require('child_process').execSync('claude --version', {stdio: 'inherit'})",
+    "require('child_process').spawnSync('claude', ['--version'], "
+    "{shell: true, stdio: 'inherit'})",
+    pytest.param(
+        "require('child_process').spawnSync('claude', ['--version'], {stdio: 'inherit'})",
+        marks=pytest.mark.skipif(os.name == "nt", reason="node looks for .exe only")),
+], ids=["execSync", "spawn-shell", "spawn"])
+def test_node_child_process_meets_the_stand_in(later_fakes, js):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    _refused(later_fakes, [node, "-e", js])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell only")
+def test_positional_powershell_command_meets_the_stand_in(later_fakes):
+    _refused(later_fakes, _unguarded(
+        "import subprocess\n"
+        "subprocess.run(['powershell', '-NoProfile', 'claude', '-p', 'x'])"))
+
+
+# 8. Which PATH the suite uses.
+def _dir_with(parent: Path, name: str, *files: str) -> str:
+    folder = parent / name
+    folder.mkdir()
+    for file in files:
+        (folder / file).write_bytes(b"")
+    return str(folder)
+
+
+def test_suite_path_drops_the_real_clis_on_windows_only(tmp_path):
+    exe = _dir_with(tmp_path, "exe", "claude.exe")
+    npm = _dir_with(tmp_path, "npm", "codex", "codex.cmd", "codex.ps1")
+    shared = _dir_with(tmp_path, "shared", "agy.cmd", "node.exe")
+    plain = _dir_with(tmp_path, "plain", "other.exe")
+    given = os.pathsep.join([exe, npm, str(BIN), shared, plain])
+    assert plugin.suite_path(given, windows=True).split(os.pathsep) == [
+        str(BIN), shared, plain]
+    assert plugin.suite_path(given, windows=False).split(os.pathsep) == [
+        str(BIN), exe, npm, shared, plain]
+
+
+def test_suite_path_refuses_to_run_beside_an_unremovable_executable(tmp_path):
+    shared = _dir_with(tmp_path, "shared", "claude.exe", "git.exe")
+    with pytest.raises(pytest.UsageError, match="claude.exe"):
+        plugin.suite_path(shared, windows=True)
+
+
+def test_only_live_daemon_gets_the_original_path(tmp_path, monkeypatch):
+    marker = _dir_with(tmp_path, "marker")
+    given = os.pathsep.join([marker, os.environ["PATH"].split(os.pathsep, 1)[1]])
+    monkeypatch.setenv("PATH", given)
+    monkeypatch.setenv("GIVEN_PATH", given)
+    res = _nested_pytest(tmp_path, (
+        "import os, pytest\n\n"
+        "def _first():\n"
+        "    return os.path.basename(os.environ['PATH'].split(os.pathsep)[0])\n\n"
+        "def test_before():\n    assert _first() == '_vendor_guard_bin'\n\n"
+        "@pytest.mark.live_daemon\n"
+        "def test_live():\n    assert os.environ['PATH'] == os.environ['GIVEN_PATH']\n\n"
+        "def test_after():\n    assert _first() == '_vendor_guard_bin'\n"
+    ))
+    assert res.returncode == 0 and "3 passed" in res.stdout, res.stdout + res.stderr

@@ -45,7 +45,9 @@ Those tests are skipped by default and run with ``pytest -m live_daemon``,
 which also lifts the spawn guard for the marked test only.
 
 The same variable arms ``hydra_core.vendor_guard``, which refuses to start a
-real ``claude``, ``codex`` or ``agy`` process (Hydra#246).
+real ``claude``, ``codex`` or ``agy`` process (Hydra#246). Refusing stand-ins
+for the three are also put first on the suite's ``PATH``
+(``tests/_vendor_guard_bin``).
 """
 from __future__ import annotations
 

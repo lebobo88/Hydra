@@ -1,0 +1,3 @@
+# /bin/sh needs LF and cmd.exe wants CRLF, whatever core.autocrlf says.
+* text eol=lf
+*.cmd text eol=crlf

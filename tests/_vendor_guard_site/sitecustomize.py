@@ -26,7 +26,14 @@ def _install_guard():
         module.install()
         sys.modules[name] = module
     except Exception as exc:  # never break the child
-        sys.stderr.write(f"vendor guard: NOT installed in this process: {exc!r}\n")
+        message = f"vendor guard: NOT installed in this process: {exc!r}"
+        sys.stderr.write(message + "\n")
+        # The session log too, so that the run fails.
+        try:
+            with open(os.environ["HYDRA_TEST_VENDOR_LOG"], "a", encoding="utf-8") as fh:
+                fh.write(f"{os.getpid()}\t{message}\n")
+        except (KeyError, OSError):
+            pass
 
 
 def _chain():

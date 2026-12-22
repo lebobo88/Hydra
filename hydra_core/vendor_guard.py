@@ -1,32 +1,52 @@
 """Refuse to start a real vendor CLI from the test suite (Hydra#246).
 
-Under ``HYDRA_TEST_NO_DAEMONS=1`` -- the switch that already stops the
-dispatcher forking stdio daemons (E2-26) -- starting ``claude``, ``codex`` or
-``agy`` raises :class:`VendorCLIBlocked` and records the attempt. The record is
-what fails the test: callers such as ``squad_node._run_claude_cli`` swallow
-every exception.
+The suite has two layers against starting ``claude``, ``codex`` or ``agy``.
 
-The check is a ``sys.addaudithook`` hook on ``subprocess.Popen`` and
+**This module, in process.** Under ``HYDRA_TEST_NO_DAEMONS=1`` -- the switch
+that already stops the dispatcher forking stdio daemons (E2-26) -- a start
+raises :class:`VendorCLIBlocked` and records the attempt. The record is what
+fails the test: callers such as ``squad_node._run_claude_cli`` swallow every
+exception. The check is a ``sys.addaudithook`` hook on ``subprocess.Popen`` and
 ``os.system``. Every subprocess start in CPython raises the former
 (``subprocess.run``, ``proc.run_text``, ``popen_detached``, asyncio and anyio
 process creation), and a test that replaces the subprocess function with a fake
 never raises it. ``hydra_core/__init__`` installs the hook, and under the suite
 ``tests/_vendor_guard_site/sitecustomize.py`` installs it in Python children
 that never import ``hydra_core``. That file loads this module by path, so this
-module must import only the standard library.
+module must import only the standard library. A child in which the install
+fails says so in the session log, which fails the run.
 
-A shell's command line is read too (``bash -lc``, ``cmd /k``, ``pwsh -co``),
-including a program behind ``VAR=value``, ``call``, ``start``, ``exec``,
-``env`` or ``&``. Matching is by program name.
+A shell's command line is read too (``bash -lc``, ``cmd /k``, ``pwsh -co``, a
+positional ``powershell`` command), including a program behind ``VAR=value``,
+``call``, ``start``, ``exec``, ``env`` or ``&``. Matching is by program name.
 
-Children report back through the file named by ``HYDRA_TEST_VENDOR_LOG``,
-which the pytest plugin sets to a new path for each session. A process without
-a usable log writes the attempt to stderr and still refuses.
+**Stand-ins on PATH.** ``tests/_vendor_guard_bin`` holds refusing ``claude``,
+``codex`` and ``agy`` scripts, first on the suite's ``PATH``, so they do not
+depend on how a child is launched. On Windows ``tests/_vendor_guard_plugin.py``
+also drops the ``PATH`` directories holding the real ones.
+
+Both layers report through the file named by ``HYDRA_TEST_VENDOR_LOG``, which
+the pytest plugin sets to a new path for each session. A process without a
+usable log writes the attempt to stderr and still refuses.
 
 Once installed the hook stays armed for the life of the process, so a test that
 deletes the variable to exercise a gateway path keeps the protection. The only
-opt-out is :func:`suspended` (the ``live_daemon`` marker). With the variable
-unset at import nothing is installed.
+opt-out is the ``live_daemon`` marker (:func:`suspended`, and the original
+``PATH``). With the variable unset at import the hook is not installed.
+
+Out of scope:
+
+* An absolute path to a real CLI, started by a process this hook cannot see
+  (``-I``, ``-S``, ``-E``, a replaced ``PYTHONPATH``, anything not Python).
+* A child given a replaced ``PATH``, including a login shell whose profile puts
+  the real CLI's directory back in front.
+* Windows: a bare-name start that goes straight to ``CreateProcess`` (an
+  argument list in Python, ``spawn`` without a shell in node) from a process
+  this hook cannot see. ``CreateProcess`` only looks for ``.exe``, so it skips
+  the ``.cmd`` stand-in: with the real directory dropped it finds nothing, but
+  the attempt is not recorded. It also searches the caller's own directory, its
+  cwd and the system directories, which the suite cannot change.
+* Reporting an attempt made by a process that outlives pytest (still refused).
 """
 from __future__ import annotations
 
@@ -47,6 +67,13 @@ VENDOR_CLIS = frozenset({"claude", "codex", "agy"})
 _SUFFIXES = (".exe", ".cmd", ".bat", ".ps1", ".com")
 _POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh"})
 _POWERSHELLS = frozenset({"powershell", "pwsh"})
+# PowerShell parameters whose value is the next argument (any prefix will do).
+_POWERSHELL_VALUED = (
+    "configurationname", "custompipename", "encodedcommand", "executionpolicy",
+    "inputformat", "outputformat", "psconsolefile", "settingsfile", "version",
+    "windowstyle", "workingdirectory",
+)
+_POWERSHELL_VALUED_ALIASES = frozenset({"ec", "ep", "if", "of", "wd"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _QUOTED = r'"(?:\\.|[^"\\])*"'
 # One argument of a command line.
@@ -135,11 +162,25 @@ def _command_programs(words: list[str]) -> list[str]:
                 break
             index += 1
     elif name in _POWERSHELLS:
-        for index, word in enumerate(rest):
-            flag = _unquote(word).lower()
-            if len(flag) > 1 and flag[0] in "-/" and "command".startswith(flag[1:]):
+        index = 0
+        while index < len(rest):
+            flag = _unquote(rest[index]).lower()
+            if len(flag) < 2 or flag[0] not in "-/":
+                # Windows PowerShell runs a bare argument and the rest as a
+                # command; to pwsh it names a script file.
+                if name == "powershell":
+                    command = " ".join(rest[index:])
+                break
+            parameter = flag[1:]
+            if "command".startswith(parameter):
                 command = " ".join(rest[index + 1:])
                 break
+            if "file".startswith(parameter):
+                break
+            if parameter in _POWERSHELL_VALUED_ALIASES or any(
+                    p.startswith(parameter) for p in _POWERSHELL_VALUED):
+                index += 1
+            index += 1
     return [program] + (_shell_programs(command) if command else [])
 
 
