@@ -642,7 +642,7 @@ def test_a_process_that_outlives_its_session_is_still_refused(tmp_path):
     assert "refused to start vendor CLI" in (session / "attempts.log").read_text()
 
 
-def test_prune_removes_only_old_directories_of_ours(tmp_path):
+def test_prune_removes_only_old_directories_of_ours(tmp_path, monkeypatch):
     root, outside = tmp_path / "vg", tmp_path / "outside"
     root.mkdir()
     old = time.time() - 48 * 3600
@@ -666,7 +666,12 @@ def test_prune_removes_only_old_directories_of_ours(tmp_path):
     make(root / f"{'1' * 32}.log")
     make(root / f"{'2' * 32}.log", age=time.time() - 3600)
     make(root / "notes.log")
+    # rmtree happens to refuse a link too; prune must not even hand it one.
+    removed, rmtree = [], shutil.rmtree
+    monkeypatch.setattr(plugin.shutil, "rmtree",
+                        lambda p, **kw: (removed.append(Path(p).name), rmtree(p, **kw)))
     plugin.prune(root)
+    assert removed == ["aaaaaaaaaaaa"]
     assert sorted(p.name for p in root.iterdir()) == sorted([
         "bbbbbbbbbbbb", "not-ours", "cccccccccccc", "dddddddddddd",
         f"{'2' * 32}.log", "notes.log"])
