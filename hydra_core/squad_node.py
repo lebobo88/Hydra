@@ -1235,6 +1235,12 @@ def _parse_claude_cli_result(
             "status": "done" if returncode == 0 else "error"}
 
 
+# Default Claude ids for headless generation and the same-vendor judge. Both
+# must be priced in ``pricing._BUILTIN_RATES``.
+DEFAULT_CLAUDE_GEN_MODEL = "claude-opus-5-6"
+DEFAULT_CLAUDE_JUDGE_MODEL = "claude-sonnet-5-6"
+
+
 def _gen_timeout_s() -> int:
     """P2.1: wall-clock cap (seconds) for a single headless generation subprocess
     (nested ``claude -p`` / codex ``generate``). Default 600 (10 min) — a small
@@ -1283,7 +1289,7 @@ def _run_claude_cli(
     """
     if timeout_s is None:
         timeout_s = _gen_timeout_s()
-    mdl = model or os.environ.get("HYDRA_CLAUDE_MODEL") or "claude-opus-4-8"
+    mdl = model or os.environ.get("HYDRA_CLAUDE_MODEL") or DEFAULT_CLAUDE_GEN_MODEL
     # PP-BV-ISO: the headless engineer's browser-validator must NEVER drive the
     # operator's live Chrome (a second CDP controller on the operator's tab
     # crashes with "Headless commands are not compatible with remote debugging").
@@ -1328,7 +1334,7 @@ def _claude_critique(artifact_text: str, rubric_md: str, cwd: str) -> dict[str, 
         '"absence_of_regressions":0-1}}.\n\n'
         f"RUBRIC:\n{rubric_md}\n\nCHANGE:\n{artifact_text[:8000]}"
     )
-    res = _run_claude_cli(prompt, cwd=cwd, model="claude-sonnet-4-6", timeout_s=300,
+    res = _run_claude_cli(prompt, cwd=cwd, model=DEFAULT_CLAUDE_JUDGE_MODEL, timeout_s=300,
                           read_only=True)
     raw = res.get("text", "")
     try:
@@ -1342,7 +1348,7 @@ def _claude_critique(artifact_text: str, rubric_md: str, cwd: str) -> dict[str, 
     # the min-trust "unmeasured", never a false "measured") rather than
     # dropped, so a caller can still tell a genuinely-measured cost from an
     # unmeasured/rejected one after this re-wrap.
-    return {"parsed": parsed, "model": res.get("model") or "claude-sonnet-4-6",
+    return {"parsed": parsed, "model": res.get("model") or DEFAULT_CLAUDE_JUDGE_MODEL,
             "cost_usd": float(res.get("cost_usd") or 0.0),
             "cost_source": res.get("cost_source") or "unmeasured",
             "tokens_in": int(res.get("tokens_in") or 0),

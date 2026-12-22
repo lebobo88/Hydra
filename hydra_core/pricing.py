@@ -55,25 +55,29 @@ class ModelRate:
 
 
 # Seeded with the model ids this repo already names:
-#   - Claude host-session ids (this attended engineering harness runs on
-#     Claude Code; see CLAUDE.md / session attribution for the live ids).
-#     Sonnet rates are the published list rates ($3/$15/$3.75/$0.30 per
-#     Mtok in/out/cache-write/cache-read); the sibling tiers are scaled
-#     from that anchor since Anthropic has not published separate public
-#     list rates for these particular ids at authoring time.
+#   - Claude ids: Anthropic's published list rates (vendor pricing page,
+#     checked 2026-12-22), per Mtok: input, output, 5-minute cache write,
+#     cache read.
 #   - codex judge pins from ``host_bridge._STATIC_JUDGE_MODEL_PINS["codex"]``.
 #   - agy (gemini) judge pins from
 #     ``host_bridge._STATIC_JUDGE_MODEL_PINS["agy"]``.
 _BUILTIN_RATES: dict[str, ModelRate] = {
-    "claude-sonnet-5": ModelRate(3.0, 15.0, 3.75, 0.30),
-    "claude-opus-5": ModelRate(15.0, 75.0, 18.75, 1.50),
-    "claude-fable-5-1": ModelRate(3.0, 15.0, 3.75, 0.30),
-    "claude-haiku-4-5-20251001": ModelRate(0.80, 4.0, 1.0, 0.08),
+    "claude-opus-5-6": ModelRate(4.0, 20.0, 5.0, 0.20),
+    "claude-opus-5-5": ModelRate(4.0, 20.0, 5.0, 0.20),
+    "claude-sonnet-5-6": ModelRate(2.0, 10.0, 2.50, 0.10),
+    "claude-sonnet-5-5": ModelRate(2.0, 10.0, 2.50, 0.10),
+    "claude-opus-5": ModelRate(5.0, 25.0, 6.25, 0.50),
+    "claude-sonnet-5": ModelRate(2.0, 10.0, 2.50, 0.20),
+    "claude-fable-5-1": ModelRate(10.0, 50.0, 12.50, 0.25),
+    "claude-haiku-4-5-20251001": ModelRate(1.0, 5.0, 1.25, 0.10),
     "gpt-5.6-terra": ModelRate(1.75, 14.0),
     "gpt-5.6-sol": ModelRate(1.75, 14.0),
     "gemini-3.8-flash-medium": ModelRate(0.30, 2.50),
     "gemini-3.1-pro-high": ModelRate(1.25, 10.0),
 }
+
+
+_CONTEXT_1M_SUFFIX = "[1m]"
 
 
 def _load_override_table() -> dict[str, ModelRate]:
@@ -145,11 +149,22 @@ def _rate_is_priceable(rate: ModelRate) -> bool:
 
 
 def get_rate(model_id: str) -> Optional[ModelRate]:
-    """Resolve ``model_id``'s rate: override table wins, else builtin, else None."""
+    """Resolve ``model_id``'s rate: override table wins, else builtin, else None.
+
+    Claude Code reports 1M-context ids as ``<id>[1m]``, which costs the same
+    as ``<id>``. An exact match wins; only without one is a single trailing
+    ``[1m]`` stripped and the lookup repeated. No other fuzzy matching.
+    """
     overrides = _load_override_table()
-    if model_id in overrides:
-        return overrides[model_id]
-    return _BUILTIN_RATES.get(model_id)
+    candidates = [model_id]
+    if model_id.endswith(_CONTEXT_1M_SUFFIX):
+        candidates.append(model_id[: -len(_CONTEXT_1M_SUFFIX)])
+    for candidate in candidates:
+        if candidate in overrides:
+            return overrides[candidate]
+        if candidate in _BUILTIN_RATES:
+            return _BUILTIN_RATES[candidate]
+    return None
 
 
 def price_call(

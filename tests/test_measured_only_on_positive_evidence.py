@@ -90,7 +90,7 @@ def test_broken_override_rate_cannot_be_priced(monkeypatch):
 
 def test_ordinary_known_model_prices_exactly_as_before():
     """Control: the normal (non-broken) pricing path is unaffected."""
-    assert price_call("claude-sonnet-5", 1_000_000, 1_000_000) == pytest.approx(18.0)
+    assert price_call("claude-sonnet-5", 1_000_000, 1_000_000) == pytest.approx(12.0)
 
 
 # ---------------------------------------------------------------------------
@@ -183,9 +183,9 @@ def test_ordinary_estimated_cost_is_measured_via_pricing_and_charged(monkeypatch
         label="generate",
     )
     assert source == "estimated"
-    assert cost == pytest.approx(18.0)
+    assert cost == pytest.approx(12.0)
 
     state = _state()
     charge_and_gate(state, cost, 0, source=source)
-    assert state.budget.spent_usd == pytest.approx(18.0)
+    assert state.budget.spent_usd == pytest.approx(12.0)
     assert state.budget.unmeasured_stages == 0
