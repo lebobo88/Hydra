@@ -71,6 +71,10 @@ POST_LOG = 'python "${CLAUDE_PLUGIN_ROOT}/hooks/iolaus_log.py"'
 POST_HYDRA = 'python "${CLAUDE_PLUGIN_ROOT}/hooks/hydra_hook.py" post'
 POST_ECHO = "echo postcheck"
 
+# W4.2 s2a (Hydra#100): the always-on consult scope PreToolUse entry.
+M_SCOPE = ".*"
+PRE_SCOPE = 'python "${CLAUDE_PLUGIN_ROOT}/hooks/hydra_hook.py" scope'
+
 # W3.2 / OD5: the gateway identity-stamping PreToolUse entry.
 M_GW_STAMP = "^mcp__hydra_gateway__.+$"
 M_MEM = "^mcp__(hydra_gateway__)?hydra_memory__.+$"
@@ -105,6 +109,8 @@ def _groups(event: str) -> list[dict]:
 def _commands(event: str, tool: str) -> list[str]:
     out: list[str] = []
     for g in _groups(event):
+        if g.get("matcher") == M_SCOPE:
+            continue  # scope entry fires on every tool by design (W4.2 s2a)
         if hook_fires(g.get("matcher", ""), tool):
             out.extend(h["command"] for h in g["hooks"])
     return out
@@ -189,6 +195,11 @@ def test_hydra_hook_wired_for_pre_and_post_on_agent():
         ]
         assert groups, f"no hydra_hook.py group in {ev}"
         for g in groups:
+            if g.get("matcher") == M_SCOPE:
+                # W4.2 s2a: always-on consult scope entry (fail-closed).
+                assert ev == "PreToolUse", ev
+                assert g["hooks"][0]["command"] == PRE_SCOPE
+                continue
             if g.get("matcher") == M_GW_STAMP:
                 # W3.2 / OD5: the gateway stamping group is gateway-only by
                 # design; it must not fire on Agent or TaskCreate.
@@ -290,8 +301,8 @@ def test_unchanged_matchers_byte_identical():
         if matcher != "Bash":
             assert len(pre[matcher]) == 1, matcher
     total = sum(len(g["hooks"]) for groups in hooks.values() for g in groups)
-    assert total == 21  # W3.2 / OD5: 18 + the gateway stamping entry; W3.4: +2 gate-shell hooks
-    assert sum(len(groups) for groups in hooks.values()) == 16  # W3.2 / OD5: 14 + 1; W3.4: +1 PowerShell entry
+    assert total == 22  # W4.2 s2a: +1 consult scope entry; W3.2 / OD5: 18 + the gateway stamping entry; W3.4: +2 gate-shell hooks
+    assert sum(len(groups) for groups in hooks.values()) == 17  # W4.2 s2a: +1 consult scope entry; W3.2 / OD5: 14 + 1; W3.4: +1 PowerShell entry
     assert not any("plugin_" in g.get("matcher", "") for gs in hooks.values() for g in gs)
 
 

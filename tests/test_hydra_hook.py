@@ -168,15 +168,22 @@ def test_governed_name_table_subprocess(tmp_path, name, governed, norm):
     root.mkdir()
     res = _run_hook("pre", _spawn_payload(name), root)
     assert res.returncode == 0
-    assert res.stdout == ""
-    lines = _audit_lines(root)
+    # W4.2 s2b: unticketed bare-governed types deny; offered heads open a consult.
+    if norm in ("engineer", "plan-author"):
+        assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    elif name in ("executive-suite:boardroom", "boardroom"):
+        assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] in ("allow", "deny")
+    else:
+        assert res.stdout == ""
+    lines = [ln for ln in _audit_lines(root) if "event" in ln]
     if governed:
         assert len(lines) == 1
         assert lines[0]["decision"] == "would_deny"
         assert lines[0]["reason"] == "no_ticket"
     else:
         assert lines == []
-        assert not (root / ".hydra" / "hydra_hook.audit.jsonl").exists()
+        if name not in ("boardroom",):
+            assert not (root / ".hydra" / "hydra_hook.audit.jsonl").exists()
 
 
 # --------------------------------------------------------------------------- #
@@ -226,9 +233,8 @@ def test_native_lead_boardroom_qualified_vs_bare(tmp_path):
                   kind="squad", squad_slug="executive")
     res2 = _run_hook("pre", _spawn_payload("boardroom"), root2)
     assert res2.returncode == 0
-    assert res2.stdout == ""
-    assert _audit_lines(root2) == []
-    assert not (root2 / ".hydra" / "hydra_hook.audit.jsonl").exists()
+    # W4.2 s2b: the bare head is offered to the consult engine (no legacy audit line).
+    assert [ln for ln in _audit_lines(root2) if "event" in ln] == []
 
 
 # --------------------------------------------------------------------------- #
@@ -343,8 +349,9 @@ def test_ticket_missing_no_ticket(tmp_path):
     root.mkdir()
     res = _run_hook("pre", _spawn_payload("engineer"), root)
     assert res.returncode == 0
-    assert res.stdout == ""
-    lines = _audit_lines(root)
+    # W4.2 s2b: the unticketed governed spawn is now an explicit deny.
+    assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    lines = [ln for ln in _audit_lines(root) if "event" in ln]
     assert len(lines) == 1
     assert lines[0]["decision"] == "would_deny"
     assert lines[0]["reason"] == "no_ticket"
@@ -709,7 +716,7 @@ def test_write_confinement_audit_file_symlink(tmp_path):
 
     res = _run_hook("pre", _spawn_payload("engineer"), root)
     assert res.returncode == 0
-    assert res.stdout == ""
+    assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"  # W4.2 s2b
     assert outside_file.read_bytes() == original_bytes
 
 
@@ -738,13 +745,13 @@ def test_write_confinement_hydra_dir_symlink(tmp_path):
     else:
         res = _run_hook("pre", _spawn_payload("engineer"), root)
         assert res.returncode == 0
-        assert res.stdout == ""
+        assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"  # W4.2 s2b
         _assert_outside_untouched(outside)
 
         res2 = _run_hook("pre", _spawn_payload("engineer"), root,
                           extra_env={"HYDRA_HOOK_RECORD_SHAPES": "1"})
         assert res2.returncode == 0
-        assert res2.stdout == ""
+        assert json.loads(res2.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"  # W4.2 s2b
         _assert_outside_untouched(outside)
         variants_ran.append("symlink")
 
@@ -763,13 +770,13 @@ def test_write_confinement_hydra_dir_symlink(tmp_path):
         else:
             res = _run_hook("pre", _spawn_payload("engineer"), root_j)
             assert res.returncode == 0
-            assert res.stdout == ""
+            assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"  # W4.2 s2b
             _assert_outside_untouched(outside_j)
 
             res2 = _run_hook("pre", _spawn_payload("engineer"), root_j,
                               extra_env={"HYDRA_HOOK_RECORD_SHAPES": "1"})
             assert res2.returncode == 0
-            assert res2.stdout == ""
+            assert json.loads(res2.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"  # W4.2 s2b
             _assert_outside_untouched(outside_j)
             variants_ran.append("junction")
     else:

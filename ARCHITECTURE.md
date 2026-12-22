@@ -1033,8 +1033,41 @@ decides whether to launch it.
 **Rule 3.** No raw blob crosses a boundary: the redacted answer is stored and
 returned as a MemoryRef, and a second squad escalates instead of being consulted.
 
-**Non-goal.** No hooks and no automatic escalation launch; those are W4.2
-(#100).
+**Hooks (W4.2, Hydra#100).** `plugins/hydra/hooks/hydra_hook.py` opens and
+closes consults at the Agent tool. The Agent `pre` and the `scope` (`.*`)
+entries in `plugins/hydra/hooks/hooks.json` carry `onFailure: block`. An internal
+error on the consult path denies (`consult_pre_internal_error`,
+`consult_scope_internal_error`); the hook's top-level handler exits 0, so
+`onFailure` does not cover an error that reaches it. For an unticketed eligible
+head spawn, `pre` runs `hydra consult open --agent-type <type> --spawn-id
+<tool_use_id> --question "@<prompt-file>"`, which first adopts a single unbound,
+unexpired consult of the same type and otherwise opens one, then returns
+`permissionDecision: allow` with an `updatedInput` (the consult's prompt, run in
+foreground). `post` closes the consult bound to the spawn, priced from model and
+token usage (`cost_source` `priced` or `usage_unpriced`), or with
+`--usage-missing` (`usage_unavailable`). `scope` denies every non-read-only tool
+in a consult agent and records the attempt with `consult attempt` into the
+consult's state entry; only when that CLI call fails, or the attribution deadline
+is reached, does it fall back to appending a line to
+`.hydra/consults/<id>/hook_attempts.jsonl`. At close the engine merges both
+sources, and an unreadable fallback line escalates as `write_attempt`. Every deny
+is a `permissionDecision: deny`: unticketed engineer, judge and plan-author
+(`ungoverned_spawn`), `missing_tool_use_id`, escalation, CLI failure
+(`hydra_core_unavailable` when none of `HYDRA_REPO`, `CLAUDE_PROJECT_DIR` or the
+hook's own location finds `hydra_core`), a refusal from open other than
+`not_a_consult_head`, `agent_type_ambiguous`, `adoption_ambiguous`,
+`consult_identity_missing`, `consult_ambiguous`, `consult_write_attempt` and
+`stale_bound_consult`. A malformed state file (`consult_state_unreadable`, or
+`consult_scope_internal_error` when it is not valid JSON) denies every tool,
+read-only ones included, in every subagent. TTL (`HYDRA_CONSULT_TTL_S`, default
+1800s) expires only unbound consults (`expired` in `list`); a bound consult stays
+enforced until closed, and once older than the TTL it is stale: the next
+`--agent-type` open for that type refuses with `stale_bound_consult`, cleared by
+`hydra consult close <id> --answer "Abandoned consult; no answer available"
+--usage-missing --usage-reason abandoned`.
+
+**Non-goal.** No automatic escalation launch: an escalation is shown to the
+operator and no escalation workflow is launched automatically.
 
 ## 9. Failure modes and recovery
 
