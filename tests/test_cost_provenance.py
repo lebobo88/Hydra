@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from hydra_core import pricing
+from hydra_core import pricing, squad_node
 from hydra_core.governance import (
     charge_and_gate,
     charge_and_gate_repo,
@@ -96,23 +96,23 @@ class TestTripwiresOnEstimatedSpend:
     """
 
     def test_downgrade_tripwire_fires_on_priced_estimate(self) -> None:
-        # Sonnet: $3/Mtok in + $15/Mtok out -> 1M in + 1M out = $18.00.
-        # Budget $20 -> percent_consumed = 0.90, past the 0.8 downgrade line
+        # Sonnet 5: $2/Mtok in + $10/Mtok out -> 1M in + 1M out = $12.00.
+        # Budget $13.50 -> percent_consumed = 0.89, past the 0.8 downgrade line
         # but under 1.0, so block must stay False.
         cursor: dict = {"stage_id": "s1", "project_path": ".", "workflow_id": None}
         result = {"tokens_in": 1_000_000, "tokens_out": 1_000_000, "model": "claude-sonnet-5"}
         cost, source = _priced_cost(cursor, result, label="generate")
         assert source == "estimated"
-        assert cost == pytest.approx(18.0)
+        assert cost == pytest.approx(12.0)
 
-        state = _state(budget=20.0)
+        state = _state(budget=13.5)
         record_cost(state, cost, 2_000_000, source=source)
-        assert state.budget.percent_consumed == pytest.approx(0.90)
+        assert state.budget.percent_consumed == pytest.approx(12.0 / 13.5)
         assert should_downgrade_model(state) is True
         assert should_block_for_budget(state) is False
 
     def test_block_tripwire_fires_on_priced_estimate(self) -> None:
-        # Same priced $18.00, but against a $18 budget -> percent_consumed
+        # Same priced $12.00, but against a $12 budget -> percent_consumed
         # == 1.0 exactly, which the >= comparison in should_block_for_budget
         # must treat as blocking.
         cursor: dict = {"stage_id": "s1", "project_path": ".", "workflow_id": None}
@@ -120,7 +120,7 @@ class TestTripwiresOnEstimatedSpend:
         cost, source = _priced_cost(cursor, result, label="generate")
         assert source == "estimated"
 
-        state = _state(budget=18.0)
+        state = _state(budget=12.0)
         record_cost(state, cost, 2_000_000, source=source)
         assert should_block_for_budget(state) is True
 
@@ -149,12 +149,12 @@ class TestPricedEstimateReachesChargeAndGate:
         cost, source = _priced_cost(cursor, result, label="generate")
         toks = int(result["tokens_in"]) + int(result["tokens_out"])
 
-        state = _state(budget=20.0)
+        state = _state(budget=13.5)
         block, downgrade = charge_and_gate(state, cost, toks, source=source)
 
         assert downgrade is True
         assert block is False
-        assert state.budget.estimated_usd == pytest.approx(18.0)
+        assert state.budget.estimated_usd == pytest.approx(12.0)
         assert state.budget.estimated_usd > 0.0
 
 
@@ -164,16 +164,16 @@ class TestPricedEstimateReachesChargeAndGate:
 
 class TestPriceCall:
     def test_known_model_prices_correctly(self) -> None:
-        # Sonnet list rates: $3/Mtok in, $15/Mtok out.
+        # Sonnet 5 list rates: $2/Mtok in, $10/Mtok out.
         cost = pricing.price_call("claude-sonnet-5", 1_000_000, 1_000_000)
-        assert cost == pytest.approx(18.0)
+        assert cost == pytest.approx(12.0)
 
     def test_known_model_with_cache_tokens(self) -> None:
         cost = pricing.price_call(
             "claude-sonnet-5", 0, 0,
             cache_write_tokens=1_000_000, cache_read_tokens=1_000_000,
         )
-        assert cost == pytest.approx(3.75 + 0.30)
+        assert cost == pytest.approx(2.50 + 0.20)
 
     def test_unknown_model_returns_none_and_does_not_raise(self) -> None:
         # FALSIFIABILITY: a naive implementation that defaults an unknown
@@ -205,7 +205,95 @@ class TestPriceCall:
     def test_ordinary_finite_positive_tokens_control_unaffected(self) -> None:
         """Control: the normal (all-positive) case is unaffected by the floor."""
         cost = pricing.price_call("claude-sonnet-5", 1_000_000, 1_000_000)
-        assert cost == pytest.approx(18.0)
+        assert cost == pytest.approx(12.0)
+
+
+# ---------------------------------------------------------------------------
+# 3b. Published Claude rates, default model ids, and the "[1m]" suffix (#240)
+# ---------------------------------------------------------------------------
+
+# model id -> (input, output, 5-minute cache write, cache read), USD per Mtok.
+_PUBLISHED_CLAUDE_RATES = {
+    "claude-opus-5-6": (4.0, 20.0, 5.0, 0.20),
+    "claude-opus-5-5": (4.0, 20.0, 5.0, 0.20),
+    "claude-sonnet-5-6": (2.0, 10.0, 2.50, 0.10),
+    "claude-sonnet-5-5": (2.0, 10.0, 2.50, 0.10),
+    "claude-opus-5": (5.0, 25.0, 6.25, 0.50),
+    "claude-sonnet-5": (2.0, 10.0, 2.50, 0.20),
+    "claude-fable-5-1": (10.0, 50.0, 12.50, 0.25),
+    "claude-haiku-4-5-20251001": (1.0, 5.0, 1.25, 0.10),
+}
+
+
+class TestPublishedClaudeRates:
+    @pytest.mark.parametrize("model_id", sorted(_PUBLISHED_CLAUDE_RATES))
+    def test_builtin_rate_matches_published(self, model_id: str) -> None:
+        assert pricing._BUILTIN_RATES[model_id] == pricing.ModelRate(
+            *_PUBLISHED_CLAUDE_RATES[model_id]
+        )
+
+    def test_squad_node_default_models_are_priced(self) -> None:
+        assert squad_node.DEFAULT_CLAUDE_GEN_MODEL in pricing._BUILTIN_RATES
+        assert squad_node.DEFAULT_CLAUDE_JUDGE_MODEL in pricing._BUILTIN_RATES
+
+    def test_generation_and_judge_pass_the_default_ids_to_the_cli(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        seen: list[str] = []
+
+        def fake_run_text(cmd, **_kwargs):
+            seen.append(cmd[cmd.index("--model") + 1])
+            raise OSError("no CLI in tests")
+
+        monkeypatch.setattr(squad_node, "run_text", fake_run_text)
+        monkeypatch.delenv("HYDRA_CLAUDE_MODEL", raising=False)
+
+        squad_node._run_claude_cli("p", cwd=str(tmp_path))
+        verdict = squad_node._claude_critique("a", "r", str(tmp_path))
+        assert seen == ["claude-opus-5-6", "claude-sonnet-5-6"]
+        assert verdict["model"] == "claude-sonnet-5-6"
+
+        monkeypatch.setenv("HYDRA_CLAUDE_MODEL", "from-env")
+        squad_node._run_claude_cli("p", cwd=str(tmp_path))
+        squad_node._run_claude_cli("p", cwd=str(tmp_path), model="explicit")
+        assert seen[2:] == ["from-env", "explicit"]
+
+
+class TestContext1MSuffix:
+    @pytest.fixture(autouse=True)
+    def _isolated_home(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("HYDRA_HOME", str(tmp_path))
+
+    def _override(self, tmp_path: Path, **rates: float) -> None:
+        table = {k: {"input_per_mtok": v, "output_per_mtok": v} for k, v in rates.items()}
+        (tmp_path / "pricing.json").write_text(json.dumps(table), encoding="utf-8")
+
+    def test_suffixed_id_prices_as_its_base(self) -> None:
+        assert pricing.get_rate("claude-opus-5-6[1m]") == pricing.get_rate("claude-opus-5-6")
+        assert pricing.price_call(
+            "claude-opus-5-6[1m]", 1_000_000, 1_000_000
+        ) == pytest.approx(24.0)
+
+    def test_exact_override_wins_over_the_base(self, tmp_path: Path) -> None:
+        self._override(tmp_path, **{"claude-opus-5-6[1m]": 7.0, "claude-opus-5-6": 9.0})
+        assert pricing.get_rate("claude-opus-5-6[1m]") == pricing.ModelRate(7.0, 7.0)
+
+    def test_base_override_wins_over_builtin_base(self, tmp_path: Path) -> None:
+        self._override(tmp_path, **{"claude-opus-5-6": 9.0})
+        assert pricing.get_rate("claude-opus-5-6[1m]") == pricing.ModelRate(9.0, 9.0)
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "no-such-model[1m]",
+            "claude-opus-5-6[1m][1m]",
+            "claude-opus-5-6[2m]",
+            "claude-opus-5-6[1m]x",
+        ],
+    )
+    def test_no_other_fuzzy_matching(self, model_id: str) -> None:
+        assert pricing.get_rate(model_id) is None
+        assert pricing.price_call(model_id, 1000, 1000) is None
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +307,7 @@ class TestPricingOverride:
         # avoids), setting the env var here -- long after pricing was
         # imported at module load -- would have no effect, and the override
         # rate below would never be picked up: this assertion would see the
-        # builtin table's price ($18.0 for 1M/1M sonnet tokens) instead.
+        # builtin table's price ($12.0 for 1M/1M sonnet tokens) instead.
         override = {
             "claude-sonnet-5": {
                 "input_per_mtok": 999.0,
@@ -238,7 +326,7 @@ class TestPricingOverride:
         # _load_override_table, this call raises json.JSONDecodeError instead
         # of returning the builtin-table price.
         cost = pricing.price_call("claude-sonnet-5", 1_000_000, 1_000_000)
-        assert cost == pytest.approx(18.0)
+        assert cost == pytest.approx(12.0)
 
     def test_missing_override_file_falls_back_to_builtin(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setenv("HYDRA_HOME", str(tmp_path / "does-not-exist"))
@@ -283,12 +371,12 @@ class TestPricedCostResolution:
         # FALSIFIABILITY: before this fix, host_bridge did
         # `float(result.get("cost_usd") or 0.0)` unconditionally -- a result
         # with tokens_in=1_000_000/tokens_out=1_000_000/model=claude-sonnet-5
-        # and NO cost_usd key would price at $0.0, not $18.0.
+        # and NO cost_usd key would price at $0.0, not $12.0.
         cursor = self._cursor()
         result = {"tokens_in": 1_000_000, "tokens_out": 1_000_000, "model": "claude-sonnet-5"}
         cost, source = _priced_cost(cursor, result, label="generate")
         assert source == "estimated"
-        assert cost == pytest.approx(18.0)
+        assert cost == pytest.approx(12.0)
         assert cursor["cost_source"] == "estimated"
 
     def test_unmeasured_when_no_cost_and_no_priceable_tokens(self) -> None:
@@ -335,7 +423,7 @@ class TestPricedCostResolution:
         }
         cost, source = _priced_cost(cursor, result, label="generate")
         assert source == "estimated"
-        assert cost == pytest.approx(18.0)
+        assert cost == pytest.approx(12.0)
 
     def test_string_non_finite_tokens_do_not_poison_cursor_accrual(self) -> None:
         """`tokens_in`/`tokens_out` are cast too (`_apply_generate`'s
@@ -407,24 +495,24 @@ class TestMixedProvenanceEstimatedUsd:
         assert gen_cost == pytest.approx(2.50)
 
         # Estimated component: judge reports only tokens+model -> priced by
-        # hydra_core.pricing (Sonnet: 1M in + 1M out = $18.00).
+        # hydra_core.pricing (Sonnet 5: 1M in + 1M out = $12.00).
         judge_result = {
             "tokens_in": 1_000_000, "tokens_out": 1_000_000, "model": "claude-sonnet-5",
         }
         judge_cost, judge_source = _priced_cost(cursor, judge_result, label="judge")
         assert judge_source == "estimated"
-        assert judge_cost == pytest.approx(18.0)
+        assert judge_cost == pytest.approx(12.0)
 
         # The stage's collapsed label is "estimated" (estimated outranks
         # measured), and the stage TOTAL is the sum of both components --
         # exactly what cli.py's charging sites compute and forward.
         assert cursor["cost_source"] == "estimated"
         stage_total = gen_cost + judge_cost
-        assert stage_total == pytest.approx(20.50)
+        assert stage_total == pytest.approx(14.50)
 
         # `_priced_cost` tracked the estimated-only component separately.
         estimated_component = float(cursor.get("estimated_cost_usd") or 0.0)
-        assert estimated_component == pytest.approx(18.0)
+        assert estimated_component == pytest.approx(12.0)
 
         # Charge exactly as cli.py's _cmd_attended_submit / recover-stalled
         # sites do: pass the per-component figure through charge_and_gate's
@@ -437,11 +525,11 @@ class TestMixedProvenanceEstimatedUsd:
         )
 
         # spent_usd must still receive the FULL stage total.
-        assert state.budget.spent_usd == pytest.approx(20.50)
-        # estimated_usd must equal ONLY the estimated component ($18.00), NOT
-        # the mixed stage total ($20.50). This is the assertion that fails
-        # against the pre-fix code, which reads estimated_usd == 20.50 here.
-        assert state.budget.estimated_usd == pytest.approx(18.0)
+        assert state.budget.spent_usd == pytest.approx(14.50)
+        # estimated_usd must equal ONLY the estimated component ($12.00), NOT
+        # the mixed stage total ($14.50). This is the assertion that fails
+        # against the pre-fix code, which reads estimated_usd == 14.50 here.
+        assert state.budget.estimated_usd == pytest.approx(12.0)
 
     def test_wholly_measured_stage_leaves_estimated_usd_at_zero(self) -> None:
         cursor: dict = {"stage_id": "s2", "project_path": ".", "workflow_id": None}
@@ -469,5 +557,5 @@ class TestMixedProvenanceEstimatedUsd:
             state, gen_cost, 2_000_000,
             source=cursor["cost_source"], estimated_usd=estimated_component,
         )
-        assert state.budget.spent_usd == pytest.approx(18.0)
+        assert state.budget.spent_usd == pytest.approx(12.0)
         assert state.budget.estimated_usd == pytest.approx(state.budget.spent_usd)

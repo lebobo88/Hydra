@@ -8312,7 +8312,7 @@ _KNOWN_PHASES = frozenset([
 ])
 
 # Model-id charset: alphanumeric plus hyphen, dot, underscore, slash, colon.
-# Covers ids like "claude-sonnet-4-6", "gpt-4o", "gemini-2-flash", "openai/o3".
+# Covers ids like "claude-sonnet-5-6", "gpt-4o", "gemini-2-flash", "openai/o3".
 # Max 128 chars so no argv token can be unreasonably long.
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-_./:]{0,127}$")
 
@@ -9364,7 +9364,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="MODEL_ID",
         help=(
-            "Model id to use instead of the original (e.g. 'claude-sonnet-4-6'). "
+            "Model id to use instead of the original (e.g. 'claude-opus-5-6'). "
             "Must match [A-Za-z0-9][A-Za-z0-9\\-_./:]{{0,127}}."
         ),
     )
