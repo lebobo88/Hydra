@@ -295,13 +295,16 @@ def test_breakaway_is_allowed_only_where_it_already_was(in_job, current, ours):
 def test_prune_keeps_a_running_session_however_old(tmp_path):
     root = tmp_path / "vg"
     marker = root / "aaaaaaaaaaaa" / vendor_guard.MARKER
-    marker.parent.mkdir(parents=True)
+    stand_in = marker.parent / "bin" / "claude"
+    stand_in.parent.mkdir(parents=True)
+    stand_in.touch()
     marker.touch()
     old = marker.stat().st_mtime - 30 * 24 * 3600
     os.utime(marker, (old, old))
     with plugin.hold(marker):
         plugin.prune(root)
-        assert marker.exists()
+        # Not just the open marker, which Windows would keep anyway.
+        assert stand_in.exists()
     plugin.prune(root)
     assert not marker.parent.exists()
 
