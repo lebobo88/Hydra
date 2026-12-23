@@ -1,6 +1,7 @@
 """Refuse to start a real vendor CLI from the test suite (Hydra#246).
 
-The suite has two layers against starting ``claude``, ``codex`` or ``agy``.
+The suite has two layers against starting ``claude``, ``codex`` or ``agy``, and
+a third on Windows.
 
 **This module, in process.** Under ``HYDRA_TEST_NO_DAEMONS=1`` -- the switch
 that already stops the dispatcher forking stdio daemons (E2-26) -- a start
@@ -19,6 +20,8 @@ fails says so in the session log, which fails the run.
 A shell's command line is read too (``bash -lc``, ``cmd /k``, ``pwsh -co``, a
 positional ``powershell`` command), including a program behind ``VAR=value``,
 ``call``, ``start``, ``exec``, ``env`` or ``&``. Matching is by program name.
+On Windows the hook also refuses any program that sits beside a real vendor
+``.exe`` or ``.com``, because that program would find it first by bare name.
 
 **Stand-ins on PATH.** ``tests/_vendor_guard_plugin.py`` writes refusing
 ``claude``, ``codex`` and ``agy`` stand-ins for each session and puts them first
@@ -28,32 +31,57 @@ inside pip (a bare name handed to ``CreateProcess`` finds nothing else). A
 session that cannot build the ``.exe`` ones does not start. On Windows it also
 drops the ``PATH`` directories holding a real CLI, and refuses to start if a
 real ``.exe`` or ``.com`` would still win: in a directory it has to keep, or in
-one ``CreateProcess`` searches before ``PATH``. The stand-ins stay after the
-session, so a process that outlives it is still refused; a later session removes
-them once they are a day old.
+one ``CreateProcess`` searches before ``PATH``. It sets
+``NoDefaultCurrentDirectoryInExePath``, after which ``CreateProcess``, cmd and
+node no longer look in the working directory (``Start-Process`` still does). The
+stand-ins stay after the session, so a process that outlives it is still
+refused; a later session removes them once the session has ended and is a day
+old.
 
-Both layers report to the session's log. A stand-in has the path written into
+**The process watcher (Windows).** ``tests/_vendor_guard_watcher.py`` puts the
+pytest process in a job object and terminates any descendant whose image is
+``claude``, ``codex`` or ``agy`` (``.exe``/``.com``) and not a stand-in, however
+it was launched. It is a backstop: it acts just after the process is created,
+so a real CLI may run briefly. A session that cannot set it up does not start.
+
+All layers report to the session's log. A stand-in has the path written into
 it. This hook gets it from ``HYDRA_TEST_VENDOR_LOG``, which a Python child
 started under the suite can also recover through its ``PYTHONPATH``. A process
 without a usable log writes the attempt to stderr and still refuses.
 
 Once installed the hook stays armed for the life of the process, so a test that
 deletes the variable to exercise a gateway path keeps the protection. The only
-opt-out is the ``live_daemon`` marker (:func:`suspended`, and the original
-``PATH``). With the variable unset at import the hook is not installed.
+opt-out is the ``live_daemon`` marker (:func:`suspended`, the original ``PATH``,
+and no watcher action on a child of pytest created while the test runs, or on
+that child's descendants). With the variable unset at import the hook is not
+installed.
 
-Out of scope:
+Limits:
 
-* An absolute path to a real CLI, started by a process this hook cannot see
-  (``-I``, ``-S``, ``-E``, a replaced ``PYTHONPATH``, anything not Python).
-* A replaced ``PATH``, including a login shell (``bash -l``) whose profile puts
-  a real CLI's directory back on it. No test starts a login shell.
-* A caller whose cwd, or own directory, itself holds a real CLI: Windows looks
-  there before ``PATH``. The interpreter's, the needed tools' and the checkout's
-  directories are checked at startup.
-* Reporting an attempt made by a process that outlives pytest. It is still
-  refused and written to its session's log, but nothing reads that log, and
-  after a day a later session removes it and the stand-ins.
+* The watcher matches image names. A CLI that runs as another program (an npm
+  ``claude`` is ``node.exe``) or a renamed copy is not seen by it. The other two
+  layers still cover the names on the command line and on ``PATH``.
+* Its window: the process exists, and may have done something, before it is
+  terminated. Processes it has started by then are terminated only if they are
+  vendor-named too.
+* A process that has exited, with no handle to it left anywhere, cannot be
+  opened when the watcher gets to it: nothing is recorded, not even its name.
+  Windows also does not guarantee job notifications; each test's teardown lists
+  the job, which catches only what is still running.
+* Not in the job, so not watched: a child created with
+  ``CREATE_BREAKAWAY_FROM_JOB`` (``proc.popen_detached``, used for smoke jobs)
+  where the surrounding jobs let it leave, with its descendants; a process
+  started for the caller by a service (WMI, the task scheduler, COM, elevation).
+  A surrounding job that lets children break away silently no longer does so for
+  the suite's other children: they stay in it.
+* Off Windows there is no watcher: an absolute path to a real CLI, or a replaced
+  ``PATH`` (``bash -l`` included), in a process this hook cannot see (``-I``,
+  ``-S``, ``-E``, a replaced ``PYTHONPATH``, anything not Python) is not caught.
+* After pytest exits nothing watches, and nothing reads the log. A surviving
+  process still meets the stand-ins until a later session removes them, a day
+  or more on.
+* A live_daemon test's descendant is no longer recognised if an intermediate
+  parent exited unseen; it is then terminated like any other.
 
 This hook alone, in a child that lost both ``HYDRA_TEST_VENDOR_LOG`` and the
 ``PYTHONPATH`` it is recovered from, refuses and says so on stderr only. The
@@ -64,17 +92,21 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shutil
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-__all__ = ["VendorCLIBlocked", "install", "set_session_log", "suspended", "drain"]
+__all__ = ["VendorCLIBlocked", "install", "set_session_log", "suspended", "record", "drain"]
 
 ENABLE_ENV = "HYDRA_TEST_NO_DAEMONS"
 LOG_ENV = "HYDRA_TEST_VENDOR_LOG"
 VENDOR_CLIS = frozenset({"claude", "codex", "agy"})
+# A file the suite puts beside a session's stand-in directory.
+MARKER = "hydra-vendor-guard"
 
+_NATIVE = (".exe", ".com")  # what Windows starts by bare name
 _SUFFIXES = (".exe", ".cmd", ".bat", ".ps1", ".com")
 _POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh"})
 _POWERSHELLS = frozenset({"powershell", "pwsh"})
@@ -227,11 +259,39 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _block(program: str, cwd: Any) -> None:
-    message = (
-        f"refused to start vendor CLI {program!r} (cwd={cwd!r}) under "
-        f"{ENABLE_ENV}=1; give the test a fake, or mark it live_daemon"
-    )
+def _real_cli_beside(program: str, cwd: Any) -> str | None:
+    """A real vendor executable in ``program``'s own directory (Windows).
+
+    Windows looks there first when the program starts another by bare name.
+    A session's stand-in directory does not count.
+    """
+    if os.name != "nt":
+        return None
+    program = program.strip("\"'")
+    if not os.path.splitext(program)[1]:
+        program += ".exe"
+    if os.path.dirname(program):
+        # CreateProcess resolves a relative path against this process's cwd,
+        # a shell against the child's.
+        paths = [program, os.path.join(os.fsdecode(cwd or os.curdir), program)]
+    else:
+        paths = [shutil.which(program) or ""]
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        folder = os.path.dirname(os.path.abspath(path))
+        if os.path.isfile(os.path.join(folder, os.pardir, MARKER)):
+            continue
+        for name in sorted(VENDOR_CLIS):
+            for suffix in _NATIVE:
+                beside = os.path.join(folder, name + suffix)
+                if os.path.isfile(beside):
+                    return beside
+    return None
+
+
+def record(message: str) -> None:
+    """Note an attempt, here and in the session's log."""
     _attempts.append(message)
     target = _log or os.environ.get(LOG_ENV)
     try:
@@ -241,6 +301,14 @@ def _block(program: str, cwd: Any) -> None:
             fh.write(f"{os.getpid()}\t{message}\n")
     except OSError as exc:
         sys.stderr.write(f"vendor guard: {message} (not logged: {exc})\n")
+
+
+def _block(what: str, cwd: Any) -> None:
+    message = (
+        f"refused to start {what} (cwd={cwd!r}) under "
+        f"{ENABLE_ENV}=1; give the test a fake, or mark it live_daemon"
+    )
+    record(message)
     raise VendorCLIBlocked(message)
 
 
@@ -255,7 +323,11 @@ def _hook(event: str, event_args: tuple) -> None:
         programs = _programs(executable, args)
     for program in programs:
         if _stem(program) in VENDOR_CLIS:
-            _block(program, cwd)
+            _block(f"vendor CLI {program!r}", cwd)
+    for program in programs:
+        beside = _real_cli_beside(program, cwd)
+        if beside:
+            _block(f"{program!r}, which sits beside the real {beside!r}", cwd)
 
 
 def install() -> None:

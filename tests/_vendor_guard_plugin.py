@@ -1,6 +1,8 @@
 """Fail any test that tried to start a real vendor CLI (Hydra#246).
 
-Also writes this session's refusing stand-ins and puts them first on ``PATH``.
+Also writes this session's refusing stand-ins and puts them first on ``PATH``
+and, on Windows, starts the process watcher and stops the working directory
+being searched for programs.
 
 ``tests/conftest.py`` imports these hooks; ``test_vendor_cli_guard.py`` loads
 the module into nested pytest runs with ``-p``. See
@@ -21,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+import _vendor_guard_watcher
 from hydra_core import vendor_guard
 
 _TESTS = Path(__file__).resolve().parent
@@ -31,7 +34,11 @@ _ROOT = Path(os.environ.get("HYDRA_TEST_VENDOR_ROOT")
 _NEEDED = ("python", "python3", "py", "git", "node", "bash", "sh", "pwsh", "powershell")
 _SUFFIXES = ("", ".exe", ".com", ".cmd", ".bat", ".ps1")
 _NATIVE = (".exe", ".com")  # what CreateProcess and node start by bare name
-_MARKER = "hydra-vendor-guard"  # marks a directory as ours, and dates it
+_MARKER = vendor_guard.MARKER  # marks a directory as ours, and dates it
+# Variable naming the registry files of this session and those that started it.
+_sessions_var = "HYDRA_TEST_VENDOR_SESSIONS"
+# Windows: stops CreateProcess, cmd and node looking in the working directory.
+_no_cwd_var = "NoDefaultCurrentDirectoryInExePath"
 
 # The stand-ins. @LOG@ is the session's log, quoted for each language, so that
 # recording does not depend on the child's environment.
@@ -87,8 +94,16 @@ def build_launchers(target: Path, script: str) -> None:
             raise OSError(f"no {name}.exe was written")
 
 
+def _register(kind: str, value: str, registries: Iterable[Path]) -> None:
+    """Tell the watchers reading ``registries`` what to leave alone."""
+    for registry in registries:
+        with contextlib.suppress(OSError), open(registry, "a", encoding="utf-8") as fh:
+            fh.write(f"{kind}\t{value}\n")
+
+
 def write_stand_ins(target: Path, log: Path, windows: bool = os.name == "nt") -> None:
     target.mkdir(parents=True, exist_ok=True)
+    _register("dir", str(target), [*_ANCESTORS, _REGISTRY])
     for name in sorted(vendor_guard.VENDOR_CLIS):
         message = _MESSAGE.replace("@NAME@", name)
         script = target / name
@@ -161,8 +176,39 @@ def _is_link(path: str) -> bool:
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _lock(fh) -> None:
+    """Take ``fh``'s lock or raise ``OSError``. It goes when the file closes."""
+    if os.name == "nt":
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def hold(marker: Path):
+    """Mark a session as running, for as long as the returned file is open."""
+    fh = open(marker, "ab")
+    _lock(fh)
+    return fh
+
+
+def _running(marker: str) -> bool:
+    try:
+        with hold(Path(marker)):
+            return False
+    except OSError:
+        return True
+
+
 def prune(root: Path, max_age: float = 24 * 3600) -> None:
-    """Remove old session directories and logs of ours under ``root``."""
+    """Remove old session directories and logs of ours under ``root``.
+
+    A directory whose session is still running is kept, however old.
+    """
     cutoff = time.time() - max_age
     with contextlib.suppress(OSError):
         for entry in list(os.scandir(root)):
@@ -170,7 +216,8 @@ def prune(root: Path, max_age: float = 24 * 3600) -> None:
                 if _is_link(entry.path):
                     continue
                 if re.fullmatch(r"[0-9a-f]{12}", entry.name):
-                    if os.lstat(os.path.join(entry.path, _MARKER)).st_mtime < cutoff:
+                    marker = os.path.join(entry.path, _MARKER)
+                    if os.lstat(marker).st_mtime < cutoff and not _running(marker):
                         shutil.rmtree(entry.path, ignore_errors=True)
                 elif re.fullmatch(r"[0-9a-f]{32}\.log", entry.name):
                     if os.lstat(entry.path).st_mtime < cutoff:
@@ -191,9 +238,16 @@ _suite_path = suite_path(_ORIGINAL_PATH, _BIN, first=searched_first(
     _TESTS.parent, os.environ.get("SystemRoot", r"C:\Windows")))
 _SESSION.mkdir(parents=True)
 (_SESSION / _MARKER).touch()
+_ALIVE = hold(_SESSION / _MARKER)  # held for the life of this process
 (_SESSION / "vendor-guard-log").write_text(str(_LOG), encoding="utf-8")
+_REGISTRY = _SESSION / "session.tsv"
+_ANCESTORS = [Path(p) for p in os.environ.get(_sessions_var, "").split(os.pathsep) if p]
+os.environ[_sessions_var] = os.pathsep.join(map(str, [*_ANCESTORS, _REGISTRY]))
 write_stand_ins(Path(_BIN), _LOG)
 os.environ["PATH"] = _suite_path
+_original_no_cwd = os.environ.get(_no_cwd_var)
+if os.name == "nt":
+    os.environ[_no_cwd_var] = "1"
 
 # Children inherit both: the shim that arms the guard in them, and the directory
 # where it finds this session's log if the variable naming it is gone.
@@ -203,24 +257,56 @@ os.environ["PYTHONPATH"] = os.pathsep.join(
 vendor_guard.install()
 vendor_guard.set_session_log(_LOG)
 
+WATCHER = None
+if os.name == "nt":
+    _JOB = f"Local\\hydra-vendor-guard-{uuid.uuid4().hex}"
+    try:
+        WATCHER = _vendor_guard_watcher.Watcher(vendor_guard.record, _REGISTRY, _JOB)
+    except Exception as exc:
+        raise pytest.UsageError(
+            f"vendor guard: could not set up the process watcher: {exc!r} (Hydra#246).") from exc
+    _register("job", _JOB, _ANCESTORS)
+
+
+def drain() -> list[str]:
+    """Attempts not yet reported, once the watcher has caught up."""
+    if WATCHER:
+        WATCHER.sync()
+    return vendor_guard.drain()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item):
+    """The watcher spares what a ``live_daemon`` test starts."""
+    live = WATCHER is not None and item.get_closest_marker("live_daemon") is not None
+    if live:
+        WATCHER.open_window()
+    try:
+        yield
+    finally:
+        if live:
+            WATCHER.close_window()
+
 
 @pytest.fixture(autouse=True)
 def _vendor_cli_guard(request, monkeypatch):
     if request.node.get_closest_marker("live_daemon") is not None:
         monkeypatch.delenv(vendor_guard.ENABLE_ENV, raising=False)
         monkeypatch.setenv("PATH", _ORIGINAL_PATH)
+        if _original_no_cwd is None:
+            monkeypatch.delenv(_no_cwd_var, raising=False)
         with vendor_guard.suspended():
             yield
         return
     yield
-    attempts = vendor_guard.drain()
+    attempts = drain()
     if attempts:
         pytest.fail("\n".join(attempts), pytrace=False)
 
 
 def pytest_sessionfinish(session, exitstatus):
     """Catch attempts made after the last teardown."""
-    attempts = vendor_guard.drain()
+    attempts = drain()
     if attempts:
         print("\n" + "\n".join(attempts))
         session.exitstatus = pytest.ExitCode.TESTS_FAILED

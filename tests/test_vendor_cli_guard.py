@@ -363,7 +363,7 @@ def _refused(later_fakes: Path, argv: list[str], *, count: int = 1,
                    stdin=subprocess.DEVNULL, timeout=60)
     said = res.stdout + res.stderr
     assert not later_fakes.exists(), said
-    attempts = vendor_guard.drain()
+    attempts = plugin.drain()  # the watcher too: it must have left them alone
     assert len(attempts) == count, (attempts, said)
     assert all(a.startswith("[child process stand-in] refused to start vendor CLI")
                for a in attempts), attempts
