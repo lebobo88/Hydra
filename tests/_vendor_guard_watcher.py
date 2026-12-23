@@ -7,7 +7,8 @@ image is ``claude``, ``codex`` or ``agy`` (``.exe``/``.com``) and is not a
 stand-in.
 
 This is a backstop. It acts just after a process is created, so a real CLI may
-run briefly first.
+run briefly first. It can also act before the caller's ``CreateProcess`` has
+returned, and that call then raises ``OSError`` instead of returning a process.
 
 A process is only touched through a handle opened first, on which both its image
 and its membership of this job were checked. Nothing is looked up by name, and
