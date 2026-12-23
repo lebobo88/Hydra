@@ -11,8 +11,17 @@ run briefly first. It can also act before the caller's ``CreateProcess`` has
 returned, and that call then raises ``OSError`` instead of returning a process.
 
 A process is only touched through a handle opened first, on which both its image
-and its membership of this job were checked. Nothing is looked up by name, and
-the job has no limit that changes how a process lives or dies.
+and its membership of this job were checked. Nothing is looked up by name.
+
+The job has no limits at all, so it kills nothing when pytest exits. Being in it
+does change two things for the processes under pytest. None can leave it:
+``CreateProcess`` with ``CREATE_BREAKAWAY_FROM_JOB`` fails with access denied
+(``proc.popen_detached`` then retries without the flag). And a surrounding job
+that children could leave, by asking or silently, now keeps them too, so they
+die with it if it is torn down.
+
+A process a service starts for the caller (WMI, the task scheduler, COM,
+elevation) is not a descendant and is not in the job.
 """
 from __future__ import annotations
 
@@ -29,8 +38,7 @@ from hydra_core import vendor_guard
 KILL_EXIT_CODE = 98  # the stand-ins use 97
 
 _TERMINATE, _QUERY = 0x0001, 0x1000  # process access rights
-_BREAKAWAY_OK, _SILENT_BREAKAWAY_OK = 0x800, 0x1000
-_PID_LIST, _PORT, _EXTENDED_LIMITS = 3, 7, 9  # job information classes
+_PID_LIST, _PORT = 3, 7  # job information classes
 _NEW_PROCESS = 6
 _SYNC_KEY = 1  # completion key of our own messages
 _JOB_QUERY = 0x0004
@@ -40,26 +48,9 @@ class _Port(ctypes.Structure):
     _fields_ = [("key", ctypes.c_void_p), ("port", wintypes.HANDLE)]
 
 
-class _Limits(ctypes.Structure):
-    """``JOBOBJECT_EXTENDED_LIMIT_INFORMATION``; only the flags are used."""
-
-    _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
-                ("flags", wintypes.DWORD),
-                ("rest", ctypes.c_byte * (124 if ctypes.sizeof(ctypes.c_void_p) == 8 else 92))]
-
-
 class _PidList(ctypes.Structure):
     _fields_ = [("assigned", wintypes.DWORD), ("count", wintypes.DWORD),
                 ("pids", ctypes.c_size_t * 8192)]
-
-
-def limit_flags(in_job: bool, current: int) -> int:
-    """Allow breakaway from our job exactly when it was allowed without it.
-
-    ``CREATE_BREAKAWAY_FROM_JOB`` then succeeds or fails as it did before.
-    """
-    allowed = not in_job or current & (_BREAKAWAY_OK | _SILENT_BREAKAWAY_OK)
-    return _BREAKAWAY_OK if allowed else 0
 
 
 def _kernel32() -> ctypes.WinDLL:
@@ -109,23 +100,13 @@ class Watcher:
         self._exempt: dict[int, int] = {}  # pid -> creation time
         self._waiting: deque[threading.Event] = deque()
 
-        this = k.GetCurrentProcess()
-        in_job, current = wintypes.BOOL(), _Limits()
-        self._check(k.IsProcessInJob(this, None, ctypes.byref(in_job)))
-        if in_job:
-            self._check(k.QueryInformationJobObject(
-                None, _EXTENDED_LIMITS, ctypes.byref(current), ctypes.sizeof(current), None))
-        self.flags = limit_flags(bool(in_job), current.flags)
-
+        # No limits are set, so nothing can break away from this job.
         self._job = self._check(k.CreateJobObjectW(None, name))
-        limits = _Limits(flags=self.flags)
-        self._check(k.SetInformationJobObject(
-            self._job, _EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)))
         self._port = self._check(k.CreateIoCompletionPort(wintypes.HANDLE(-1), None, 0, 1))
         port = _Port(None, self._port)
         self._check(k.SetInformationJobObject(
             self._job, _PORT, ctypes.byref(port), ctypes.sizeof(port)))
-        self._check(k.AssignProcessToJobObject(self._job, this))
+        self._check(k.AssignProcessToJobObject(self._job, k.GetCurrentProcess()))
         threading.Thread(target=self._run, name="vendor-guard-watcher", daemon=True).start()
 
     def _check(self, result):
@@ -163,8 +144,13 @@ class Watcher:
     def _reconcile(self) -> None:
         """Inspect every process in the job; notifications can be lost."""
         listed = _PidList()
-        self._k.QueryInformationJobObject(
+        ok = self._k.QueryInformationJobObject(
             self._job, _PID_LIST, ctypes.byref(listed), ctypes.sizeof(listed), None)
+        error = ctypes.get_last_error()
+        if not ok or listed.count < listed.assigned:  # part of the run is unwatched
+            self._report(
+                f"process watcher failed: could not list the job (error {0 if ok else error}, "
+                f"{listed.count} of {listed.assigned} processes)")
         for pid in listed.pids[:listed.count]:
             self._inspect(pid)
 

@@ -44,6 +44,14 @@ pytest process in a job object and terminates any descendant whose image is
 it was launched. It is a backstop: it acts just after the process is created,
 so a real CLI may run briefly. A session that cannot set it up does not start.
 
+The job sets no limits, so it kills nothing when pytest exits, but it does
+affect the processes under pytest. None can leave it:
+``CREATE_BREAKAWAY_FROM_JOB`` fails with access denied, and
+``proc.popen_detached`` (used for smoke jobs) retries without the flag, so its
+child is watched like any other. A surrounding job that a child could have left,
+by asking or silently, keeps it as well, so it dies with that job if the host or
+CI runner tears it down.
+
 All layers report to the session's log. A stand-in has the path written into
 it. This hook gets it from ``HYDRA_TEST_VENDOR_LOG``, which a Python child
 started under the suite can also recover through its ``PYTHONPATH``. A process
@@ -68,12 +76,9 @@ Limits:
   opened when the watcher gets to it: nothing is recorded, not even its name.
   Windows also does not guarantee job notifications; each test's teardown lists
   the job, which catches only what is still running.
-* Not in the job, so not watched: a child created with
-  ``CREATE_BREAKAWAY_FROM_JOB`` (``proc.popen_detached``, used for smoke jobs)
-  where the surrounding jobs let it leave, with its descendants; a process
-  started for the caller by a service (WMI, the task scheduler, COM, elevation).
-  A surrounding job that lets children break away silently no longer does so for
-  the suite's other children: they stay in it.
+* A process a service starts for the caller (WMI, the task scheduler, COM,
+  elevation) is not a descendant of pytest, so it is not in the job and not
+  watched.
 * Off Windows there is no watcher: an absolute path to a real CLI, or a replaced
   ``PATH`` (``bash -l`` included), in a process this hook cannot see (``-I``,
   ``-S``, ``-E``, a replaced ``PYTHONPATH``, anything not Python) is not caught.
