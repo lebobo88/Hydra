@@ -43,6 +43,11 @@ Environment overrides used, and where each is resolved:
 A test that genuinely needs a live daemon carries ``@pytest.mark.live_daemon``.
 Those tests are skipped by default and run with ``pytest -m live_daemon``,
 which also lifts the spawn guard for the marked test only.
+
+The same variable arms ``hydra_core.vendor_guard``, which refuses to start a
+real ``claude``, ``codex`` or ``agy`` process (Hydra#246). Refusing stand-ins
+for the three, written for each session, are also put first on the suite's
+``PATH``.
 """
 from __future__ import annotations
 
@@ -111,6 +116,10 @@ def _install_hermetic_env() -> dict[str, str]:
 
 
 HERMETIC_ENV = _install_hermetic_env()
+
+# Hydra#246: fail any test that tries to start a real claude / codex / agy.
+# Imported after the env above, which is what arms the guard.
+from _vendor_guard_plugin import _vendor_cli_guard, pytest_sessionfinish  # noqa: E402,F401
 
 
 def pytest_collection_modifyitems(config, items):
