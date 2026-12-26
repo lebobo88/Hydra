@@ -284,11 +284,13 @@ _CODEX_JS = "node_modules/@openai/codex/bin/codex.js"
 @pytest.mark.parametrize("how", ["list", "relative", "shell", "python"])
 def test_the_hook_refuses_a_vendor_script(tmp_path, how):
     marker = tmp_path / "ran"
-    script = _script(tmp_path, "claude.py" if how == "python" else _CODEX_JS, marker, 0.0)
+    relative = {"python": "claude.py",  # only the cwd says whose cli.js this is
+                "relative": "node_modules/@anthropic-ai/claude-code/cli.js"}.get(how, _CODEX_JS)
+    script = _script(tmp_path, relative, marker, 0.0)
     argv: object = ["node", str(script)]
     kwargs: dict = {}
     if how == "relative":
-        argv, kwargs = ["node", "codex.js"], {"cwd": str(script.parent)}
+        argv, kwargs = ["node", "cli.js"], {"cwd": str(script.parent)}
     elif how == "shell":
         argv, kwargs = f'node "{script}"', {"shell": True}
     elif how == "python":
