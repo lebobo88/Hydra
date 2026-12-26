@@ -397,8 +397,10 @@ def test_kill_process_tree_reaches_grandchild(tmp_path):
         "time.sleep(120)\n",
         encoding="utf-8",
     )
-    from hydra_core.proc import detached_popen_kwargs
-    proc = subprocess.Popen([sys.executable, str(script)], **detached_popen_kwargs())
+    # popen_detached, not the raw flags: under the suite's job object breakaway
+    # is denied, and only popen_detached retries without it (Hydra#246).
+    from hydra_core.proc import popen_detached
+    proc = popen_detached([sys.executable, str(script)])
     try:
         deadline = time.time() + 10
         pids = None
