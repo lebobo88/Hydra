@@ -221,6 +221,9 @@ VENDOR_SCRIPTS = [
     ["python", "-W", "ignore", "-IS", r"C:\my tools\Claude.PY"],
     ["pythonw.exe", "-Xutf8", "agy.pyw"],
     ["python3.14", "/x/codex.py"],
+    # Only the package says whose these are, however its path is spelled.
+    ["node", "C:/x/node_modules//@openai/./codex/bin/other.js"],
+    ["node", "x\\node_modules\\@anthropic-ai\\\\claude-code\\cli.js"],
 ]
 INNOCENT = [
     ["python", "-m", "pytest", "tests/test_codex_x.py"],
