@@ -375,11 +375,43 @@ def _unguarded(code: str, flag: str = "-I") -> list[str]:
     return [sys.executable, flag, "-c", code]
 
 
-def _bash() -> str:
+def find_bash() -> str | None:
+    """A bash that shares this environment's ``PATH``.
+
+    On Windows that is Git's, found from ``git.exe``. Never the ``System32`` or
+    ``WindowsApps`` launcher, which start WSL.
+    """
+    git = shutil.which("git") if os.name == "nt" else None
+    for parent in Path(git).resolve().parents[:3] if git else ():
+        if (parent / "bin" / "bash.exe").is_file():
+            return str(parent / "bin" / "bash.exe")
     bash = shutil.which("bash")
-    if not bash or "system32" in bash.lower():
+    if bash and not {"system32", "windowsapps"} & {p.lower() for p in Path(bash).parts}:
+        return bash
+    return None
+
+
+def _bash() -> str:
+    bash = find_bash()
+    if not bash:
         pytest.skip("no bash (WSL's does not share this PATH)")
     return bash
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the WSL launchers are Windows only")
+def test_finds_gits_bash_and_never_the_wsl_launcher(tmp_path, monkeypatch):
+    found: dict[str, str] = {}
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: found.get(name))
+    for folder in ("System32", "Microsoft/WindowsApps"):
+        found["bash"] = str(tmp_path / folder / "bash.exe")
+        assert find_bash() is None
+    git = tmp_path / "Git"
+    for file in ("cmd/git.exe", "mingw64/bin/git.exe", "bin/bash.exe"):
+        (git / file).parent.mkdir(parents=True, exist_ok=True)
+        (git / file).touch()
+    for file in ("cmd/git.exe", "mingw64/bin/git.exe"):
+        found["git"] = str(git / file)
+        assert Path(find_bash()) == (git / "bin" / "bash.exe").resolve()
 
 
 @pytest.mark.parametrize("name", CLIS)
@@ -431,6 +463,9 @@ def test_stand_in_that_cannot_log_still_refuses_and_says_so(tmp_path, kind):
 
 
 def test_stand_ins_log_into_an_awkward_path(tmp_path):
+    bash = find_bash()
+    through_bash = (f"        argvs += [[{bash!r}, os.path.join(bindir, 'agy')]]\n"
+                    if bash else "")
     res = _nested_pytest(tmp_path, (
         "import os, shutil, subprocess, sys\n"
         "from hydra_core import vendor_guard\n\n"
@@ -441,7 +476,8 @@ def test_stand_ins_log_into_an_awkward_path(tmp_path):
         "    argvs = [[shutil.which('claude')]]\n"
         "    if os.name == 'nt':\n"
         "        # By name: cmd would expand a %TEMP% written on its command line.\n"
-        "        argvs += [['codex.cmd'], [shutil.which('bash'), os.path.join(bindir, 'agy')]]\n"
+        "        argvs += [['codex.cmd']]\n"
+        + through_bash +
         "    for argv in argvs:\n"
         "        code = f'import subprocess; subprocess.run({argv!r})'\n"
         "        res = subprocess.run([sys.executable, '-I', '-c', code], env=env,\n"

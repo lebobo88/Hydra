@@ -207,6 +207,158 @@ def test_a_watcher_that_cannot_start_stops_the_session(tmp_path):
     assert "could not set up the process watcher" in said and "no job for you" in said, said
 
 
+# -- CLIs that run inside a script host ----------------------------------------
+
+_SHIM = r"C:\Users\x\AppData\Roaming\npm" + "\\\\node_modules\\@openai\\codex\\bin\\codex.js"
+
+VENDOR_SCRIPTS = [
+    ["node", _SHIM, "exec"],  # as codex.cmd builds it, with a doubled separator
+    ["node.exe", "C:/p/NODE_MODULES/@Anthropic-AI/Claude-Code/cli.js"],
+    ["node", "--require", "hook.js", "--", "node_modules/@openai/codex/bin/codex.js"],
+    ["node", "--max-old-space-size=4096", "/x/claude.mjs"],
+    ["bun", "run", "/x/codex.ts"],
+    ["deno", "run", "--allow-all", "-c", "deno.json", "claude.ts"],
+    ["python", "-W", "ignore", "-IS", r"C:\my tools\Claude.PY"],
+    ["pythonw.exe", "-Xutf8", "agy.pyw"],
+    ["python3.14", "/x/codex.py"],
+]
+INNOCENT = [
+    ["python", "-m", "pytest", "tests/test_codex_x.py"],
+    ["node", "other.js", "--model", "claude"],
+    ["git", "commit", "-m", "claude"],
+    ["python", "tool.py", "codex.py"],
+    ["python", "-c", "print()", "claude.py"],
+    ["python", "-Ic", "pass", "codex.py"],
+    ["node", "-e", "1", "codex.js"],
+    ["node", "--require", "claude.js", "other.js"],
+    ["node", "claude-tools.js"],
+    ["node", "node_modules/@openai/other/codex-like.js"],
+    ["node", "codex"],
+    ["python"],
+]
+
+
+@pytest.mark.parametrize("joined", [False, True], ids=["list", "command-line"])
+@pytest.mark.parametrize("argv", VENDOR_SCRIPTS, ids=subprocess.list2cmdline)
+def test_finds_the_vendor_script_a_host_runs(argv, joined):
+    if joined:
+        argv = vendor_guard.split_command_line(subprocess.list2cmdline(argv))
+    assert vendor_guard.vendor_script(argv[0], argv)
+
+
+@pytest.mark.parametrize("joined", [False, True], ids=["list", "command-line"])
+@pytest.mark.parametrize("argv", INNOCENT, ids=subprocess.list2cmdline)
+def test_reads_only_the_script_argument(argv, joined):
+    if joined:
+        argv = vendor_guard.split_command_line(subprocess.list2cmdline(argv))
+    assert vendor_guard.vendor_script(argv[0], argv) is None
+
+
+def _script(folder: Path, relative: str, marker: Path, after: float = 2.0) -> Path:
+    """A fake CLI script that writes ``marker`` after a delay."""
+    path = folder / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    millis = int(after * 1000)
+    if path.suffix == ".py":
+        text = _writes(marker, after)
+    elif path.suffix == ".mjs":
+        text = ("import fs from 'node:fs';\n"
+                f"setTimeout(() => fs.writeFileSync({json.dumps(str(marker))}, ''), {millis});\n")
+    else:
+        text = ("setTimeout(() => require('fs')"
+                f".writeFileSync({json.dumps(str(marker))}, ''), {millis});\n")
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _node() -> str:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    return node
+
+
+_CODEX_JS = "node_modules/@openai/codex/bin/codex.js"
+
+
+@pytest.mark.parametrize("how", ["list", "relative", "shell", "python"])
+def test_the_hook_refuses_a_vendor_script(tmp_path, how):
+    marker = tmp_path / "ran"
+    script = _script(tmp_path, "claude.py" if how == "python" else _CODEX_JS, marker, 0.0)
+    argv: object = ["node", str(script)]
+    kwargs: dict = {}
+    if how == "relative":
+        argv, kwargs = ["node", "codex.js"], {"cwd": str(script.parent)}
+    elif how == "shell":
+        argv, kwargs = f'node "{script}"', {"shell": True}
+    elif how == "python":
+        argv = [sys.executable, str(script)]
+    with pytest.raises(vendor_guard.VendorCLIBlocked):
+        subprocess.run(argv, stdin=subprocess.DEVNULL, timeout=30, **kwargs)
+    (attempt,) = vendor_guard.drain()
+    assert "vendor CLI script" in attempt
+    assert not marker.exists()
+
+
+@windows
+@pytest.mark.parametrize("relative", [
+    _CODEX_JS, "node_modules/@anthropic-ai/claude-code/cli.js", "tools/claude.mjs",
+    "tools/agy.py"], ids=["codex-package", "claude-package", "by-name", "python"])
+def test_an_unguarded_script_start_is_stopped_and_fails_the_run(tmp_path, relative):
+    marker = tmp_path / "ran"
+    script = _script(tmp_path / "npm", relative, marker)
+    if script.suffix == ".py":
+        host, path_dir = sys.executable, str(tmp_path)
+        argv = [host, "-S", str(script)]
+    else:
+        path_dir = os.path.dirname(_node())
+        # The shim's own spelling: a doubled separator before node_modules.
+        argv = ["node", f"{tmp_path / 'npm'}\\\\{relative}"]
+    res = _nested_pytest(tmp_path, (
+        "import os, subprocess\n\n"
+        "def test_attempt():\n"
+        f"    env = dict(os.environ, PATH={path_dir!r})\n"
+        f"    subprocess.run({_unguarded(argv, swallow=True)!r}, env=env,\n"
+        "                   capture_output=True, timeout=60)\n"
+    ))
+    assert not marker.exists(), res.stdout
+    assert "vendor CLI script" in res.stdout, res.stdout + res.stderr
+    assert "found by the process watcher" in res.stdout, res.stdout
+    assert res.returncode == 1 and "1 passed, 1 error" in res.stdout, res.stdout
+
+
+@windows
+def test_innocent_commands_that_mention_a_cli_are_left_alone(tmp_path):
+    """Each lives long enough for the watcher to have inspected it."""
+    node = _node()
+    git = shutil.which("git")
+    markers = {n: tmp_path / f"{n}-ran" for n in ("pytest", "node", "tool", "inline", "eval")}
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    _script(tmp_path, "tests/test_codex_x.py", markers["pytest"], 1.0).write_text(
+        f"def test_x():\n    {_writes(markers['pytest'], 1.0)}\n", encoding="utf-8")
+    _script(tmp_path, "other.js", markers["node"], 1.0)
+    _script(tmp_path, "tool.py", markers["tool"], 1.0)
+    commands = [
+        [sys.executable, "-m", "pytest", "tests/test_codex_x.py", "-q", "-p", "no:cacheprovider"],
+        [node, "other.js", "--model", "claude"],
+        [git, "init", "-q", "repo"],
+        [git, "-C", "repo", "-c", "user.name=x", "-c", "user.email=x@x", "-c",
+         "core.hooksPath=none", "commit", "-q", "--allow-empty", "-m", "claude"],
+        [sys.executable, "tool.py", "codex.py"],
+        [sys.executable, "-c", _writes(markers["inline"], 1.0), "claude.py"],
+        [node, "-e", f"setTimeout(() => require('fs').writeFileSync("
+                     f"{json.dumps(str(markers['eval']))}, ''), 1000)", "codex.js"],
+    ]
+    code = ("import subprocess\n"
+            f"for argv in {commands!r}:\n"
+            f"    subprocess.run(argv, cwd={str(tmp_path)!r}, check=True)\n")
+    res = run_text([sys.executable, "-I", "-c", code], capture_output=True,
+                   stdin=subprocess.DEVNULL, timeout=120)
+    assert plugin.drain() == []
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert [n for n, m in markers.items() if not m.exists()] == []
+
+
 # -- detached and breakaway starts ----------------------------------------------
 
 _BREAKAWAY = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
@@ -386,6 +538,91 @@ def test_a_running_stand_in_is_not_terminated():
         assert "through the PATH stand-in" in attempt
     finally:
         process.kill()
+
+
+def _sleeper() -> subprocess.Popen:
+    return _start([sys.executable, "-S", "-c", "import time; time.sleep(60)"])
+
+
+@windows
+def test_a_termination_that_fails_is_recorded(tmp_path, deaf, monkeypatch):
+    claude = _python_as(tmp_path, "claude")
+    process = _start([str(claude), "-S", "-c", "import time; time.sleep(60)"])
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(plugin.WATCHER._k, "TerminateProcess", lambda handle, code: 0)
+            (attempt,) = plugin.drain()
+        assert "could not be terminated" in attempt and process.poll() is None
+    finally:
+        process.kill()
+        process.wait(30)
+
+
+@windows
+@pytest.mark.parametrize("error,recorded", [(5, True), (87, False)], ids=["denied", "gone"])
+def test_a_process_that_cannot_be_opened(deaf, monkeypatch, error, recorded):
+    import ctypes
+
+    process = _sleeper()
+    real = plugin.WATCHER._k.OpenProcess
+
+    def opening(access, inherit, pid):
+        if pid not in (process.pid, 999_999_999):
+            return real(access, inherit, pid)
+        ctypes.set_last_error(error)
+        return 0
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(plugin.WATCHER._k, "OpenProcess", opening)
+            plugin.WATCHER._inspect(999_999_999)  # not listed in the job
+            attempts = plugin.drain()
+            assert plugin.drain() == []  # reported once
+        assert len(attempts) == recorded
+        assert all(f"pid {process.pid}" in a and "access denied" in a for a in attempts)
+    finally:
+        process.kill()
+        process.wait(30)
+
+
+@windows
+def test_a_host_whose_command_line_cannot_be_read(deaf, monkeypatch):
+    """Not terminated; the teardown listing fails the run for it, once."""
+    import ctypes
+
+    process = _sleeper()
+    real = plugin.WATCHER._command_line
+    process_id = ctypes.WinDLL("kernel32").GetProcessId
+    process_id.argtypes = (ctypes.c_void_p,)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(plugin.WATCHER, "_command_line",
+                          lambda h: None if process_id(h) == process.pid else real(h))
+            plugin.WATCHER._inspect(process.pid)  # as it is first reported
+            assert vendor_guard.drain() == []
+            (attempt,) = plugin.drain()
+            assert plugin.drain() == []
+        assert "could not read the command line" in attempt and str(process.pid) in attempt
+        assert process.poll() is None
+    finally:
+        process.kill()
+        process.wait(30)
+
+
+@windows
+def test_a_command_line_that_is_not_there_yet_is_read_again(monkeypatch):
+    watcher = plugin.WATCHER
+    real, failures = watcher._ntdll.NtQueryInformationProcess, []
+
+    def late(*args):
+        if len(failures) < 4:
+            failures.append(args)
+            return -1
+        return real(*args)
+
+    monkeypatch.setattr(watcher._ntdll, "NtQueryInformationProcess", late)
+    assert "python" in watcher._command_line(watcher._k.GetCurrentProcess()).lower()
+    assert len(failures) == 4
 
 
 # -- pruning --------------------------------------------------------------------

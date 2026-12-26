@@ -2,9 +2,12 @@
 
 Windows only, and only for the suite. The pytest process joins a job object, so
 every descendant is in it however it was launched. The kernel reports each new
-process to an I/O completion port, and a daemon thread terminates one whose
-image is ``claude``, ``codex`` or ``agy`` (``.exe``/``.com``) and is not a
-stand-in.
+process to an I/O completion port, and a daemon thread terminates one that is
+not a stand-in and whose image is ``claude``, ``codex`` or ``agy``
+(``.exe``/``.com``), or is a script host (node, bun, deno, python) running a
+vendor CLI's script (:func:`hydra_core.vendor_guard.vendor_script`). A host
+whose command line cannot be read while it is alive is not terminated; the
+teardown listing fails the run for it.
 
 This is a backstop. It acts just after a process is created, so a real CLI may
 run briefly first. It can also act before the caller's ``CreateProcess`` has
@@ -28,6 +31,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from ctypes import wintypes
@@ -42,6 +46,15 @@ _PID_LIST, _PORT = 3, 7  # job information classes
 _NEW_PROCESS = 6
 _SYNC_KEY = 1  # completion key of our own messages
 _JOB_QUERY = 0x0004
+_ACCESS_DENIED = 5  # OpenProcess on a live process; a gone one gives 87
+_STILL_ACTIVE = 259
+_COMMAND_LINE = 60  # ProcessCommandLineInformation
+_READS = 25  # tries, 2 ms apart, at a command line that is not there yet
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_ushort), ("maximum", ctypes.c_ushort),
+                ("buffer", ctypes.c_void_p)]
 
 
 class _Port(ctypes.Structure):
@@ -69,6 +82,7 @@ def _kernel32() -> ctypes.WinDLL:
         ("PostQueuedCompletionStatus", b, (h, d, ctypes.c_size_t, v)),
         ("OpenProcess", h, (d, b, d)),
         ("TerminateProcess", b, (h, wintypes.UINT)),
+        ("GetExitCodeProcess", b, (h, v)),
         ("GetProcessTimes", b, (h, v, v, v, v)),
         ("GetSystemTimeAsFileTime", None, (v,)),
         ("K32GetProcessImageFileNameW", d, (h, wintypes.LPWSTR, d)),
@@ -96,6 +110,7 @@ class Watcher:
         self._ntdll.NtQueryInformationProcess.argtypes = (
             wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p)
         self._handled: set[tuple[int, int]] = set()  # (pid, creation time)
+        self._denied: set[int] = set()  # pids reported as unopenable
         self._windows: list[list[int | None]] = []  # live_daemon tests: [start, end]
         self._exempt: dict[int, int] = {}  # pid -> creation time
         self._waiting: deque[threading.Event] = deque()
@@ -143,6 +158,11 @@ class Watcher:
 
     def _reconcile(self) -> None:
         """Inspect every process in the job; notifications can be lost."""
+        for pid in self._listed():
+            self._inspect(pid, final=True)
+
+    def _listed(self) -> list[int]:
+        """The pids in the job."""
         listed = _PidList()
         ok = self._k.QueryInformationJobObject(
             self._job, _PID_LIST, ctypes.byref(listed), ctypes.sizeof(listed), None)
@@ -151,8 +171,7 @@ class Watcher:
             self._report(
                 f"process watcher failed: could not list the job (error {0 if ok else error}, "
                 f"{listed.count} of {listed.assigned} processes)")
-        for pid in listed.pids[:listed.count]:
-            self._inspect(pid)
+        return listed.pids[:listed.count]
 
     def sync(self, timeout: float = 30.0) -> None:
         """Return once everything reported so far has been dealt with."""
@@ -185,28 +204,79 @@ class Watcher:
             return 0
         return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
 
-    def _inspect(self, pid: int) -> None:
+    def _alive(self, handle: int) -> bool:
+        code = wintypes.DWORD()
+        ok = self._k.GetExitCodeProcess(handle, ctypes.byref(code))
+        return bool(ok) and code.value == _STILL_ACTIVE
+
+    def _command_line(self, handle: int) -> str | None:
+        """The process's command line; ``None`` if it cannot be read.
+
+        It can be missing for a moment while a process is being created.
+        """
+        size = wintypes.ULONG()
+        query = self._ntdll.NtQueryInformationProcess
+        for _ in range(_READS):
+            query(handle, _COMMAND_LINE, None, 0, ctypes.byref(size))
+            if size.value:
+                data = ctypes.create_string_buffer(size.value)
+                if not query(handle, _COMMAND_LINE, data, size, None):
+                    text = _UnicodeString.from_buffer(data)
+                    if text.length:
+                        return ctypes.wstring_at(text.buffer, text.length // 2)
+            if not self._alive(handle):
+                return None
+            time.sleep(0.002)
+        return None
+
+    def _cannot_open(self, pid: int) -> None:
+        """A process in the job that is alive and may not even be queried."""
+        if pid not in self._denied and pid in self._listed():
+            self._denied.add(pid)
+            self._report(f"process watcher failed: pid {pid} is in the job but could not be "
+                         "opened (access denied), so it was not checked")
+
+    def _inspect(self, pid: int, final: bool = False) -> None:
+        """Deal with one process. ``final`` is the teardown listing."""
         handle = self._k.OpenProcess(_QUERY | _TERMINATE, False, pid)
         if not handle:  # may not be terminated; still try to see what it is
             handle = self._k.OpenProcess(_QUERY, False, pid)
         if not handle:
-            return  # gone, with no handle left anywhere: nothing can be learnt
+            # Otherwise gone, with no handle left anywhere: nothing can be learnt.
+            if ctypes.get_last_error() == _ACCESS_DENIED:
+                self._cannot_open(pid)
+            return
         try:
             created = self._created(handle)
             exempt = bool(self._windows) and self._is_exempt(handle, pid, created)
             image = self._image(handle)
             stem, suffix = os.path.splitext(os.path.basename(image).lower())
-            if stem not in vendor_guard.VENDOR_CLIS or suffix not in (".exe", ".com"):
+            native = stem in vendor_guard.VENDOR_CLIS
+            if suffix not in (".exe", ".com") or not (native or vendor_guard.script_host(stem)):
                 return
             # The pid may have been reused by a process that is not ours.
-            if not self.contains(handle) or (pid, created) in self._handled:
+            if not self.contains(handle) or (pid, created) in self._handled or exempt:
                 return
-            if exempt or self._not_ours(handle, os.path.dirname(image)):
+            target, found = image, f"vendor CLI process {image!r}"
+            if not native:
+                line = self._command_line(handle)
+                if line is None:
+                    # Left running: it may be anything. The run fails instead.
+                    if final and self._alive(handle) and not self._not_ours(handle, ""):
+                        self._handled.add((pid, created))
+                        self._report(f"process watcher failed: could not read the command line "
+                                     f"of script host {image!r} (pid {pid}), so it was not checked")
+                    return
+                target = vendor_guard.vendor_script(stem, vendor_guard.split_command_line(line))
+                if not target:
+                    return
+                found = f"vendor CLI script {target!r} run by {image!r}"
+            if self._not_ours(handle, os.path.dirname(target)):
                 return
             self._handled.add((pid, created))
             done = self._k.TerminateProcess(handle, KILL_EXIT_CODE)
             self._report(
-                f"vendor CLI process {image!r} (pid {pid}) found by the process watcher; "
+                f"{found} (pid {pid}) found by the process watcher; "
                 + ("terminated" if done else "it had exited or could not be terminated"))
         finally:
             self._k.CloseHandle(handle)

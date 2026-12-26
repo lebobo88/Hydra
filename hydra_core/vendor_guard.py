@@ -19,7 +19,14 @@ fails says so in the session log, which fails the run.
 
 A shell's command line is read too (``bash -lc``, ``cmd /k``, ``pwsh -co``, a
 positional ``powershell`` command), including a program behind ``VAR=value``,
-``call``, ``start``, ``exec``, ``env`` or ``&``. Matching is by program name.
+``call``, ``start``, ``exec``, ``env`` or ``&``. Programs are matched by name.
+
+An npm-installed CLI runs as ``node .../codex.js``. For a script host (node,
+bun, deno, python) the script argument, and nothing else on the command line,
+is checked (:func:`vendor_script`): it counts if it is inside the
+``@anthropic-ai/claude-code`` or ``@openai/codex`` package under
+``node_modules``, or is a script file named ``claude``, ``codex`` or ``agy``.
+
 On Windows the hook also refuses any program that sits beside a real vendor
 ``.exe`` or ``.com``, because that program would find it first by bare name.
 
@@ -38,11 +45,18 @@ stand-ins stay after the session, so a process that outlives it is still
 refused; a later session removes them once the session has ended and is a day
 old.
 
+``Start-Process`` looks along ``PATH`` before the working directory, so it
+meets a stand-in; with a replaced ``PATH`` it runs a CLI in the working
+directory, and only the watcher stops that.
+
 **The process watcher (Windows).** ``tests/_vendor_guard_watcher.py`` puts the
-pytest process in a job object and terminates any descendant whose image is
-``claude``, ``codex`` or ``agy`` (``.exe``/``.com``) and not a stand-in, however
-it was launched. It is a backstop: it acts just after the process is created,
-so a real CLI may run briefly. A session that cannot set it up does not start.
+pytest process in a job object and terminates any descendant, however it was
+launched, that is not a stand-in and whose image is ``claude``, ``codex`` or
+``agy`` (``.exe``/``.com``) or a script host running one of their scripts. It
+is a backstop: it acts just after the process is created, so a real CLI may run
+briefly. A session that cannot set it up does not start. It fails the run,
+terminating nothing, for a process in the job that it may not open, or a live
+script host whose command line it cannot read by the teardown listing.
 
 The job sets no limits, so it kills nothing when pytest exits, but it does
 affect the processes under pytest. None can leave it:
@@ -66,9 +80,21 @@ installed.
 
 Limits:
 
-* The watcher matches image names. A CLI that runs as another program (an npm
-  ``claude`` is ``node.exe``) or a renamed copy is not seen by it. The other two
-  layers still cover the names on the command line and on ``PATH``.
+* Neither the hook nor the watcher recognises a renamed copy of a CLI, or one
+  hosted in a way the script check cannot see: a host other than node, bun,
+  deno or python; ``python -m``; inline code (``-e``, ``-c``) or stdin that
+  loads the CLI; a preload (``--require``, ``--import``); a package specifier
+  such as ``npm:@openai/codex``; a script with another name outside the two
+  packages (a bundle, a copy, a link); an extensionless script; an option that
+  takes a value and is not in the list here, which hides the script behind it.
+* A relative script path is read against the child's cwd by the hook only. The
+  watcher sees it as written, so ``node bin/codex.js`` is matched by its name
+  and ``node cli.js`` run inside the claude package is not.
+* cmd and PowerShell wrapper scripts are not inspected by the watcher: what
+  they start (node or a native executable) is. A wrapper that did the work
+  itself would be seen only by the hook and the stand-ins.
+* A script host that has exited before the watcher reads it cannot be checked,
+  even while a handle to it is left.
 * Its window: the process exists, and may have done something, before it is
   terminated. Processes it has started by then are terminated only if they are
   vendor-named too.
@@ -87,6 +113,9 @@ Limits:
   or more on.
 * A live_daemon test's descendant is no longer recognised if an intermediate
   parent exited unseen; it is then terminated like any other.
+* The hook matches a shell command by its words, not as the shell would expand
+  them: a program or script named through a variable or a substitution is not
+  seen. The stand-ins and the watcher still apply to what it starts.
 
 This hook alone, in a child that lost both ``HYDRA_TEST_VENDOR_LOG`` and the
 ``PYTHONPATH`` it is recovered from, refuses and says so on stderr only. The
@@ -96,6 +125,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import posixpath
 import re
 import shutil
 import sys
@@ -129,6 +159,23 @@ _ARGUMENT = re.compile(rf'(?:{_QUOTED}|[^\s"])+')
 # A shell word, or a run of command separators.
 _SHELL_TOKEN = re.compile(
     rf"""(?P<separator>[;&|\n]+)|(?P<word>(?:{_QUOTED}|'[^']*'|[^\s;&|"'])+)""")
+
+# Programs that run a script: a CLI installed with npm is one of these.
+_SCRIPT_HOSTS = re.compile(r"node|nodejs|bun|deno|pythonw?(\d+(\.\d+)*)?")
+_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".py", ".pyw")
+# agy is a native executable and has no script package.
+_VENDOR_PACKAGES = ("/node_modules/@anthropic-ai/claude-code/", "/node_modules/@openai/codex/")
+# Options whose value is the next argument, and options that replace the script.
+_HOST_VALUED = {
+    "node": {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C",
+             "--conditions", "--env-file", "--env-file-if-exists", "--title",
+             "--input-type", "--disable-warning", "--inspect-port"},
+    "bun": {"-r", "--preload", "--require", "--import", "--cwd", "--env-file", "-c",
+            "--config"},
+    "deno": {"-c", "--config", "--import-map", "--lock", "--cert", "-L", "--log-level"},
+}
+_HOST_INLINE = {"-e", "--eval", "-p", "--print", "-pe"}
+_HOST_SUBCOMMANDS = {"bun": ("run", "x"), "deno": ("run",)}
 
 _installed = False
 _suspended = False
@@ -182,8 +229,11 @@ def _strip_prefixes(words: list[str]) -> list[str]:
     return words
 
 
-def _command_programs(words: list[str]) -> list[str]:
-    """The program ``words`` starts and, for a shell, what its command starts."""
+def _commands(words: list[str]) -> list[list[str]]:
+    """The command ``words`` is and, for a shell, the commands its command runs.
+
+    Each is the program followed by its arguments.
+    """
     words = _strip_prefixes(words)
     if not words:
         return []
@@ -229,11 +279,11 @@ def _command_programs(words: list[str]) -> list[str]:
                     p.startswith(parameter) for p in _POWERSHELL_VALUED):
                 index += 1
             index += 1
-    return [program] + (_shell_programs(command) if command else [])
+    return [[program, *rest]] + (_shell_commands(command) if command else [])
 
 
-def _shell_programs(command: str) -> list[str]:
-    """Every program a shell command line starts."""
+def _shell_commands(command: str) -> list[list[str]]:
+    """Every command a shell command line runs."""
     command = command.strip()
     if len(command) > 1 and command[0] == command[-1] and command[0] in "\"'":
         command = command[1:-1].replace('\\"', '"')
@@ -243,18 +293,91 @@ def _shell_programs(command: str) -> list[str]:
             segments.append([])
         else:
             segments[-1].append(token.group("word"))
-    return [program for words in segments for program in _command_programs(words)]
+    return [found for words in segments for found in _commands(words)]
+
+
+def _shell_programs(command: str) -> list[str]:
+    """Every program a shell command line starts."""
+    return [words[0] for words in _shell_commands(command)]
+
+
+def split_command_line(line: str) -> list[str]:
+    """A Windows command line as its arguments, quotes still on them."""
+    return _ARGUMENT.findall(line)
+
+
+def _argv(args: Any) -> list[str]:
+    # Windows reports the joined command line, POSIX the argument list.
+    if isinstance(args, (str, bytes)):
+        return split_command_line(os.fsdecode(args))
+    return [os.fsdecode(a) for a in args]
 
 
 def _programs(executable: Any, args: Any) -> list[str]:
     """Every program a ``subprocess.Popen`` audit event would start."""
-    # Windows reports the joined command line, POSIX the argument list.
-    if isinstance(args, (str, bytes)):
-        argv = _ARGUMENT.findall(os.fsdecode(args))
-    else:
-        argv = [os.fsdecode(a) for a in args]
     found = [os.fsdecode(executable)] if executable else []
-    return found + _command_programs(argv)
+    return found + [words[0] for words in _commands(_argv(args))]
+
+
+def _script_argument(host: str, args: list[str]) -> str | None:
+    """The script a host runs, given its arguments; ``None`` if it runs none."""
+    subcommands = _HOST_SUBCOMMANDS.get(host, ())
+    skip = False
+    for index, word in enumerate(args):
+        word = _unquote(word).replace('"', "")
+        if skip:
+            skip = False
+        elif word == "--":
+            rest = args[index + 1:index + 2]
+            return _unquote(rest[0]).replace('"', "") if rest else None
+        elif word == "-":
+            return None  # the script is on stdin
+        elif word.startswith("-"):
+            if host != "python":
+                if word in _HOST_INLINE:
+                    return None
+                skip = word in _HOST_VALUED.get(host, ())
+            elif not word.startswith("--"):
+                # -c and -m take the place of a script; -W and -X take a value.
+                flag = re.match(r"-[^cmWX]*([cmWX])(.*)", word)
+                if flag and flag.group(1) in "cm":
+                    return None
+                skip = bool(flag) and not flag.group(2)
+        elif word in subcommands:
+            subcommands = ()
+        elif host == "deno" and word == "eval":
+            return None
+        else:
+            return word
+    return None
+
+
+def script_host(program: str) -> str | None:
+    """Which kind of script host ``program`` is, if it is one."""
+    name = _stem(program)
+    if not _SCRIPT_HOSTS.fullmatch(name):
+        return None
+    return "python" if name.startswith("python") else "node" if name == "nodejs" else name
+
+
+def vendor_script(program: str, argv: list[str], cwd: Any = None) -> str | None:
+    """The vendor CLI script that ``program`` run with ``argv`` would run.
+
+    Only the script argument is looked at. ``argv`` starts with the program; a
+    relative script is read against ``cwd`` when that is given.
+    """
+    host = script_host(program)
+    script = _script_argument(host, argv[1:]) if host else None
+    if not script:
+        return None
+    if cwd is not None:
+        script = os.path.join(os.fsdecode(cwd), script)
+    path = posixpath.normpath(script.replace("\\", "/")).lower()
+    stem, suffix = posixpath.splitext(posixpath.basename(path))
+    if any(package in f"/{path}/" for package in _VENDOR_PACKAGES) or (
+            stem in VENDOR_CLIS and suffix in _SCRIPT_SUFFIXES):
+        return script
+    return None
 
 
 def _read(path: Path) -> str:
@@ -320,15 +443,24 @@ def _block(what: str, cwd: Any) -> None:
 def _hook(event: str, event_args: tuple) -> None:
     if _suspended or event not in ("subprocess.Popen", "os.system"):
         return
-    cwd = None
+    cwd = executable = None
     if event == "os.system":
-        programs = _shell_programs(os.fsdecode(event_args[0]))
+        commands = _shell_commands(os.fsdecode(event_args[0]))
     else:
         executable, args, cwd, _env = event_args
-        programs = _programs(executable, args)
+        commands = _commands(_argv(args))
+    # ``executable``, when given, is what runs with the first command's arguments.
+    starts = [(words[0], words) for words in commands]
+    if executable:
+        starts.insert(0, (os.fsdecode(executable), commands[0] if commands else []))
+    programs = [program for program, _words in starts]
     for program in programs:
         if _stem(program) in VENDOR_CLIS:
             _block(f"vendor CLI {program!r}", cwd)
+    for program, words in starts:
+        script = vendor_script(program, words, os.curdir if cwd is None else cwd)
+        if script:
+            _block(f"vendor CLI script {script!r}", cwd)
     for program in programs:
         beside = _real_cli_beside(program, cwd)
         if beside:
