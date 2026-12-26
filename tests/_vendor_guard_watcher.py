@@ -50,6 +50,7 @@ _ACCESS_DENIED = 5  # OpenProcess on a live process; a gone one gives 87
 _STILL_ACTIVE = 259
 _COMMAND_LINE = 60  # ProcessCommandLineInformation
 _READS = 25  # tries, 2 ms apart, at a command line that is not there yet
+_LISTINGS = 10  # tries, 5 ms apart, at a job listing without exiting processes
 
 
 class _UnicodeString(ctypes.Structure):
@@ -164,12 +165,18 @@ class Watcher:
     def _listed(self) -> list[int]:
         """The pids in the job."""
         listed = _PidList()
-        ok = self._k.QueryInformationJobObject(
-            self._job, _PID_LIST, ctypes.byref(listed), ctypes.sizeof(listed), None)
-        error = ctypes.get_last_error()
-        if not ok or listed.count < listed.assigned:  # part of the run is unwatched
+        for _ in range(_LISTINGS):
+            ok = self._k.QueryInformationJobObject(
+                self._job, _PID_LIST, ctypes.byref(listed), ctypes.sizeof(listed), None)
+            error = ctypes.get_last_error()
+            # A successful call was not cut short by the buffer: a process still
+            # exiting counts as assigned but is left out of the list.
+            if not ok or listed.count >= listed.assigned:
+                break
+            time.sleep(0.005)
+        if not ok:  # part of the run is unwatched
             self._report(
-                f"process watcher failed: could not list the job (error {0 if ok else error}, "
+                f"process watcher failed: could not list the job (error {error}, "
                 f"{listed.count} of {listed.assigned} processes)")
         return listed.pids[:listed.count]
 

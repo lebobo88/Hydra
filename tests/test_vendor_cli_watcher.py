@@ -496,16 +496,39 @@ def test_a_same_named_process_outside_the_job_is_left_alone(tmp_path):
 
 
 @windows
-@pytest.mark.parametrize("ok,assigned", [(0, 0), (1, 2)], ids=["failed", "truncated"])
-def test_a_job_that_cannot_be_listed_is_a_failure(monkeypatch, ok, assigned):
+@pytest.mark.parametrize("error,assigned", [(5, 0), (234, 9000)], ids=["denied", "more-data"])
+def test_a_job_that_cannot_be_listed_is_a_failure(monkeypatch, error, assigned):
+    import ctypes
+
     def query(job, information, listed, size, length):
         listed._obj.assigned = assigned
-        return ok
+        ctypes.set_last_error(error)
+        return 0
 
     with monkeypatch.context() as patch:
         patch.setattr(plugin.WATCHER._k, "QueryInformationJobObject", query)
         (attempt,) = plugin.drain()
-    assert "process watcher failed: could not list the job" in attempt
+    assert f"process watcher failed: could not list the job (error {error}," in attempt
+
+
+@windows
+@pytest.mark.parametrize("short", [1, 1000], ids=["resolves", "persists"])
+def test_a_listing_without_an_exiting_process_is_not_a_failure(monkeypatch, short):
+    """The call succeeds, so the process missing from the list is on its way out."""
+    calls = []
+
+    def query(job, information, listed, size, length):
+        calls.append(None)
+        listed._obj.assigned = 2
+        listed._obj.count = 1 if len(calls) <= short else 2
+        return 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin.WATCHER._k, "QueryInformationJobObject", query)
+        listed = plugin.WATCHER._listed()
+    assert plugin.drain() == []
+    assert len(calls) == min(short + 1, watcher_module._LISTINGS)
+    assert len(listed) == (2 if short == 1 else 1)
 
 
 @windows
