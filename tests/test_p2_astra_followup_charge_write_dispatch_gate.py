@@ -173,7 +173,8 @@ def test_charge_write_failure_defers_dispatch_then_retry_dispatches_once(
     downstream_cost = 0.35
 
     def _fake_dispatch(state, raw_envelopes, *, packs, dispatcher, already_ingested,
-                        emit_fn=None):
+                        emit_fn=None, attended=False):
+        assert attended is True  # Hydra#87: the attended submit path
         raws = list(raw_envelopes)
         dispatch_calls.append(raws)
         state.budget.spent_usd = float(state.budget.spent_usd) + downstream_cost

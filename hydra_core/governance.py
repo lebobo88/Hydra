@@ -400,10 +400,13 @@ def enforce_governance(
     # blocking (unknown status = unknown outcome = cannot claim done).
     _KNOWN_GOOD: frozenset[str] = frozenset({
         "done", "failed", "surfaced", "pending", "dispatched",
-        "deferred_to_host", "cancelled", "running", "blocked",
+        "deferred_to_host", "cancelled", "running", "blocked", "queued_attended",
     })
+    # Hydra#87: a queued_attended task is unexecuted in the same way until the
+    # attended host completes it.
     deferred = [t for t in state.tasks
-                if t.status == "deferred_to_host" and str(t.task_id) not in _attended_done]
+                if t.status in ("deferred_to_host", "queued_attended")
+                and str(t.task_id) not in _attended_done]
     if deferred:
         return GovernanceVerdict(
             surfaced=True,

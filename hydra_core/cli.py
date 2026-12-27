@@ -5834,7 +5834,7 @@ def _ingest_item_should_release_claim(item: Any) -> bool:
     2) -- this last one matters most at the exact moment the flag flips ON
     and the operator resubmits, under the same id, the plan that was just
     refused. Every other status (done/drafted/deferred_to_host/
-    skipped_duplicate/surfaced/running) keeps the claim, because the
+    skipped_duplicate/surfaced/running/queued_attended) keeps the claim, because the
     envelope genuinely reached (or is queued for) real work.
     """
     return (
@@ -6634,6 +6634,8 @@ def _reconcile_attended_terminal_checkpoint(
                             state, [raw], packs=packs, dispatcher=dispatcher,
                             already_ingested=processed,
                             emit_fn=lambda event, payload: emit(project, wf, event, payload),
+                            # Hydra#87: queue emitted engineering for `step`.
+                            attended=True,
                         )
                         item = outcome.items[-1] if outcome.items else None
                         if envelope_id is not None and item is not None:
