@@ -3573,6 +3573,9 @@ def build_supervisor(
         # node so a single workflow with multiple ceiling-bound envelopes
         # gets one HITL prompt, not N.
         ceiling_blocked: list[tuple[dict, dict]] = []  # (envelope, revise_verdict)
+        # Hydra#103: `revise` on a host-produced (`_attended`) envelope. The
+        # engine never re-dispatches that work; it asks the operator.
+        attended_revise: list[tuple[dict, dict]] = []
         active_ceiling = effective_max_retry_index(
             max_retry_override=state.reflexion_override_granted_until or None
         )
@@ -3794,6 +3797,14 @@ def build_supervisor(
             )
             if revise is None:
                 continue
+            if env.get("_attended"):
+                # Same "synthetic revise" suppression as the ceiling branch
+                # below: a squad with no real judge, or a skeleton verdict
+                # downgraded by the pragmatic-pass guard, opens no gate.
+                if (judge_policy.squad_enabled(env.get("origin_squad"))
+                        and not (revise.get("score_json") or {}).get("_skeleton")):
+                    attended_revise.append((env, revise))
+                continue
             prior_retry = int(env.get("_retry_index", 0) or 0)
             if prior_retry >= active_ceiling:
                 # (4) R3-tail: ceiling exhausted. Don't silently advance —
@@ -3944,6 +3955,33 @@ def build_supervisor(
                 "stage": "per_squad",
                 "rubric_id": breach.get("rubric_id"),
                 "envelope_id": breach.get("target_envelope_id"),
+            })
+        elif attended_revise:
+            first_env, first_revise = attended_revise[0]
+            hitl = HITLRequest(
+                workflow_id=state.workflow_id,
+                origin_squad="hydra-judge",
+                target_squad="human",
+                reason="policy_breach",
+                summary=(
+                    f"Per-squad judge REVISE on {len(attended_revise)} attended "
+                    f"result(s), first from {first_env.get('origin_squad')} on rubric "
+                    f"{first_revise.get('rubric_id')}. Critique: "
+                    f"{(first_revise.get('critique_md') or '')[:240]}"
+                ),
+                options=["approve_override", "reject"],
+                default_option="reject",
+            )
+            hitl_dict = hitl.model_dump(mode="json")
+            hitl_dict["gate_node"] = "judge_per_squad"  # C2 dedupe key half
+            eights.hitl_request(hitl_dict, gate_node="judge_per_squad")
+            out["pending_hitl"] = hitl_dict
+            out["phase"] = "surfaced"
+            out["hitl_return_node"] = "judge_per_squad"
+            emit_trace(judge_trace_root, state.workflow_id, "judge.hitl_escalation", {
+                "stage": "per_squad",
+                "rubric_id": first_revise.get("rubric_id"),
+                "envelope_id": first_revise.get("target_envelope_id"),
             })
         elif ceiling_blocked:
             # R3-tail post-mortem (2026-05-21): emit a single

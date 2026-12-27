@@ -1,0 +1,451 @@
+"""Hydra#103 (W5.3): attended finalize runs the per-squad judge, and every
+graph drive tail goes through `cli.drive_tail`.
+
+Hermetic: the E2-30 stub dispatcher, a tmp checkpoint DB and an injected stub
+critique client. No MCP transport, no network, no model call.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import sys
+from typing import Any
+
+import pytest
+
+from hydra_core import cli
+from hydra_core.state import HydraState
+
+from test_attended_finalize_e2_30 import (  # noqa: F401 — `hermetic` is a fixture
+    HYDRA_ROOT,
+    _finalize,
+    _seed_workflow,
+    _StubDispatcher,
+    hermetic,
+)
+
+
+class _StubCritic:
+    def __init__(self, outcome: str = "pass") -> None:
+        self.outcome = outcome
+
+    def critique(self, *, vendor, artifact_text, rubric_md) -> dict[str, Any]:
+        return {
+            "outcome": self.outcome,
+            "critique_md": "Deterministic stub critique for Hydra#103. " * 4,
+            "score_json": {"quality": 4},
+        }
+
+
+class _SpyDispatcher(_StubDispatcher):
+    def __init__(self) -> None:
+        self.mcp_servers: list[str] = []
+        self.prompts = 0
+        self.skills = 0
+
+    def call_mcp(self, server, tool, args, *, squad_id=None):
+        self.mcp_servers.append(server)
+        return super().call_mcp(server, tool, args, squad_id=squad_id)
+
+    def emit_claude_prompt(self, prompt, agent=None):
+        self.prompts += 1
+        return super().emit_claude_prompt(prompt, agent)
+
+    def invoke_claude_skill(self, skill, args):
+        self.skills += 1
+        return super().invoke_claude_skill(skill, args)
+
+
+def _inject_critic(monkeypatch, outcome: str = "pass") -> None:
+    monkeypatch.setattr(cli, "_finalize_critique_client",
+                        lambda _d: _StubCritic(outcome))
+
+
+def _open(wf: str):
+    from hydra_core.supervisor import build_supervisor
+    sup = build_supervisor(project_root=HYDRA_ROOT, dispatcher=_StubDispatcher())
+    return sup, {"configurable": {"thread_id": wf}}
+
+
+def _state(wf: str) -> HydraState:
+    sup, config = _open(wf)
+    return HydraState.model_validate(sup.get_state(config).values)
+
+
+def _record(state: HydraState, origin: str) -> dict:
+    return next(e for e in state.envelopes
+                if e.get("type") == "DECISION_RECORD"
+                and e.get("origin_squad") == origin)
+
+
+def _spy_drive_tail(monkeypatch, **override) -> list[dict]:
+    """Wrap the real drive_tail, recording the caller, kwargs, the `next`
+    observed on entry (i.e. right after the caller's own checkpoint write),
+    every `next` an invoke left behind, and the result."""
+    real = cli.drive_tail
+    calls: list[dict] = []
+
+    def spy(sup, config, **kwargs):
+        call = {
+            "caller": sys._getframe(1).f_code.co_name,
+            "kwargs": dict(kwargs),
+            "entry_next": tuple(sup.get_state(config).next),
+            "seen_next": [],
+        }
+        calls.append(call)
+        real_invoke = sup.invoke
+
+        def invoke(*a, **kw):
+            out = real_invoke(*a, **kw)
+            call["seen_next"].append(tuple(sup.get_state(config).next))
+            return out
+
+        sup.invoke = invoke
+        try:
+            call["result"] = real(sup, config, **{**kwargs, **override})
+        finally:
+            sup.invoke = real_invoke
+        return call["result"]
+
+    monkeypatch.setattr(cli, "drive_tail", spy)
+    return calls
+
+
+def _resume_approve(wf: str) -> tuple[int, dict]:
+    args = argparse.Namespace(
+        project=str(HYDRA_ROOT), workflow_id=wf, action="approve", option=None,
+        live=False, verbose=False, operator=None, gate_only=False,
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cli._cmd_resume(args)
+    out = buf.getvalue()
+    return rc, json.loads(out[out.index("{"):])
+
+
+def test_attended_finalize_records_per_squad_verdict(hermetic, monkeypatch) -> None:
+    _inject_critic(monkeypatch)
+    wf, _tasks = _seed_workflow()
+
+    rc, payload = _finalize(wf)
+
+    assert rc == 0, payload
+    assert payload["status"] == "finalized", payload
+    state = _state(wf)
+    executive = _record(state, "executive")
+    synthesis = _record(state, "hydra")
+    targets = [str(v.get("target_envelope_id")) for v in state.verdicts]
+    assert str(executive["id"]) in targets, targets
+    assert str(synthesis["id"]) in targets, targets
+
+
+def test_finalize_write_parks_at_judge_per_squad(hermetic, monkeypatch) -> None:
+    _inject_critic(monkeypatch)
+    calls = _spy_drive_tail(monkeypatch)
+    wf, _tasks = _seed_workflow()
+
+    _finalize(wf)
+
+    assert calls[0]["entry_next"] == ("judge_per_squad",)
+    sequence = [calls[0]["entry_next"], *calls[0]["seen_next"]]
+    print("finalize next sequence:", sequence)
+    assert all("await_host" not in step for step in sequence), sequence
+    trace = cli.trace_path(HYDRA_ROOT, wf).read_text(encoding="utf-8")
+    assert "await_host" not in trace
+
+
+def test_finalize_write_when_dispatch_ended_at_await_host(hermetic, monkeypatch) -> None:
+    """The real attended shape: every task deferred, graph at END."""
+    _inject_critic(monkeypatch)
+    calls = _spy_drive_tail(monkeypatch)
+    wf, _tasks = _seed_workflow()
+    sup, config = _open(wf)
+    sup.update_state(config, {"phase": "executing"}, as_node="postcheck")
+    assert not sup.get_state(config).next
+
+    _rc, payload = _finalize(wf)
+
+    assert calls[0]["entry_next"] == ("judge_per_squad",)
+    assert payload["status"] == "finalized", payload
+
+
+def _gate() -> dict:
+    return {"reason": "policy_breach", "gate_node": "judge_synthesis",
+            "summary": "seeded gate", "options": ["approve_override", "reject"]}
+
+
+@pytest.mark.parametrize("parked_at", ["synthesis", "judge_synthesis"])
+def test_drive_tail_stops_at_pending_synthesis_gate(hermetic, parked_at) -> None:
+    wf, _tasks = _seed_workflow()
+    sup, config = _open(wf)
+    if parked_at == "judge_synthesis":
+        sup.invoke(None, config=config)
+    writer = "synthesis" if parked_at == "judge_synthesis" else "judge_per_squad"
+    sup.update_state(config, {"pending_hitl": _gate()}, as_node=writer)
+    before = sup.get_state(config)
+    assert before.next == (parked_at,)
+    records_before = [e for e in before.values["envelopes"]
+                      if e.get("origin_squad") == "hydra"
+                      and e.get("type") == "DECISION_RECORD"]
+    history_before = list(before.values.get("hitl_history") or [])
+    invokes: list[int] = []
+    sup.invoke = lambda *_a, **_kw: invokes.append(1)
+
+    result = cli.drive_tail(sup, config)
+
+    assert result == {"stopped": "pending_hitl", "pending_hitl": _gate(),
+                      "next": [parked_at]}
+    assert invokes == []
+    after = sup.get_state(config).values
+    assert after["pending_hitl"] == _gate()
+    assert list(after.get("hitl_history") or []) == history_before
+    if parked_at == "synthesis":
+        assert records_before == []
+    assert [e for e in after["envelopes"]
+            if e.get("origin_squad") == "hydra"
+            and e.get("type") == "DECISION_RECORD"] == records_before
+
+
+class _FakeSup:
+    """Scripted snapshots: each invoke advances to the next one."""
+
+    def __init__(self, *snaps) -> None:
+        self.snaps = list(snaps)
+        self.invokes = 0
+
+    def get_state(self, _config):
+        values, nxt = self.snaps[min(self.invokes, len(self.snaps) - 1)]
+        return argparse.Namespace(values=values, next=nxt)
+
+    def invoke(self, *_a, **_kw):
+        self.invokes += 1
+
+
+@pytest.mark.parametrize("last, expected", [
+    (({"pending_hitl": {"reason": "x"}}, ("postcheck",)), "pending_hitl"),
+    (({}, ()), "end"),
+    (({}, ("plan_gate",)), "target"),
+    (({}, ("synthesis",)), "bound"),
+])
+def test_drive_tail_classifies_state_after_final_invoke(last, expected) -> None:
+    sup = _FakeSup(({}, ("judge_per_squad",)), last)
+
+    result = cli.drive_tail(sup, {}, max_iterations=1, target_next=("plan_gate",))
+
+    assert result["stopped"] == expected
+    assert sup.invokes == 1
+
+
+@pytest.mark.parametrize("outcome, reason", [
+    ("fail", "policy_breach"),
+    ("revise", "policy_breach"),
+])
+def test_finalize_returns_gate_on_pending_hitl(
+        hermetic, monkeypatch, outcome, reason) -> None:
+    _inject_critic(monkeypatch, outcome)
+    spy = _SpyDispatcher()
+    monkeypatch.setattr(cli, "_attended_live_dispatcher", lambda *_a, **_kw: spy)
+    wf, _tasks = _seed_workflow()
+
+    rc, payload = _finalize(wf)
+
+    assert rc == 0, payload
+    assert payload["ok"] is False
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["reason"] == reason
+    assert payload["pending_hitl"]["gate_node"] == "judge_per_squad"
+    state = _state(wf)
+    assert state.attended_finalized_record_id is None
+    assert state.phase == "surfaced"
+    assert any(v.get("outcome") == outcome for v in state.verdicts)
+    assert not [e for e in state.envelopes
+                if e.get("type") == "DECISION_RECORD"
+                and e.get("origin_squad") == "hydra"]
+    assert spy.prompts == 0 and spy.skills == 0
+    assert set(spy.mcp_servers) <= {"eights"}, spy.mcp_servers
+
+    # A second finalize must neither wipe the open gate nor re-judge.
+    _rc2, second = _finalize(wf)
+    assert second["status"] == "pending_hitl", second
+    assert second["pending_hitl"] == payload["pending_hitl"]
+    assert len(_state(wf).verdicts) == len(state.verdicts)
+
+
+def test_finalize_holds_back_a_judge_synthesis_gate(hermetic, monkeypatch) -> None:
+    """The synthesis judge's gate leaves the graph at END (postcheck ran), but
+    the record is not finalized while that gate is open."""
+    from uuid import uuid4
+
+    _inject_critic(monkeypatch, "fail")
+    wf = str(uuid4())
+    sup, config = _open(wf)
+    state = HydraState(workflow_id=wf, root_goal="no squad results",
+                       phase="synthesis")
+    sup.update_state(config, state.model_dump(mode="json"), as_node="judge_per_squad")
+
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["gate_node"] == "judge_synthesis"
+    assert payload["next"] == []
+    assert _state(wf).attended_finalized_record_id is None
+    _rc2, second = _finalize(wf)
+    assert second["status"] == "pending_hitl", second
+    assert second["pending_hitl"] == payload["pending_hitl"]
+
+
+def test_attended_revise_gate_approves_through_to_finalized(hermetic, monkeypatch) -> None:
+    _inject_critic(monkeypatch, "revise")
+    wf, _tasks = _seed_workflow()
+    _rc, payload = _finalize(wf)
+    assert payload["status"] == "pending_hitl", payload
+    verdicts = len(_state(wf).verdicts)
+    _inject_critic(monkeypatch, "pass")
+
+    args = argparse.Namespace(
+        project=str(HYDRA_ROOT), workflow_id=wf, action="approve",
+        option="approve_override", live=False, verbose=False, operator=None,
+        gate_only=False,
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cli._cmd_resume(args) == 0
+    _rc2, second = _finalize(wf)
+
+    assert second["status"] == "finalized", second
+    state = _state(wf)
+    assert len(state.verdicts) > verdicts  # judge_synthesis ran
+    # The override does not re-judge the attended envelope.
+    executive = str(_record(state, "executive")["id"])
+    rubrics = [v.get("rubric_id") for v in state.verdicts
+               if str(v.get("target_envelope_id")) == executive]
+    assert len(rubrics) == len(set(rubrics)), rubrics
+    assert len([e for e in state.envelopes
+                if e.get("type") == "DECISION_RECORD"
+                and e.get("origin_squad") == "hydra"]) == 1
+
+
+@pytest.mark.parametrize("how", ["zero_iterations", "stuck_invoke"])
+def test_finalize_tail_incomplete_on_bound(hermetic, monkeypatch, how) -> None:
+    _inject_critic(monkeypatch)
+    wf, _tasks = _seed_workflow()
+    with monkeypatch.context() as m:
+        if how == "zero_iterations":
+            _spy_drive_tail(m, max_iterations=0)
+        else:
+            real = cli.drive_tail
+
+            def stuck(sup, config, **kw):
+                sup.invoke = lambda *_a, **_kw: None
+                return real(sup, config, **kw)
+
+            m.setattr(cli, "drive_tail", stuck)
+        rc, payload = _finalize(wf)
+
+    assert rc == 1, payload
+    assert payload["ok"] is False
+    assert payload["status"] == "tail_incomplete"
+    assert payload["stopped"] == "bound"
+    assert payload["next"] == ["judge_per_squad"]
+    state = _state(wf)
+    assert state.attended_finalized_record_id is None
+    assert state.phase != "done"
+
+    _rc2, second = _finalize(wf)
+    assert second["status"] == "finalized", second
+    assert len([e for e in _state(wf).envelopes
+                if e.get("origin_squad") == "executive"]) == 1
+
+
+def test_finalize_retry_after_synthesis_does_not_resynthesize(
+        hermetic, monkeypatch) -> None:
+    _inject_critic(monkeypatch)
+    wf, _tasks = _seed_workflow()
+    with monkeypatch.context() as m:
+        _spy_drive_tail(m, max_iterations=2)
+        _rc, payload = _finalize(wf)
+    assert payload["status"] == "tail_incomplete", payload
+    assert payload["next"] == ["judge_synthesis"]
+
+    _rc2, second = _finalize(wf)
+
+    assert second["status"] == "finalized", second
+    assert len([e for e in _state(wf).envelopes
+                if e.get("type") == "DECISION_RECORD"
+                and e.get("origin_squad") == "hydra"]) == 1
+
+
+def test_drive_tail_used_at_all_three_sites(hermetic, monkeypatch) -> None:
+    _inject_critic(monkeypatch)
+    calls = _spy_drive_tail(monkeypatch)
+
+    wf, _tasks = _seed_workflow()
+    _finalize(wf)
+
+    wf_b, _ = _seed_workflow()
+    sup, config = _open(wf_b)
+    parked = cli._reenter_graph_after_dispatch(sup, config, {"phase": "synthesis"})
+    assert isinstance(parked, list)
+
+    wf_c, _ = _seed_workflow()
+    _rc, body = _resume_approve(wf_c)
+    assert body["continued_bare_interrupt"] is True
+
+    by_caller = {c["caller"]: c for c in calls}
+    assert set(by_caller) == {
+        "_cmd_finalize", "_reenter_graph_after_dispatch", "_cmd_resume_locked",
+    }, list(by_caller)
+    assert by_caller["_cmd_resume_locked"]["kwargs"] == {"max_iterations": 1}
+
+
+def test_resume_bare_interrupt_advances_single_step(hermetic) -> None:
+    """Holds on the pre-change code too: one approve parks at the very next
+    interrupt and never runs past it."""
+    wf, _tasks = _seed_workflow()
+    sup, config = _open(wf)
+    assert sup.get_state(config).next == ("synthesis",)
+
+    rc, body = _resume_approve(wf)
+
+    assert rc == 0, body
+    assert body["interrupted_before"] == ["synthesis"]
+    sup, config = _open(wf)
+    snap = sup.get_state(config)
+    assert snap.next == ("judge_synthesis",)
+    assert body["phase"] == snap.values["phase"]
+    assert body["pending_hitl"] == snap.values.get("pending_hitl")
+
+
+def test_finalize_already_finalized_no_double_judge(hermetic, monkeypatch) -> None:
+    _inject_critic(monkeypatch)
+    wf, _tasks = _seed_workflow()
+    _finalize(wf)
+    verdicts = len(_state(wf).verdicts)
+
+    _rc, second = _finalize(wf)
+
+    assert second["status"] == "already_finalized"
+    assert len(_state(wf).verdicts) == verdicts
+
+
+def test_finalize_without_squad_results_unchanged(hermetic, monkeypatch) -> None:
+    from uuid import uuid4
+
+    _inject_critic(monkeypatch)
+    wf = str(uuid4())
+    sup, config = _open(wf)
+    state = HydraState(workflow_id=wf, root_goal="no squad results",
+                       phase="synthesis")
+    sup.update_state(config, state.model_dump(mode="json"), as_node="judge_per_squad")
+
+    rc, payload = _finalize(wf)
+
+    assert rc == 0, payload
+    assert payload["status"] == "finalized"
+    assert payload["phase"] == "done"
+    assert payload["decision_record_id"]
+    final = _state(wf)
+    record = _record(final, "hydra")
+    # Only judge_synthesis verdicts: node_judge_per_squad added none.
+    assert {str(v.get("target_envelope_id")) for v in final.verdicts} == {str(record["id"])}

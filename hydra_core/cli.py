@@ -2745,9 +2745,11 @@ def _cmd_resume_locked(args, project: Path, wf: str, action: str, option) -> int
                     **_reconcile_out,
                 }))
                 return 0
-            final_dict = sup.invoke(None, config=config)
-            _phase = (final_dict.get("phase") if isinstance(final_dict, dict)
-                      else getattr(final_dict, "phase", "?"))
+            # Hydra#103: a single invoke -- one approve never runs past a
+            # second interrupt (e.g. judge_synthesis).
+            drive_tail(sup, config, max_iterations=1)
+            _post_values = sup.get_state(config).values or {}
+            _phase = _post_values.get("phase")
             print(_cli_json_dumps({
                 "workflow_id": wf,
                 "ok": True,
@@ -2758,8 +2760,7 @@ def _cmd_resume_locked(args, project: Path, wf: str, action: str, option) -> int
                 "gate_node": None,
                 "phase": _phase,
                 "status": _phase,
-                "pending_hitl": (final_dict.get("pending_hitl")
-                                 if isinstance(final_dict, dict) else None),
+                "pending_hitl": _post_values.get("pending_hitl"),
                 "trace": str(trace_path(project, wf)),
             }))
             return 0
@@ -3584,6 +3585,9 @@ def _cmd_resume_locked(args, project: Path, wf: str, action: str, option) -> int
         }, indent=2))
         return 0
 
+    # Hydra#103: deliberately NOT `drive_tail`. The operator has just resolved
+    # an explicit gate, so exactly one invoke must run whatever the checkpoint
+    # holds now, and the report below reads that invoke's own return value.
     final_dict = sup.invoke(None, config=config)
     phase = final_dict.get("phase") if isinstance(final_dict, dict) else getattr(final_dict, "phase", "?")
     _resulting_pending = (final_dict.get("pending_hitl")
@@ -4311,6 +4315,9 @@ def _run_first_step_dispatch_pass(sup, config: dict, project: Path, wf: str,
         "interrupted_before": list(getattr(snap, "next", ()) or ()),
     })
     try:
+        # Hydra#103: deliberately NOT `drive_tail`. This is the first-step
+        # dispatch bootstrap, not a tail drive: the guards above already
+        # decided that exactly one pass is due, and they are the stop rules.
         sup.invoke(None, config=config)
     except Exception as e:  # noqa: BLE001 — the attended cursor still proceeds
         emit(project, wf, "attended.dispatch_pass_failed", {"error": str(e)})
@@ -5811,6 +5818,48 @@ def _cmd_recover_stalled_stage(args, project: Path, wf: str, option) -> int:
     return 0
 
 
+def drive_tail(
+    sup: Any, config: dict, *, max_iterations: int = 6,
+    target_next: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Hydra#103: the one bounded `invoke(None)` loop over a parked graph.
+
+    The checkpoint is read BEFORE every invoke, and once more after the last
+    one, so a state reached by the final invoke is never reported as "bound".
+    ``stopped`` is, in order of precedence:
+
+      * ``"pending_hitl"`` -- a gate is open, in any phase;
+      * ``"end"``          -- nothing left to run (``next`` empty);
+      * ``"target"``       -- ``next`` equals ``target_next``;
+      * ``"bound"``        -- work remains and ``max_iterations`` are spent.
+
+    ``max_iterations`` counts `invoke` calls, not graph nodes. This function
+    never writes state: it does not touch ``hitl_history``, clear
+    ``pending_hitl`` or call any resume/approve path.
+
+    Returns ``{"stopped", "pending_hitl", "next"}``.
+    """
+    invoked = 0
+    while True:
+        snap = sup.get_state(config)
+        pending = (getattr(snap, "values", None) or {}).get("pending_hitl")
+        nxt = tuple(getattr(snap, "next", None) or ())
+        if pending:
+            stopped = "pending_hitl"
+        elif not nxt:
+            stopped = "end"
+        elif target_next is not None and nxt == tuple(target_next):
+            stopped = "target"
+        elif invoked >= max_iterations:
+            stopped = "bound"
+        else:
+            sup.invoke(None, config=config)
+            invoked += 1
+            continue
+        return {"stopped": stopped, "pending_hitl": pending or None,
+                "next": list(nxt)}
+
+
 def _reenter_graph_after_dispatch(
     sup: Any, config: dict, patch: dict[str, object], *, max_iterations: int = 6,
     target_next: tuple[str, ...] = ("plan_gate",), gate_only: bool = False,
@@ -5823,11 +5872,10 @@ def _reenter_graph_after_dispatch(
     checkpoint alone cannot reach `plan_judge`, because `after_dispatch` is a
     conditional edge evaluated only when the `dispatch` node finishes.
     `as_node="dispatch"` makes the graph believe dispatch just finished so
-    that edge fires; the loop then drives `invoke(None)` until the graph
-    parks at ``target_next`` or has nothing left to run (``next`` empty).
+    that edge fires; `drive_tail` then advances until the graph parks at
+    ``target_next``, opens a HITL gate, or has nothing left to run.
 
-    Bounded at ``max_iterations`` — mirrors `_cmd_finalize`'s identical
-    `for _ in range(6)` idiom. A stuck graph (a routing bug that never
+    Bounded at ``max_iterations``. A stuck graph (a routing bug that never
     reaches ``target_next`` and never empties ``next``) must be a loud,
     bounded no-op here, not a hang.
 
@@ -5837,8 +5885,8 @@ def _reenter_graph_after_dispatch(
     ``gate_only`` (RESOLVE-GATE-ONLY, resume --gate-only's modify-plan branch):
     the ``update_state(..., as_node="dispatch")`` call is a pure checkpoint
     mutation -- it stamps the new plan task/revision onto the state but does
-    NOT execute any graph node. The ``sup.invoke(None, ...)`` calls in the loop
-    below are what actually re-enter the graph (running `after_dispatch` and
+    NOT execute any graph node. The `drive_tail` call
+    below is what actually re-enter the graph (running `after_dispatch` and
     whatever it routes to). When ``gate_only`` is set, apply the state
     mutation and return immediately without ever invoking -- the host's
     step/submit loop picks up the newly-authored plan-revision task from its
@@ -5857,12 +5905,9 @@ def _reenter_graph_after_dispatch(
         sup.update_state(config, patch, as_node="dispatch")
     if gate_only:
         return list(getattr(sup.get_state(config), "next", None) or [])
-    for _ in range(max_iterations):
-        parked_at = getattr(sup.get_state(config), "next", None)
-        if not parked_at or tuple(parked_at) == target_next:
-            break
-        sup.invoke(None, config=config)
-    return list(getattr(sup.get_state(config), "next", None) or [])
+    return drive_tail(
+        sup, config, max_iterations=max_iterations, target_next=target_next,
+    )["next"]
 
 
 def _ingest_item_should_release_claim(item: Any) -> bool:
@@ -7376,6 +7421,37 @@ def _build_surfaced_reason(final_state: HydraState) -> Optional[dict]:
     return reason or None
 
 
+def _finalize_critique_client(dispatcher: Any) -> Any:
+    """Critique client `_cmd_finalize` hands to its supervisor.
+
+    None lets `build_supervisor` auto-wire the real client for a live
+    dispatcher. Tests monkeypatch this with a deterministic stub.
+    """
+    return None
+
+
+def _finalize_halted_payload(
+    project: Path, wf: str, state: HydraState, tail: dict[str, Any],
+) -> dict[str, Any]:
+    """Payload for a finalize whose tail did not reach END."""
+    gated = tail["stopped"] == "pending_hitl"
+    payload: dict[str, Any] = {
+        "ok": False,
+        "status": "pending_hitl" if gated else "tail_incomplete",
+        "stopped": tail["stopped"],
+        "next": tail["next"],
+        "workflow_id": wf,
+        "decision_record_id": None,
+        "phase": state.phase,
+        "pending_hitl": tail["pending_hitl"],
+        "trace": str(trace_path(project, wf)),
+    }
+    surfaced_reason = _build_surfaced_reason(state)
+    if surfaced_reason is not None:
+        payload["surfaced_reason"] = surfaced_reason
+    return payload
+
+
 def _cmd_finalize(args) -> int:
     """``hydra finalize <workflow_id>`` — close an attended workflow properly.
 
@@ -7385,12 +7461,17 @@ def _cmd_finalize(args) -> int:
     judge_synthesis verdict, no postcheck governance pass and no RA-8 episodic
     row. This command is the missing leg: it materialises the attended results
     into the state shape `node_synthesis` expects and resumes the graph so
-    `synthesis -> judge_synthesis -> postcheck` run over real squad output.
+    `judge_per_squad -> synthesis -> judge_synthesis -> postcheck` run over
+    real squad output.
 
     Contract:
       * any task still pending -> ``{ok:false, status:"tasks_pending", pending}``
       * already finalized      -> ``{ok:true, status:"already_finalized",
                                      decision_record_id}`` (idempotent)
+      * a HITL gate opens      -> ``{ok:false, status:"pending_hitl",
+                                     pending_hitl, next}``
+      * the tail stops short   -> ``{ok:false, status:"tail_incomplete",
+                                     stopped, next}``
       * otherwise              -> ``{ok:true, status:"finalized",
                                      decision_record_id, phase, artifact_refs}``
     """
@@ -7410,7 +7491,8 @@ def _cmd_finalize(args) -> int:
         from .supervisor import build_supervisor, _PurePythonRunner
         dispatcher = _attended_live_dispatcher(project, getattr(args, "verbose", False))
         sup = build_supervisor(
-            project_root=project, dispatcher=dispatcher, execution_mode="attended")
+            project_root=project, dispatcher=dispatcher, execution_mode="attended",
+            critique_client=_finalize_critique_client(dispatcher))
         if isinstance(sup, _PurePythonRunner):
             print(_cli_json_dumps({
                 "ok": False,
@@ -7474,6 +7556,17 @@ def _cmd_finalize(args) -> int:
             }, indent=2, default=str))
             return 0
 
+        # Hydra#103: a judge gate this tail opened is the operator's to resolve.
+        # Re-running finalize must not clear it through the patch below.
+        _open_gate = state.pending_hitl
+        if (isinstance(_open_gate, dict) and _open_gate.get("gate_node")
+                in ("judge_per_squad", "judge_synthesis")):
+            print(_cli_json_dumps(_finalize_halted_payload(project, wf, state, {
+                "stopped": "pending_hitl", "pending_hitl": _open_gate,
+                "next": list(getattr(snap, "next", ()) or ()),
+            }), indent=2, default=str))
+            return 0
+
         envelopes, artifacts = _materialize_attended_results(state)
         patch: dict[str, object] = {
             "phase": "synthesis",
@@ -7484,12 +7577,8 @@ def _cmd_finalize(args) -> int:
             patch["envelopes"] = envelopes
         if artifacts:
             patch["artifacts"] = artifacts
-        # Cross-vendor judge finding (this round, item 2 HIGH): `as_node=
-        # "judge_per_squad"` below re-enters the graph via `after_judge_per_
-        # squad`'s conditional edge WITHOUT ever running `node_judge_per_
-        # squad` -- so its unconditional non-finite scan (over `state.
-        # envelopes`/`state.verdicts`) never executes for the envelopes/
-        # artifacts this function just materialized from attended results.
+        # Cross-vendor judge finding (this round, item 2 HIGH): refuse BEFORE
+        # the checkpoint mutation, so a poisoned payload is never persisted.
         # A non-finite value injected here (e.g. via a corrupted attended
         # result payload) would reach `synthesis` untouched; `synthesis`'s
         # own strict-serialization failure is caught and REDACTED further
@@ -7516,22 +7605,42 @@ def _cmd_finalize(args) -> int:
             "envelopes": len(envelopes), "artifacts": len(artifacts),
             "attended_results": len(state.attended_results or []),
         })
-        # as_node="judge_per_squad": its conditional edge routes to `synthesis`
-        # for a non-surfaced phase, so the graph re-enters exactly where the
-        # attended loop left off.
-        sup.update_state(config, patch, as_node="judge_per_squad")
+        # A retry whose earlier tail already synthesized (parked after
+        # `synthesis`, or ended once its gate was resolved) must not be rewound:
+        # that would synthesize a second DECISION_RECORD.
+        _synthesized = (
+            not envelopes
+            and tuple(getattr(snap, "next", ()) or ())
+            in ((), ("judge_synthesis",), ("postcheck",))
+            and any(e.get("type") == "DECISION_RECORD"
+                    and e.get("origin_squad") == "hydra"
+                    for e in state.envelopes)
+        )
+        if not _synthesized:
+            # as_node="hitl_gate_judge": its plain edge leads to
+            # `judge_per_squad`, so the per-squad judge runs over the
+            # materialized results. `as_node="dispatch"` would not do:
+            # `after_dispatch` ends the graph when every task was deferred.
+            sup.update_state(config, patch, as_node="hitl_gate_judge")
 
-        # `synthesis` and `judge_synthesis` are interrupt_before nodes; drive
-        # the tail deterministically until the graph has no next task (END) or
-        # it parks on a HITL gate.
-        for _ in range(6):
-            cur = sup.get_state(config)
-            if not getattr(cur, "next", None):
-                break
-            sup.invoke(None, config=config)
-            after = sup.get_state(config)
-            if (after.values or {}).get("pending_hitl") and                     (after.values or {}).get("phase") == "surfaced":
-                break
+        tail = drive_tail(sup, config)
+        # A gate `postcheck` itself filed (Hydra#163 constitution_breach) is
+        # raised AFTER the whole tail ran, on a finished record: that is END,
+        # and finalize records it as before with the gate in the payload.
+        postcheck_gate = (
+            tail["stopped"] == "pending_hitl" and not tail["next"]
+            and (tail["pending_hitl"] or {}).get("gate_node") == "postcheck"
+        )
+        if tail["stopped"] != "end" and not postcheck_gate:
+            halted_state = HydraState.model_validate(sup.get_state(config).values)
+            emit(project, wf, "finalize.halted", {
+                "stopped": tail["stopped"], "next": tail["next"],
+                "phase": halted_state.phase,
+            })
+            print(_cli_json_dumps(
+                _finalize_halted_payload(project, wf, halted_state, tail),
+                indent=2, default=str))
+            return 0 if tail["stopped"] == "pending_hitl" else 1
 
         final_snap = sup.get_state(config)
         final_state = HydraState.model_validate(final_snap.values)
