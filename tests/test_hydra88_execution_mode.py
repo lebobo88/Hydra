@@ -6,6 +6,7 @@ even on a live dispatcher. ``detached`` drives it in-graph.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import subprocess
 from argparse import Namespace
@@ -176,7 +177,59 @@ def test_invalid_execution_mode_raises():
         _build(_LiveDispatcher(), execution_mode="bogus")
 
 
-def test_every_cli_build_supervisor_call_passes_execution_mode():
+def test_execution_mode_is_keyword_only():
+    from hydra_core.supervisor import build_supervisor
+
+    param = inspect.signature(build_supervisor).parameters["execution_mode"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default == "attended"
+
+
+@pytest.mark.parametrize("mode", ["attended", "detached"])
+def test_explicit_critique_client_is_not_replaced(critique_clients, mode):
+    _build(_LiveDispatcher(), execution_mode=mode, critique_client=object())
+    assert critique_clients == []
+
+
+@pytest.mark.parametrize("mode", ["attended", "detached"])
+def test_non_live_dispatcher_unchanged_by_mode(critique_clients, mode):
+    class _NonLive(_LiveDispatcher):
+        live_execution = False
+
+    disp = _NonLive()
+    final = _build(disp, execution_mode=mode).invoke(_engineering_state())
+
+    assert not hasattr(disp, "drive_pp_loop")
+    assert critique_clients == []
+    # E2-22: a non-live pass still defers the mcp pack.
+    assert [(t.owner_squad, t.status) for t in final.tasks] == [
+        ("engineering", "deferred_to_host")]
+    assert ("pp_harness", "start_run") not in disp.calls
+
+
+# Mode each cli.py function must pass. "from_live" means
+# ``"detached" if <args.live> else "attended"``. Keyed by function because
+# line numbers drift.
+_CLI_MODES = {
+    "_cmd_run": "from_live",
+    "_cmd_resume_locked": "from_live",
+    "_cmd_ingest_locked": "detached",
+    "_cmd_replay": "detached",
+    "_cmd_plan": "attended",
+    "_make_phase_lookup": "attended",
+    "_cmd_attended_step": "attended",
+    "_cmd_recover_stalled_stage": "attended",
+    "_reconcile_attended_terminal_checkpoint": "attended",
+    "_cmd_attended_submit": "attended",
+    "_cmd_finalize": "attended",
+    "_cmd_budget": "attended",
+    "_cmd_reap": "attended",
+    "_cmd_status": "attended",
+}
+
+
+def _cli_build_supervisor_calls() -> list[tuple[str, ast.Call]]:
+    """(innermost enclosing function, call) for every call in cli.py."""
     tree = ast.parse((HYDRA_ROOT / "hydra_core" / "cli.py").read_text(encoding="utf-8"))
     names = {"build_supervisor"}
     for node in ast.walk(tree):
@@ -184,20 +237,48 @@ def test_every_cli_build_supervisor_call_passes_execution_mode():
             names.update(a.asname or a.name for a in node.names
                          if a.name == "build_supervisor")
 
-    calls = []
-    for node in ast.walk(tree):
+    calls: list[tuple[str, ast.Call]] = []
+
+    def _visit(node: ast.AST, enclosing: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            enclosing = node.name
         if isinstance(node, ast.Call):
             func = node.func
-            name = getattr(func, "id", None) or getattr(func, "attr", None)
-            if name in names:
-                calls.append(node)
+            if (getattr(func, "id", None) or getattr(func, "attr", None)) in names:
+                calls.append((enclosing, node))
+        for child in ast.iter_child_nodes(node):
+            _visit(child, enclosing)
+
+    _visit(tree, "<module>")
+    return calls
+
+
+def _mode_of(value: ast.expr) -> str:
+    if isinstance(value, ast.Constant):
+        return value.value
+    if (isinstance(value, ast.IfExp)
+            and isinstance(value.body, ast.Constant) and value.body.value == "detached"
+            and isinstance(value.orelse, ast.Constant) and value.orelse.value == "attended"
+            and "live" in ast.unparse(value.test)
+            and not isinstance(value.test, ast.UnaryOp)):
+        return "from_live"
+    return ast.unparse(value)
+
+
+def test_every_cli_build_supervisor_call_passes_execution_mode():
+    calls = _cli_build_supervisor_calls()
     # The import-fallback shim only forwards **kwargs to the real function.
-    shim = [c for c in calls if [k.arg for k in c.keywords] == [None]]
-    assert len(shim) == 1
+    shim = [c for c in calls if [k.arg for k in c[1].keywords] == [None]]
+    assert [name for name, _ in shim] == ["build_supervisor"]
+
     direct = [c for c in calls if c not in shim]
-    missing = [c.lineno for c in direct
-               if "execution_mode" not in {k.arg for k in c.keywords}]
-    assert missing == []
+    for name, call in direct:
+        where = f"{name} (cli.py:{call.lineno})"
+        assert name in _CLI_MODES, f"unclassified build_supervisor call in {where}"
+        passed = {k.arg: k.value for k in call.keywords}
+        assert "execution_mode" in passed, f"no execution_mode in {where}"
+        assert _mode_of(passed["execution_mode"]) == _CLI_MODES[name], where
+    assert {name for name, _ in direct} == set(_CLI_MODES)
     assert len(direct) == 16
 
 
@@ -246,3 +327,13 @@ def test_cmd_resume_picks_execution_mode_from_live(recorded_build, tmp_path, liv
     with pytest.raises(_Built):
         cli._cmd_resume_locked(args, tmp_path, str(uuid4()), "approve", None)
     assert recorded_build["execution_mode"] == expected
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_cmd_ingest_locked_builds_detached(recorded_build, tmp_path, live):
+    from hydra_core import cli
+
+    args = Namespace(live=live, verbose=False)
+    with pytest.raises(_Built):
+        cli._cmd_ingest_locked(args, tmp_path, str(uuid4()), [])
+    assert recorded_build["execution_mode"] == "detached"
