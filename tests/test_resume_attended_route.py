@@ -833,6 +833,7 @@ def test_gate_only_recover_stalled_stage_refused_before_option_check(
     assert out_go.get("error") == "recovery_is_live_operation"
     assert "detached" in out_go.get("message", "").lower()
 
+    monkeypatch.setenv('HYDRA_ALLOW_DETACHED', '1')
     rc_legacy = cli.main([
         "--project", str(project), "resume", wf,
         "--action", "recover-stalled-stage", "--option", "does-not-exist",
