@@ -309,9 +309,11 @@ def recorded_build(monkeypatch) -> dict:
 
 
 @pytest.mark.parametrize("live,expected", [(True, "detached"), (False, "attended")])
-def test_cmd_run_picks_execution_mode_from_live(recorded_build, tmp_path, live, expected):
+def test_cmd_run_picks_execution_mode_from_live(recorded_build, tmp_path, live, expected,
+                                                monkeypatch):
     from hydra_core import cli
 
+    monkeypatch.setenv('HYDRA_ALLOW_DETACHED', '1')
     args = Namespace(goal="build the feature", live=live, project=str(tmp_path),
                      squad=None, verbose=False)
     with pytest.raises(_Built):

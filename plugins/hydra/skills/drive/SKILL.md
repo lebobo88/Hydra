@@ -22,8 +22,9 @@ tools; the engine records every attempt/verdict and charges budget.
 
 `/hydra:drive` is always attended — and so is every interactive `/hydra:run`,
 which follows this same runbook. Detached execution (`hydra.workflow.launch`)
-is automation-only (cron / external callers / the cross-repo fleet), gated by
-`HYDRA_ALLOW_DETACHED=1`.
+is for automation (cron / external callers), gated by
+`HYDRA_ALLOW_DETACHED=1`, and for the cross-repo fleet, which passes the gate
+only through the structured `repos` param (>=2 distinct allow-listed ids).
 
 ## Steps
 

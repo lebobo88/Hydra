@@ -23,6 +23,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -30,8 +31,11 @@ import sys
 import threading
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from .detached_policy import DetachedDecision
 
 # Validation regex for workflow ids supplied via --workflow-id.
 # BYTE-IDENTICAL to _WORKFLOW_ID_RE in mcp_servers/hydra_control/server.py.
@@ -894,6 +898,15 @@ def _cmd_repo(args) -> int:
     return 1
 
 
+def _refuse_detached(decision: DetachedDecision, workflow_id: str | None = None) -> int:
+    """Print a detached-policy refusal to stderr and return the exit code."""
+    refusal = decision.to_refusal()
+    if workflow_id:
+        refusal["workflow_id"] = workflow_id
+    print(_cli_json_dumps(refusal), file=sys.stderr)
+    return 1
+
+
 def _cmd_run(args) -> int:
     # Remaining-gap audit (round 6 follow-up): `hydra run` / `hydra.workflow.
     # launch` (detached launch/continue) always constructs a FRESH in-memory
@@ -919,6 +932,15 @@ def _cmd_run(args) -> int:
             file=sys.stderr,
         )
         return 1
+    # Hydra#101: authorize a headless run before any side effect. Only the
+    # structured --repos flag can qualify as a fleet; args.goal is never read.
+    if getattr(args, "live", False):
+        from .detached_policy import decide_detached
+        decision = decide_detached(surface="run",
+                                   repo_ids=getattr(args, "repos", None))
+        if not decision.allowed:
+            return _refuse_detached(
+                decision, getattr(args, "workflow_id_override", None))
     # --workflow-id: use the caller-supplied id if present and valid; otherwise
     # mint a fresh uuid4(). The Hydra Cockpit bridge pre-allocates the id so it
     # can return it to the UI immediately (fire-and-attach) before the run ends.
@@ -2341,6 +2363,17 @@ def _cmd_resume(args) -> int:
         }), file=sys.stderr)
         return 1
 
+    # Hydra#101: a live resume, and stalled-stage recovery (which builds a live
+    # dispatcher whether or not --live is passed), are env-authorized only.
+    # Refused before the lock, so nothing under .hydra/ is created.
+    if getattr(args, "live", False) or (
+            action == "recover-stalled-stage"
+            and not getattr(args, "gate_only", False)):
+        from .detached_policy import decide_detached
+        decision = decide_detached(surface="resume")
+        if not decision.allowed:
+            return _refuse_detached(decision, wf)
+
     # Operator decision 1: on the gate-only route, refuse an unauthenticated
     # caller BEFORE the resume lock exists and BEFORE build_supervisor opens
     # the checkpoint database -- this check needs no workflow state (it runs
@@ -3623,6 +3656,21 @@ def _cmd_ingest(args) -> int:
         print(_cli_json_dumps({"workflow_id": wf, "ingested": False,
                           "reason": "no_envelopes"}))
         return 0
+
+    # Hydra#101: authorize a live ingest before the lock is created.
+    if getattr(args, "live", False):
+        from .detached_policy import decide_detached, verify_skill_continuation
+        transport = getattr(args, "transport", None)
+        verified, why = False, ""
+        if transport:
+            verified, why = verify_skill_continuation(
+                project, wf, Path(args.envelopes), envelopes)
+        decision = decide_detached(surface="ingest", transport=transport,
+                                   continuation_verified=verified)
+        if not decision.allowed:
+            if decision.reason == "continuation_unverified":
+                decision = dataclasses.replace(decision, detail=why)
+            return _refuse_detached(decision, wf)
 
     lock_fd, lock_path = _acquire_resume_lock(project, wf)
     if lock_fd is None:
@@ -9362,6 +9410,10 @@ def build_parser() -> argparse.ArgumentParser:
                           "{'envelopes': [...]} / {'emitted_envelopes': [...]}.")
     ing.add_argument("--live", action="store_true",
                      help="Use the live MCP dispatcher (drives real pp codegen+judge).")
+    ing.add_argument("--transport", choices=["skill-continuation"], default=None,
+                     help="Continuation of a host-run squad; --live is then "
+                          "authorized by verified workflow state instead of "
+                          "HYDRA_ALLOW_DETACHED=1.")
     ing.add_argument("--verbose", action="store_true")
 
     # C6: replay subcommand

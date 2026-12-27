@@ -47,7 +47,11 @@ HYDRA_CONTROL_TOOL_SPECS: dict[str, dict[str, Any]] = {
             "the hybrid supervisor — hand the goal here instead of hand-writing "
             "code; engineering runs through the pair-programmer stage loop in "
             "Python. Returns immediately ({ok, launched, pid, workflow_id, log}). "
-            "Pre-allocates the workflow_id so the caller can attach + resume."),
+            "Pre-allocates the workflow_id so the caller can attach + resume. "
+            "Refused with error 'detached_disabled' unless "
+            "HYDRA_ALLOW_DETACHED=1 (automation) or the `repos` param names "
+            ">=2 distinct allow-listed ids (fleet). Goal text is never read "
+            "for this decision."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -201,7 +205,8 @@ HYDRA_CONTROL_TOOL_SPECS: dict[str, dict[str, Any]] = {
             "\"recovery_is_live_operation\"}) before any subprocess runs; "
             "only the detached `hydra resume --live --action "
             "recover-stalled-stage` route (HYDRA_ALLOW_DETACHED=1) may run "
-            "it. Idempotent at the CLI layer — no pending gate means "
+            "it. Resume is env-gated only: a fleet (>=2 ids in the launch "
+            "`repos` param) does not open the detached resume route. Idempotent at the CLI layer — no pending gate means "
             "no-op, and a retry after an interrupted gate-only resume "
             "reconciles any stale spooled HITL request for the "
             "already-resolved gate. WRITE tool: only reachable via meshd's "

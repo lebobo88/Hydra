@@ -25,8 +25,11 @@ trace.jsonl. The CLI itself is idempotent — resuming a workflow whose gate is
 already cleared is a no-op — so a retried launch never double-applies.
 
 Why gate-only, not detached (attended/interactive path, the default):
-launching ANY detached subprocess from an interactive session is refused by
-`_detached_allowed()` regardless of tool — resume must not be an exception.
+a detached resume from an interactive session is refused by
+`_detached_allowed()`. The other two detached surfaces are authorized by
+`hydra_core.detached_policy`: launch also admits a structured fleet (>=2
+allow-listed ids in the `repos` param), and submit_envelopes uses the
+verified skill-continuation transport.
 RESOLVE-GATE-ONLY (EIGHTS-RECORD-OUTCOME-RCA-2026-09-16 §7 path K follow-up)
 resolves the gate synchronously and in-band (`_run_cli_json`, never `--live`)
 via `hydra resume --gate-only`, which mints+verifies the operator capability
@@ -84,6 +87,7 @@ _HYDRA_ROOT = Path(os.environ.get("HYDRA_ROOT") or _HERE.parents[2])
 from hydra_core.control_plane_timeouts import FINALIZE_TIMEOUT_DEFAULT_S, FINALIZE_TIMEOUT_ENV  # noqa: E402
 from hydra_core.inproc_tool_catalog import HYDRA_CONTROL_TOOL_SPECS  # noqa: E402
 from hydra_core.auth.capability import child_env  # noqa: E402
+from hydra_core.detached_policy import decide_detached  # noqa: E402
 from hydra_core.proc import no_window_creationflags  # noqa: E402 — needs sys.path.insert above
 
 _RESUME_ACTIONS = ("approve", "reject", "modify-budget", "force-dispatch",
@@ -299,36 +303,12 @@ def _file_cockpit_audit_envelope(
 def _detached_allowed() -> bool:
     """Return True iff HYDRA_ALLOW_DETACHED=1 in the current environment.
 
-    Read at call time (not import time) so a parent process or test monkeypatch
-    can set the variable after the module is imported and have it take effect
-    immediately.
+    The env check itself lives in ``hydra_core.detached_policy``; the
+    ``resume`` surface is env-only, so asking it is asking exactly that. Read at
+    call time (not import time) so a parent process or test monkeypatch takes
+    effect immediately.
     """
-    return os.environ.get("HYDRA_ALLOW_DETACHED") == "1"
-
-
-_FLEET_GOAL_RE: re.Pattern[str] = re.compile(
-    # Token boundaries:
-    #   (?:^|\s)    — flag must follow start-of-string or whitespace (not
-    #                 embedded mid-word)
-    #   (?=\s|$)    — id list must end at whitespace or end-of-string so a
-    #                 trailing comma like `--repos a,b,` does NOT match
-    # Two-or-more ids: [\w.-]+(,[\w.-]+)+  requires at least one comma-id pair.
-    r"(?:^|\s)--(repos|fleet)[ =]\s*[\w.-]+(,[\w.-]+)+(?=\s|$)"
-)
-
-
-def _is_fleet_goal(goal: str) -> bool:
-    """Return True if *goal* contains a multi-repo fleet token.
-
-    A fleet token is ``--repos`` or ``--fleet`` followed by two or more
-    comma-separated repo ids (e.g. ``--repos agentsmith,theeights``).  Fleet
-    runs are detached by design — the cross-repo campaign spawns one worker per
-    repo and collects results via ``as_completed``.  The attended cursor is
-    single-stream and cannot host a fleet; fleet goals are therefore exempt
-    from the ``HYDRA_ALLOW_DETACHED`` gate so that campaign paths continue to
-    work from sessions that have not set the env var.
-    """
-    return bool(_FLEET_GOAL_RE.search(goal))
+    return decide_detached(surface="resume").allowed
 
 
 def _detached_refusal(kind: str) -> dict[str, Any]:
@@ -586,11 +566,13 @@ def _launch_ingest(workflow_id: str, envelopes: list[dict[str, Any]]) -> dict[st
     idempotent (claim-before-dispatch ledger), so a retried submit never
     double-dispatches.
     """
-    # UNGATED: ingest is the attended skill-squad continuation transport.
-    # claude-skill squads (rlm-gaming, garland) run host-side and deliver
-    # their envelopes back to the deterministic engine via
-    # submit_envelopes → _launch_ingest.  Gating this would break every
-    # attended claude-skill workflow regardless of HYDRA_ALLOW_DETACHED.
+    # No env gate here: claude-skill squads (rlm-gaming, garland) run host-side
+    # and hand their envelopes back through submit_envelopes. The engine
+    # authorizes that structurally: the child is told it is a
+    # `--transport skill-continuation`, and `verify_skill_continuation` checks
+    # the payload location (under <project>/.hydra/<wf>, where <project> is the
+    # child's cwd, _HYDRA_ROOT), the checkpoint, and that the origin squad owns
+    # a host-executed task before anything is dispatched.
     wf_dir = _HYDRA_ROOT / ".hydra" / workflow_id
     wf_dir.mkdir(parents=True, exist_ok=True)
     # Unique per-submit filename so two concurrent submits to the SAME workflow
@@ -620,6 +602,7 @@ def _launch_ingest(workflow_id: str, envelopes: list[dict[str, Any]]) -> dict[st
         "ingest", workflow_id,
         "--envelopes", str(env_path),
         "--live",
+        "--transport", "skill-continuation",
     ]
 
     # KEPT: this child (`hydra ingest --live`, cli.py _cmd_ingest_locked)
@@ -684,11 +667,13 @@ def _launch_run(goal: str, *, squad: str | None, budget: float | None,
     hand-writing code: engineering then dispatches through the pp stage loop in
     Python. Pre-allocates the workflow_id so the caller can attach immediately.
     """
-    # Detached gate: fleet goals are exempt because the cross-repo campaign is
-    # detached by design and sets HYDRA_ALLOW_DETACHED internally before
-    # dispatching individual repo workers.
-    if not _detached_allowed() and not _is_fleet_goal(goal):
-        return _detached_refusal("launch")
+    # Detached gate, before any side effect. Without HYDRA_ALLOW_DETACHED=1 only
+    # a structured fleet (>=2 allow-listed ids in `repos`) passes. Goal text is
+    # never consulted, and nothing sets the env var on the caller's behalf.
+    decision = decide_detached(surface="launch", repo_ids=repos)
+    if not decision.allowed:
+        return _detached_refusal("launch") | {
+            "reason": decision.reason, "detail": decision.detail}
 
     wf = workflow_id or str(uuid.uuid4())
     log_dir = _HYDRA_ROOT / ".hydra" / wf
