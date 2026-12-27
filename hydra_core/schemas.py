@@ -313,7 +313,12 @@ class HITLRequest(HydraEnvelope):
                     "constitution_breach", "reflexion_override",
                     "acceptance_criteria", "lock_release_pending",
                     "mcp_disconnect", "over_budget", "envelope_ceiling",
-                    "plan_approval", "unjudgeable_envelope", "unjudgeable_plan"]
+                    "plan_approval", "unjudgeable_envelope", "unjudgeable_plan",
+                    "plan_required"]
+    # `plan_required` (Hydra#102): filed by `node_planner` (supervisor.py) on a
+    # detached, non-trivial-rigor run with no approved plan -- there is no
+    # attended host to answer a planning task, so nothing may dispatch.
+    # Options are only `["abort"]`.
     # `unjudgeable_envelope` / `unjudgeable_plan`: cross-vendor judge finding
     # (item 1/6, CRITICAL) -- filed by `node_judge_per_squad`,
     # `node_judge_synthesis`, and `node_plan_judge` (supervisor.py) when an
