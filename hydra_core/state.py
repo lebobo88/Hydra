@@ -173,7 +173,9 @@ class TaskState(BaseModel):
     description: str
     # WS8 SLICE 2: "cancelled" added for fleet tasks that were not dispatched
     # because cancel_event was set before their worker started.
-    status: Literal["pending", "running", "blocked", "done", "failed", "surfaced", "cancelled", "deferred_to_host"] = "pending"
+    # Hydra#87: "queued_attended" is pack-emitted engineering waiting for the
+    # attended host to drive it; nothing has executed yet.
+    status: Literal["pending", "running", "blocked", "done", "failed", "surfaced", "cancelled", "deferred_to_host", "queued_attended"] = "pending"
     envelope_id: Optional[UUID] = None      # the message that triggered it
     result_envelope_id: Optional[UUID] = None
     retries: int = 0
