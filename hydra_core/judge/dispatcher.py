@@ -307,7 +307,6 @@ def dispatch_judge(
         score_json=scores,
         retry_index=retry_index,
         parent_verdict_id=parent_verdict_id,
-        engine_skeleton=isinstance(use_client, NoOpCritiqueClient),
     )
     # `mode="python"`, not `mode="json"`: pydantic's JSON-mode serializer
     # silently coerces a non-finite float to `null` (JSON has no NaN/Inf

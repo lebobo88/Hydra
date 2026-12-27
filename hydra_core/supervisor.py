@@ -15,6 +15,7 @@ import os
 import re
 import threading
 import weakref
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 from uuid import uuid4
@@ -353,7 +354,42 @@ def _verdict_outcome(record: dict) -> object:
     return None
 
 
-def _overridden_verdict_ids(hitl_history: list[dict[str, Any]]) -> set[str]:
+_LEGACY_GATE_RUBRIC_RE = re.compile(r"judge (?:verdict )?FAIL on rubric (\S+?)\.(?:\s|$)",
+                                    re.IGNORECASE)
+
+
+def _legacy_gate_coverage(
+    entry: dict[str, Any], verdicts: list[dict[str, Any]],
+) -> list[str]:
+    """Hydra#103: what a gate filed without `verdict_ids` had shown.
+
+    Such a gate named one `fail` verdict, by rubric only: the first on that
+    rubric for `judge_per_squad`, the newest for `judge_synthesis`. Only
+    verdicts that already existed when the gate was filed are eligible, so a
+    later failure is never covered. Anything unreadable covers nothing.
+    """
+    def _when(value: object) -> datetime | None:
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+
+    named = _LEGACY_GATE_RUBRIC_RE.search(str(entry.get("summary") or ""))
+    filed = _when(entry.get("created_at") or entry.get("resolved_at"))
+    if named is None or filed is None or filed.tzinfo is None:
+        return []
+    matches = []
+    for v in verdicts:
+        made = _when(v.get("created_at"))
+        if (v.get("outcome") == "fail" and v.get("rubric_id") == named.group(1)
+                and made is not None and made.tzinfo is not None and made <= filed):
+            matches.append(str(v.get("id")))
+    return matches[-1:] if entry.get("gate_node") == "judge_synthesis" else matches[:1]
+
+
+def _overridden_verdict_ids(
+    hitl_history: list[dict[str, Any]], verdicts: list[dict[str, Any]],
+) -> set[str]:
     """Hydra#103: ids of the judge verdicts an operator already overrode.
 
     A judge `policy_breach` gate names the verdicts it covers (`verdict_ids`);
@@ -361,7 +397,8 @@ def _overridden_verdict_ids(hitl_history: list[dict[str, Any]]) -> set[str]:
     the gate (with `approve_override` or no option, as /hydra:approve sends)
     or force-dispatching past it overrides exactly those verdicts, so a later
     judge pass does not open the same gate again. Reject and abort override
-    nothing.
+    nothing. A gate filed before `verdict_ids` existed is read through
+    `_legacy_gate_coverage`.
     """
     ids: set[str] = set()
     for entry in hitl_history or []:
@@ -370,7 +407,10 @@ def _overridden_verdict_ids(hitl_history: list[dict[str, Any]]) -> set[str]:
                 and entry.get("gate_node") in ("judge_per_squad", "judge_synthesis")
                 and entry.get("resolution") in ("approve", "force-dispatch")
                 and entry.get("option") not in ("abort", "reject")):
-            ids.update(str(i) for i in entry.get("verdict_ids") or [])
+            if "verdict_ids" in entry:
+                ids.update(str(i) for i in entry["verdict_ids"] or [])
+            else:
+                ids.update(_legacy_gate_coverage(entry, verdicts))
     return ids
 
 
@@ -2068,8 +2108,12 @@ def build_supervisor(
         env: dict,
         *,
         is_post_synthesis: bool = False,
+        skeleton_ids: list[str] | None = None,
     ) -> list[dict]:
         """Apply route_judge + dispatch_judge to one envelope.
+
+        `skeleton_ids`, when given, collects the ids of verdicts produced by
+        the engine's NoOp skeleton (Hydra#103).
 
         Returns the list of JudgeVerdict dicts produced (empty if route=skip).
         Errors are caught and surfaced as a synthetic 'fail' verdict so the
@@ -2198,6 +2242,8 @@ def build_supervisor(
                     "judge_vendor": verdict.judge_vendor,
                 })
             out.append(verdict.model_dump(mode="json"))
+            if skeleton_ids is not None and isinstance(use_client, NoOpCritiqueClient):
+                skeleton_ids.append(str(verdict.id))
             emit_trace(judge_trace_root, state.workflow_id, "judge.verdict", {
                 "envelope_id": env.get("id"),
                 "rubric_id": rubric_id,
@@ -3597,7 +3643,9 @@ def build_supervisor(
         # Hydra#103: `revise` on a host-produced (`_attended`) envelope. The
         # engine never re-dispatches that work; it asks the operator.
         attended_revise: list[tuple[dict, dict]] = []
-        overridden = _overridden_verdict_ids(state.hitl_history)
+        overridden = _overridden_verdict_ids(state.hitl_history, state.verdicts)
+        skeleton_ids: list[str] = []  # this pass's NoOp skeleton verdicts
+        earlier_skeletons = set(state.skeleton_verdict_ids)
 
         def _substantive_revises(env: dict, verdicts: list[dict]) -> list[dict]:
             """`revise` verdicts on an attended envelope that must gate.
@@ -3613,7 +3661,8 @@ def build_supervisor(
                 v for v in verdicts
                 if str(v.get("target_envelope_id")) == str(env.get("id"))
                 and v.get("outcome") == "revise"
-                and v.get("engine_skeleton") is not True
+                and str(v.get("id")) not in earlier_skeletons
+                and str(v.get("id")) not in skeleton_ids
                 and str(v.get("id")) not in overridden
             ]
 
@@ -3805,7 +3854,8 @@ def build_supervisor(
                     "rationale": "pp_loop_terminal: cross-vendor verdict already recorded in pp run",
                 })
                 continue
-            env_verdicts = _judge_envelope(state, env, is_post_synthesis=False)
+            env_verdicts = _judge_envelope(
+                state, env, is_post_synthesis=False, skeleton_ids=skeleton_ids)
             new_verdicts.extend(env_verdicts)
 
             # (0) Unjudgeable envelope: HARD BLOCK, checked before anything
@@ -3871,6 +3921,7 @@ def build_supervisor(
             if state.phase == "surfaced":
                 return {
                     "verdicts": new_verdicts + retry_verdicts,
+                    "skeleton_verdict_ids": skeleton_ids,
                     "envelopes": retry_envelopes,
                     "phase": "surfaced",
                     "pending_hitl": state.pending_hitl,
@@ -3938,6 +3989,7 @@ def build_supervisor(
 
         out: dict[str, Any] = {
             "verdicts": new_verdicts + retry_verdicts,
+            "skeleton_verdict_ids": skeleton_ids,
             "envelopes": retry_envelopes,
             "phase": "synthesis",
         }

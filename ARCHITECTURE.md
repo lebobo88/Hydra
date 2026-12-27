@@ -109,10 +109,13 @@ single direct invokes.
 `hydra.workflow.finalize` (`cli._cmd_finalize`) re-enters the graph at
 `judge_per_squad`, so attended results are judged per squad before synthesis.
 The engine does not re-dispatch host-produced work: a `revise` on it opens a
-`policy_breach` gate, unless the verdict is the engine's own skeleton
-(`JudgeVerdict.engine_skeleton`, set by `dispatch_judge` and never read from a
-critique response). A judge gate records the `verdict_ids` it covers, and
-approving it (`hitl_history`) stops those verdicts from gating again.
+`policy_breach` gate, unless the verdict is the engine's own skeleton. That is
+recorded by the judge node in `HydraState.skeleton_verdict_ids`; nothing inside
+a verdict dict or a critique response can claim it. A judge gate records the
+`verdict_ids` it covers, and approving it (`hitl_history`) stops those verdicts
+from gating again. A gate filed without `verdict_ids` covers only the one
+`fail` verdict it named (by rubric), and only if that verdict existed when the
+gate was filed.
 
 The gate wins: while any HITL gate is pending, including one `postcheck`
 filed, finalize returns it (`status: "pending_hitl"`), persists no

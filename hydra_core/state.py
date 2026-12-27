@@ -329,6 +329,10 @@ class HydraState(BaseModel):
 
     # Judge verdicts (cross-model second-opinions). Append-only.
     verdicts: Annotated[list[dict[str, Any]], _append] = Field(default_factory=list)
+    # Hydra#103: ids of verdicts the engine's own NoOp skeleton produced. Kept
+    # beside `verdicts`, and written only by the judge node, so that nothing
+    # inside a verdict dict can claim to be a skeleton.
+    skeleton_verdict_ids: Annotated[list[str], _append] = Field(default_factory=list)
 
     # Governance
     budget: BudgetLedger = Field(default_factory=BudgetLedger)

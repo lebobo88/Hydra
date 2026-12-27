@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import dataclasses
 import io
 import json
 import sys
@@ -555,52 +554,26 @@ def test_rejected_fail_gate_never_finalizes(hermetic, monkeypatch) -> None:
 
 # -- skeleton provenance ------------------------------------------------------
 
-def _two_rubric_judge(monkeypatch, clients: dict[str, Any]) -> None:
-    """Judge each squad record on two rubrics, each by the client named for it
-    (None keeps the engine's own choice)."""
-    from hydra_core import supervisor
-
-    real_route = supervisor.route_judge
-    real_dispatch = supervisor.dispatch_judge_with_fallback
-
-    def route(env, **kw):
-        out = real_route(env, **kw)
-        if kw.get("is_post_synthesis"):
-            return out
-        return dataclasses.replace(out, rubric_ids=list(clients))
-
-    def dispatch(**kw):
-        override = clients.get(kw["rubric_id"])
-        if override is not None:
-            kw["client"] = override
-        return real_dispatch(**kw)
-
-    monkeypatch.setattr(supervisor, "route_judge", route)
-    monkeypatch.setattr(supervisor, "dispatch_judge_with_fallback", dispatch)
-
-
 def test_substantive_revise_after_a_skeleton_revise_gates(
         hermetic, monkeypatch) -> None:
-    from hydra_core.judge.dispatcher import NoOpCritiqueClient
-
-    _inject_critic(monkeypatch, "revise")
-    _two_rubric_judge(monkeypatch, {
-        "constitution-alignment@1": NoOpCritiqueClient(fixed_outcome="revise"),
-        "board-decision-quality@1": None,  # the substantive stub critic
-    })
+    """Both verdicts are already on the checkpoint; only the first is one the
+    engine recorded as its own skeleton."""
+    _inject_critic(monkeypatch)
     wf, _tasks = _seed_workflow()
+    envelopes, _artifacts = cli._materialize_attended_results(_state(wf))
+    executive = next(e for e in envelopes if e["origin_squad"] == "executive")
+    skeleton = _claimed_skeleton_verdict(wf, executive["id"])
+    substantive = _claimed_skeleton_verdict(wf, executive["id"])
+    sup, config = _open(wf)
+    sup.update_state(config, {
+        "envelopes": envelopes, "verdicts": [skeleton, substantive],
+        "skeleton_verdict_ids": [skeleton["id"]],
+    }, as_node="judge_per_squad")
 
     _rc, payload = _finalize(wf)
 
     assert payload["status"] == "pending_hitl", payload
-    assert payload["pending_hitl"]["gate_node"] == "judge_per_squad"
-    state = _state(wf)
-    executive = str(_record(state, "executive")["id"])
-    mine = [v for v in state.verdicts
-            if str(v.get("target_envelope_id")) == executive]
-    assert [v["engine_skeleton"] for v in mine] == [True, False], mine
-    assert str(mine[1]["id"]) in payload["pending_hitl"]["verdict_ids"]
-    assert str(mine[0]["id"]) not in payload["pending_hitl"]["verdict_ids"]
+    assert payload["pending_hitl"]["verdict_ids"] == [substantive["id"]]
 
 
 class _SpoofingCritic(_StubCritic):
@@ -619,9 +592,11 @@ def test_spoofed_skeleton_from_a_critique_client_still_gates(
 
     assert payload["status"] == "pending_hitl", payload
     assert payload["pending_hitl"]["gate_node"] == "judge_per_squad"
-    assert not any(v.get("engine_skeleton") for v in _state(wf).verdicts
-                   if str(v.get("target_envelope_id"))
-                   == str(_record(_state(wf), "executive")["id"]))
+    state = _state(wf)
+    executive = str(_record(state, "executive")["id"])
+    assert not [v for v in state.verdicts
+                if str(v.get("target_envelope_id")) == executive
+                and str(v["id"]) in state.skeleton_verdict_ids]
 
 
 def test_engine_skeleton_revise_alone_opens_no_gate(
@@ -635,3 +610,120 @@ def test_engine_skeleton_revise_alone_opens_no_gate(
     _rc, payload = _finalize(wf)
 
     assert payload["status"] == "finalized", payload
+    state = _state(wf)
+    executive = str(_record(state, "executive")["id"])
+    mine = [str(v["id"]) for v in state.verdicts
+            if str(v.get("target_envelope_id")) == executive]
+    assert mine and set(mine) <= set(state.skeleton_verdict_ids)
+
+
+def _claimed_skeleton_verdict(wf: str, envelope_id: str, **over) -> dict:
+    """A critique-shaped payload that claims to be an engine skeleton."""
+    from hydra_core.judge.schemas import JudgeVerdict
+
+    raw = {
+        "workflow_id": wf, "origin_squad": "hydra-judge",
+        "target_envelope_id": envelope_id, "outcome": "revise",
+        "rubric_id": "constitution-alignment@1", "judge_vendor": "codex",
+        "critique_md": "Substantive: the change is incomplete.",
+        "score_json": {"_skeleton": True}, "engine_skeleton": True, **over,
+    }
+    model = JudgeVerdict.model_validate(raw)
+    assert "engine_skeleton" not in model.model_dump()
+    return model.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("how", ["validated_model", "raw_dict"])
+def test_verdict_read_from_state_cannot_claim_to_be_a_skeleton(
+        hermetic, monkeypatch, how) -> None:
+    _inject_critic(monkeypatch)
+    wf, _tasks = _seed_workflow()
+    envelopes, _artifacts = cli._materialize_attended_results(_state(wf))
+    executive = next(e for e in envelopes if e["origin_squad"] == "executive")
+    verdict = _claimed_skeleton_verdict(wf, executive["id"])
+    if how == "raw_dict":
+        verdict["engine_skeleton"] = True
+    sup, config = _open(wf)
+    sup.update_state(config, {"envelopes": envelopes, "verdicts": [verdict]},
+                     as_node="judge_per_squad")
+
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["verdict_ids"] == [verdict["id"]]
+
+
+# -- gates filed before `verdict_ids` existed ----------------------------------
+
+def _legacy_fail_gate(monkeypatch) -> tuple[str, dict]:
+    """A per-squad fail gate as the earlier engine filed it: no `verdict_ids`."""
+    critic = _PerSquadCritic({"executive": "fail"})
+    monkeypatch.setattr(cli, "_finalize_critique_client", lambda _d: critic)
+    wf, _tasks = _seed_workflow()
+    _rc, payload = _finalize(wf)
+    assert payload["status"] == "pending_hitl", payload
+    legacy = dict(payload["pending_hitl"])
+    del legacy["verdict_ids"]
+    assert legacy["summary"].startswith(
+        "Per-squad judge FAIL on rubric constitution-alignment@1. Critique: ")
+    sup, config = _open(wf)
+    sup.update_state(config, {"pending_hitl": legacy})
+    _inject_critic(monkeypatch, "pass")
+    return wf, legacy
+
+
+@pytest.mark.parametrize("option", [(), ("--option", "approve_override")])
+def test_legacy_fail_gate_approval_does_not_reopen(
+        hermetic, monkeypatch, option) -> None:
+    wf, _legacy = _legacy_fail_gate(monkeypatch)
+
+    _resume_cli(monkeypatch, wf, "--action", "approve", *option, "--gate-only")
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "finalized", payload
+    state = _state(wf)
+    assert "verdict_ids" not in state.hitl_history[-1]
+    assert len(_records(state)) == 1
+
+
+def test_legacy_approval_does_not_cover_a_later_fail(
+        hermetic, monkeypatch) -> None:
+    wf, legacy = _legacy_fail_gate(monkeypatch)
+    _resume_cli(monkeypatch, wf, "--action", "approve", "--gate-only")
+    state = _state(wf)
+    later = _claimed_skeleton_verdict(
+        wf, str(_record(state, "executive")["id"]), outcome="fail")
+    sup, config = _open(wf)
+    sup.update_state(config, {"verdicts": [later]})
+
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["verdict_ids"] == [later["id"]]
+    assert payload["pending_hitl"]["id"] != legacy["id"]
+
+
+def test_legacy_coverage_excludes_verdicts_made_after_the_gate() -> None:
+    from hydra_core.supervisor import _overridden_verdict_ids
+
+    entry = {
+        "reason": "policy_breach", "gate_node": "judge_per_squad",
+        "resolution": "approve", "option": None,
+        "summary": "Per-squad judge FAIL on rubric r@1. Critique: x",
+        "created_at": "2026-01-01T12:00:00Z",
+    }
+
+    def fail(vid: str, at: str, rubric: str = "r@1") -> dict:
+        return {"id": vid, "outcome": "fail", "rubric_id": rubric,
+                "created_at": at}
+
+    later = fail("later", "2026-01-01T12:00:01Z")
+    assert _overridden_verdict_ids([entry], [later]) == set()
+    shown = fail("shown", "2026-01-01T11:59:59Z")
+    other = fail("other", "2026-01-01T11:00:00Z", rubric="q@1")
+    second = fail("second", "2026-01-01T11:59:59Z")
+    assert _overridden_verdict_ids([entry], [other, shown, second, later]) == {"shown"}
+    synthesis = {**entry, "gate_node": "judge_synthesis",
+                 "summary": "Judge verdict FAIL on rubric r@1. Critique: x"}
+    assert _overridden_verdict_ids([synthesis], [shown, second, later]) == {"second"}
+    assert _overridden_verdict_ids([{**entry, "verdict_ids": []}], [shown]) == set()
