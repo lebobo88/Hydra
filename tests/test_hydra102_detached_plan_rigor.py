@@ -16,7 +16,7 @@ import pytest
 from hydra_core import cli
 from hydra_core.schemas import HITLRequest, validate_envelope
 from hydra_core.squad_node import SquadResult
-from hydra_core.state import HydraState, TaskState
+from hydra_core.state import HydraState
 
 pytest.importorskip("langgraph")
 
