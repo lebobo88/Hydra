@@ -918,7 +918,7 @@ class TestServerResumeSurface:
                 pid = 1234
             return _P()
 
-        monkeypatch.setattr(server, "_detached_allowed", lambda: True)
+        monkeypatch.setenv("HYDRA_ALLOW_DETACHED", "1")
         monkeypatch.setattr(server.subprocess, "Popen", _fake_popen)
         wf = str(uuid4())
         server._launch_resume(wf, "modify-plan", None, critique_ref="docs/plans/note.txt")

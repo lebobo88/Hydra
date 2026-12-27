@@ -38,13 +38,13 @@ until the plan is approved.
 Use `--repos <id,id,...>` (or the synonym `--fleet`) to launch a **parallel engineering fleet** across multiple allow-listed sibling repos. Each named repo receives its own pair-programmer run dispatched concurrently; all results are aggregated into one `DECISION_RECORD`.
 
 Rules:
-- `--repos` requires >=2 distinct allow-listed ids for fleet mode. Exactly 1 id behaves like `--repo`.
+- `--repos` requires >=2 distinct allow-listed ids for fleet mode. Exactly 1 id through `hydra.workflow.launch`: without `HYDRA_ALLOW_DETACHED=1` it is refused before intake with `detached_disabled` (reason `no_authorization`); with `HYDRA_ALLOW_DETACHED=1` it behaves like `--repo`.
 - `--repos` and `--repo` are mutually exclusive; using both surfaces an HITL.
 - Ids are comma-separated; duplicates are silently deduplicated (first-occurrence order).
 - Allow-listed ids (`hydra_core/repo_registry.py`): `hydra`, `pair-programmer`, `agentsmith`, `theeights`, `xenia`, `executivesuite`, `senate`, `marketbliss`, `rlm-creative`. Raw paths are rejected — the allow-list is the injection guard. Each id is resolved by a real `git rev-parse` check before dispatch.
-- Unknown ids surface an immediate HITL (`reason=high_risk`, `gate_node=intake`, options=["abort"]).
+- Unknown ids through `hydra.workflow.launch`: without `HYDRA_ALLOW_DETACHED=1` the launch is refused before intake with `detached_disabled` (reason `invalid_repos`) and never reaches the intake HITL; with `HYDRA_ALLOW_DETACHED=1` they surface an immediate HITL (`reason=high_risk`, `gate_node=intake`, options=["abort"]).
 - Fleet is engineering-only; `selected_squads` is locked to `["engineering"]` for fleet runs (only `entrypoint="mcp"` packs are fleet-eligible).
-- **Fleet is always detached.** The attended (host-bridged) cursor is single-stream by design — one persisted cursor, one visible engineer at a time — so multi-repo parallelism runs headless via `_drive_pp_stage_loop` in background workers. Do not try to drive a fleet through `plan/step/submit_host_result`; the fleet path is exempt from the interactive detached gate (`HYDRA_ALLOW_DETACHED`) because it sets it internally.
+- **Fleet is always detached.** The attended (host-bridged) cursor is single-stream by design — one persisted cursor, one visible engineer at a time — so multi-repo parallelism runs headless via `_drive_pp_stage_loop` in background workers. Do not try to drive a fleet through `plan/step/submit_host_result`. Launch it with `hydra.workflow.launch`, passing the ids in the structured `repos` param (for example `{"goal": "Fix the fail-open bug", "repos": "agentsmith,theeights,xenia"}`). That param, with >=2 distinct allow-listed ids, is what passes the detached gate without `HYDRA_ALLOW_DETACHED=1`. A `--repos` token inside the goal text does not open the gate, and nothing sets the env var for you.
 - Cancellation propagates: if any repo's run surfaces, in-flight runs for other repos are cancelled (not-yet-started runs return `cancelled`; runs already past their entry-check finish naturally — threads are not force-killed).
 
 ### Per-repo budget scoping

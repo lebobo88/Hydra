@@ -34,7 +34,9 @@ runbook. Do NOT call `hydra.workflow.launch` from an interactive session.
 
 Detached execution (`hydra.workflow.launch`, headless background stage loop)
 is **automation-only** — cron, external machine callers, and the cross-repo
-fleet (which auto-exempts itself). It is gated by `HYDRA_ALLOW_DETACHED=1`.
+fleet. It is gated by `HYDRA_ALLOW_DETACHED=1`; the one exception is a launch
+whose structured `repos` param names >=2 distinct allow-listed ids (see
+Cross-repo fleet below). Goal text never opens the gate.
 
 The deterministic engine is reachable via the `hydra_control` MCP tools (or the
 CLI they wrap):
@@ -50,8 +52,9 @@ CLI they wrap):
   them to engineering. **This is the rlm-gaming → engineering seam** (see
   Skill-squad path below).
 - `hydra.workflow.resume` — resolve a pending HITL gate.
-- `hydra.workflow.launch` — automation-only detached start (gated by
-  `HYDRA_ALLOW_DETACHED=1`); never the interactive path.
+- `hydra.workflow.launch` — detached start for automation (gated by
+  `HYDRA_ALLOW_DETACHED=1`) and for the cross-repo fleet (structured `repos`
+  param); never the interactive single-repo path.
 
 ## Steps
 
@@ -72,13 +75,13 @@ CLI they wrap):
 
 ## Cross-repo fleet
 
-Use `--repos <id,id,...>` (or the synonym `--fleet`) to launch a **parallel engineering fleet** across multiple allow-listed sibling repos. Each named repo gets its own pair-programmer run dispatched concurrently; results are aggregated into one `DECISION_RECORD`. Fleet is the one sanctioned **detached** use from a session — the attended cursor is single-stream, so fleets run headless (the fleet path sets the detached gate internally).
+Use `--repos <id,id,...>` (or the synonym `--fleet`) to launch a **parallel engineering fleet** across multiple allow-listed sibling repos. Each named repo gets its own pair-programmer run dispatched concurrently; results are aggregated into one `DECISION_RECORD`. Fleet is the one sanctioned **detached** use from a session — the attended cursor is single-stream, so fleets run headless. Take the ids from the `--repos` / `--fleet` argument, remove that token from the goal, and call `hydra.workflow.launch` with the ids in the structured `repos` param. That param is what passes the detached gate without `HYDRA_ALLOW_DETACHED=1`; ids left only in the goal text are refused with `detached_disabled`.
 
 Rules:
-- `--repos` requires >=2 distinct allow-listed ids for fleet mode. Exactly 1 id behaves like `--repo`.
+- `--repos` requires >=2 distinct allow-listed ids for fleet mode. Exactly 1 id through `hydra.workflow.launch`: without `HYDRA_ALLOW_DETACHED=1` it is refused before intake with `detached_disabled` (reason `no_authorization`); with `HYDRA_ALLOW_DETACHED=1` it behaves like `--repo`.
 - `--repos` and `--repo` are mutually exclusive; using both surfaces an HITL with `reason=high_risk`.
 - Ids are comma-separated; duplicates are silently deduplicated (first-occurrence order).
-- Unknown ids surface an immediate HITL (`reason=high_risk`, `gate_node=intake`, options=["abort"]).
+- Unknown ids through `hydra.workflow.launch`: without `HYDRA_ALLOW_DETACHED=1` the launch is refused before intake with `detached_disabled` (reason `invalid_repos`) and never reaches the intake HITL; with `HYDRA_ALLOW_DETACHED=1` they surface an immediate HITL (`reason=high_risk`, `gate_node=intake`, options=["abort"]).
 - Fleet is engineering-only; `selected_squads` is locked to `["engineering"]`.
 - Cancellation propagates: if any repo's run surfaces, the fleet cancels remaining in-flight runs.
 
