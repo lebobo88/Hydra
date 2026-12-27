@@ -1000,6 +1000,7 @@ def _cmd_run(args) -> int:
     sup = build_supervisor(
         project_root=project,
         dispatcher=dispatcher,
+        execution_mode="detached" if args.live else "attended",
         critique_client=critique_client,
         force_pure_python=getattr(args, "no_checkpoint", False),
         # P5a: `--live` is the detached path (hydra.workflow.launch detaches
@@ -1160,6 +1161,7 @@ def _cmd_plan(args) -> int:
     sup = build_supervisor(
         project_root=project,
         dispatcher=dispatcher,
+        execution_mode="attended",
         plan_only=True,
     )
     if isinstance(sup, _PurePythonRunner):
@@ -1373,7 +1375,8 @@ def _make_phase_lookup(project: Path) -> Callable[[str], str | None]:
     a reconcile sweep sees many rows per workflow.
     """
     from .supervisor import build_supervisor, _PurePythonRunner
-    sup = build_supervisor(project_root=project, dispatcher=_NullDispatcher())
+    sup = build_supervisor(
+        project_root=project, dispatcher=_NullDispatcher(), execution_mode="attended")
     if isinstance(sup, _PurePythonRunner):
         # No checkpointer → every workflow is "unknown"; the reconcile caller
         # still resolves those rows (they can never be advanced again).
@@ -2485,6 +2488,7 @@ def _cmd_resume_locked(args, project: Path, wf: str, action: str, option) -> int
     sup = build_supervisor(
         project_root=project,
         dispatcher=dispatcher,
+        execution_mode="detached" if getattr(args, "live", False) else "attended",
         critique_client=critique_client,
     )
     if isinstance(sup, _PurePythonRunner):
@@ -3668,7 +3672,8 @@ def _cmd_ingest_locked(args, project: Path, wf: str, envelopes: list[dict]) -> i
     config = {"configurable": {"thread_id": wf}}
     from .supervisor import build_supervisor, _PurePythonRunner
     sup = build_supervisor(project_root=project, dispatcher=dispatcher,
-                           critique_client=critique_client)
+                           critique_client=critique_client,
+                           execution_mode="detached")
     if isinstance(sup, _PurePythonRunner):
         print(_cli_json_dumps({
             "workflow_id": wf, "ingested": False,
@@ -4886,7 +4891,8 @@ def _cmd_attended_step(args) -> int:
     try:
         dispatcher = _attended_live_dispatcher(project, getattr(args, "verbose", False))
         from .supervisor import build_supervisor, _PurePythonRunner
-        sup = build_supervisor(project_root=project, dispatcher=dispatcher)
+        sup = build_supervisor(
+            project_root=project, dispatcher=dispatcher, execution_mode="attended")
         if isinstance(sup, _PurePythonRunner):
             print(_cli_json_dumps({"ok": False,
                               "error": "langgraph unavailable — attended step requires "
@@ -5704,7 +5710,7 @@ def _cmd_recover_stalled_stage(args, project: Path, wf: str, option) -> int:
 
     from .supervisor import build_supervisor as _pre_bs, _PurePythonRunner as _pre_ppr
     _pre_terminal = None
-    _pre_sup = _pre_bs(project_root=project, dispatcher=dispatcher)
+    _pre_sup = _pre_bs(project_root=project, dispatcher=dispatcher, execution_mode="attended")
     if not isinstance(_pre_sup, _pre_ppr):
         _pre_config = {"configurable": {"thread_id": wf}}
         _pre_snap = _pre_sup.get_state(_pre_config)
@@ -6101,7 +6107,8 @@ def _reconcile_attended_terminal_checkpoint(
             # is complete. It IS, however, conclusive proof the CHARGE
             # itself must never be repeated — see `_legacy_charge_repair`.
             from .supervisor import build_supervisor as _recon_bs, _PurePythonRunner as _recon_ppr
-            _recon_sup = _recon_bs(project_root=project, dispatcher=dispatcher)
+            _recon_sup = _recon_bs(
+                project_root=project, dispatcher=dispatcher, execution_mode="attended")
             if not isinstance(_recon_sup, _recon_ppr):
                 _recon_snap = _recon_sup.get_state({"configurable": {"thread_id": wf}})
                 _recon_values = (
@@ -6171,7 +6178,8 @@ def _reconcile_attended_terminal_checkpoint(
             host_bridge.mark_charged(cfile)
             _charge_applied = False
         from .supervisor import build_supervisor, _PurePythonRunner
-        sup = build_supervisor(project_root=project, dispatcher=dispatcher)
+        sup = build_supervisor(
+            project_root=project, dispatcher=dispatcher, execution_mode="attended")
         # The host returns the native pack artifact as text. Persist it only
         # through the declared pack output root; the helper rejects escapes
         # and non-text artifacts before producing the MemoryRef returned to
@@ -7076,7 +7084,7 @@ def _cmd_attended_submit(args) -> int:
         from .supervisor import build_supervisor as _pre_bs, _PurePythonRunner as _pre_ppr
         _pre_terminal = None
         _pre_snap = None
-        _pre_sup = _pre_bs(project_root=project, dispatcher=dispatcher)
+        _pre_sup = _pre_bs(project_root=project, dispatcher=dispatcher, execution_mode="attended")
         if not isinstance(_pre_sup, _pre_ppr):
             _pre_config = {"configurable": {"thread_id": wf}}
             _pre_snap = _pre_sup.get_state(_pre_config)
@@ -7354,7 +7362,8 @@ def _cmd_finalize(args) -> int:
     try:
         from .supervisor import build_supervisor, _PurePythonRunner
         dispatcher = _attended_live_dispatcher(project, getattr(args, "verbose", False))
-        sup = build_supervisor(project_root=project, dispatcher=dispatcher)
+        sup = build_supervisor(
+            project_root=project, dispatcher=dispatcher, execution_mode="attended")
         if isinstance(sup, _PurePythonRunner):
             print(_cli_json_dumps({
                 "ok": False,
@@ -7590,7 +7599,8 @@ def _cmd_budget(args) -> int:
             return 1
 
     from .supervisor import build_supervisor, _PurePythonRunner
-    sup = build_supervisor(project_root=project, dispatcher=_NullDispatcher())
+    sup = build_supervisor(
+        project_root=project, dispatcher=_NullDispatcher(), execution_mode="attended")
     if isinstance(sup, _PurePythonRunner):
         print(_cli_json_dumps({
             "error": "langgraph unavailable — budget requires the checkpointing supervisor",
@@ -7901,7 +7911,8 @@ def _cmd_reap(args) -> int:
     do_apply = bool(getattr(args, "apply", False))
 
     from .supervisor import build_supervisor, _PurePythonRunner
-    sup = build_supervisor(project_root=project, dispatcher=_NullDispatcher())
+    sup = build_supervisor(
+        project_root=project, dispatcher=_NullDispatcher(), execution_mode="attended")
     if isinstance(sup, _PurePythonRunner):
         print(_cli_json_dumps({
             "error": "langgraph unavailable — reap requires the checkpointing supervisor",
@@ -8101,7 +8112,8 @@ def _cmd_status(args) -> int:
         wf = str(args.workflow_id)
         try:
             from .supervisor import build_supervisor, _PurePythonRunner
-            _sup = build_supervisor(project_root=project, dispatcher=_NullDispatcher())
+            _sup = build_supervisor(
+                project_root=project, dispatcher=_NullDispatcher(), execution_mode="attended")
             if not isinstance(_sup, _PurePythonRunner):
                 _config = {"configurable": {"thread_id": wf}}
                 _snap = _sup.get_state(_config)
@@ -8225,7 +8237,8 @@ def _cmd_status(args) -> int:
     _list_sup = None
     try:
         from .supervisor import build_supervisor, _PurePythonRunner
-        _sup_cand = build_supervisor(project_root=project, dispatcher=_NullDispatcher())
+        _sup_cand = build_supervisor(
+            project_root=project, dispatcher=_NullDispatcher(), execution_mode="attended")
         if not isinstance(_sup_cand, _PurePythonRunner):
             _list_sup = _sup_cand
     except Exception:  # noqa: BLE001 — langgraph absent; degrade gracefully
@@ -8463,6 +8476,7 @@ def _cmd_replay(args) -> int:
     sup = build_supervisor(
         project_root=project,
         dispatcher=dispatcher,
+        execution_mode="detached",
         critique_client=critique_client,
         # P5a/hostless-path audit: replay ALWAYS mints a brand-new thread_id
         # (`replay_wf` above) and invokes it fresh through node_intake ->
