@@ -1732,9 +1732,10 @@ def build_supervisor(
                 not in ("approved", "bypassed")):
             _next_action = (
                 f"Abort this run (/hydra:resume {state.workflow_id} --reject), "
-                "plan the goal attended (/hydra:run), approve it at plan_gate "
-                "(/hydra:approve), then execute detached with "
-                "`hydra resume <planned_wf> --live` (HYDRA_ALLOW_DETACHED=1)."
+                "plan the goal attended (/hydra:run) up to plan_gate and do not "
+                "approve it there, then approve and execute it detached with "
+                "`hydra resume <planned_wf> --action approve --live` "
+                "(HYDRA_ALLOW_DETACHED=1)."
             )
             _reason_text = (
                 _rigor_reason if plan_rigor_source == "triage"

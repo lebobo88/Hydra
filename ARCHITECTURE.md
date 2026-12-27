@@ -166,21 +166,18 @@ HITL (`gate_node="planner"`, `options=["abort"]`, `phase="surfaced"`) before
 seeding anything. The `after_planner` edge then routes `halt` → `postcheck`,
 past `dispatch`, so pre-seeded fleet or campaign tasks do not run either.
 
-To unpark, follow the gate's `next_action`:
+To unpark (the same sequence as the gate's `next_action`):
 
 1. Abort the parked run: `/hydra:resume <wf> --reject`.
-2. Plan the goal attended: `/hydra:run`.
-3. Approve the plan at `plan_gate`: `/hydra:approve`.
-4. Execute detached: `hydra resume <planned_wf> --live` with
+2. Plan the goal attended (`/hydra:run`) up to `plan_gate`, and do not approve
+   it there.
+3. Approve and execute it detached:
+   `hydra resume <planned_wf> --action approve --live` with
    `HYDRA_ALLOW_DETACHED=1`.
 
-Steps 3 and 4 do not work literally as `next_action` words them (read from
-`hydra_core/cli.py`): `hydra resume` requires `--action`, and an attended
-(`--gate-only`) approval at `plan_gate` leaves the checkpoint with no next node,
-so a later `--live` resume reports `no_pending_gate` and runs nothing. To execute
-detached, leave the `plan_gate` approval pending and give it as
-`HYDRA_ALLOW_DETACHED=1 hydra resume <planned_wf> --action approve --live`
-instead of step 3.
+An attended (`--gate-only`) approval at `plan_gate` leaves the checkpoint with
+no next node, so a later `--live` resume reports `no_pending_gate` and runs
+nothing. `tests/test_hydra102_detached_plan_rigor.py` pins both orders.
 
 A `trivial` rigor override (`plan_rigor_override="trivial"`, the `--rigor
 trivial` flag) bypasses this gate, and a downgrade from the triaged value is
