@@ -4654,6 +4654,7 @@ def build_supervisor(
                 workflow_id=state.workflow_id,
                 generator_vendor="claude",
                 client=use_client,
+                trace_root=judge_trace_root,
             )
             verdict_dict = verdict.model_dump(mode="json")
         except JudgeDispatchError as e:
