@@ -206,7 +206,7 @@ HYDRA_CONTROL_TOOL_SPECS: dict[str, dict[str, Any]] = {
             "only the detached `hydra resume --live --action "
             "recover-stalled-stage` route (HYDRA_ALLOW_DETACHED=1) may run "
             "it. Resume is env-gated only: a fleet (>=2 ids in the launch "
-            "`repos` param) does not open the detached resume route.Idempotent at the CLI layer — no pending gate means "
+            "`repos` param) does not open the detached resume route. Idempotent at the CLI layer — no pending gate means "
             "no-op, and a retry after an interrupted gate-only resume "
             "reconciles any stale spooled HITL request for the "
             "already-resolved gate. WRITE tool: only reachable via meshd's "

@@ -78,10 +78,10 @@ CLI they wrap):
 Use `--repos <id,id,...>` (or the synonym `--fleet`) to launch a **parallel engineering fleet** across multiple allow-listed sibling repos. Each named repo gets its own pair-programmer run dispatched concurrently; results are aggregated into one `DECISION_RECORD`. Fleet is the one sanctioned **detached** use from a session — the attended cursor is single-stream, so fleets run headless. Take the ids from the `--repos` / `--fleet` argument, remove that token from the goal, and call `hydra.workflow.launch` with the ids in the structured `repos` param. That param is what passes the detached gate without `HYDRA_ALLOW_DETACHED=1`; ids left only in the goal text are refused with `detached_disabled`.
 
 Rules:
-- `--repos` requires >=2 distinct allow-listed ids for fleet mode. Exactly 1 id behaves like `--repo`.
+- `--repos` requires >=2 distinct allow-listed ids for fleet mode. Exactly 1 id through `hydra.workflow.launch`: without `HYDRA_ALLOW_DETACHED=1` it is refused before intake with `detached_disabled` (reason `no_authorization`); with `HYDRA_ALLOW_DETACHED=1` it behaves like `--repo`.
 - `--repos` and `--repo` are mutually exclusive; using both surfaces an HITL with `reason=high_risk`.
 - Ids are comma-separated; duplicates are silently deduplicated (first-occurrence order).
-- Unknown ids surface an immediate HITL (`reason=high_risk`, `gate_node=intake`, options=["abort"]).
+- Unknown ids through `hydra.workflow.launch`: without `HYDRA_ALLOW_DETACHED=1` the launch is refused before intake with `detached_disabled` (reason `invalid_repos`) and never reaches the intake HITL; with `HYDRA_ALLOW_DETACHED=1` they surface an immediate HITL (`reason=high_risk`, `gate_node=intake`, options=["abort"]).
 - Fleet is engineering-only; `selected_squads` is locked to `["engineering"]`.
 - Cancellation propagates: if any repo's run surfaces, the fleet cancels remaining in-flight runs.
 
