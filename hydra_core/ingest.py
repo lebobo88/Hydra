@@ -77,32 +77,44 @@ def _redact_envelope_dict(env_dict: dict) -> dict:
     return redacted
 
 
-# Hydra#87: routing and identity keys the attended queue keeps byte-identical.
+# Hydra#87: top-level routing and identity keys the attended queue keeps
+# byte-identical. A nested key with one of these names is ordinary text.
 _ATTENDED_KEEP_KEYS = frozenset({
     "id", "type", "workflow_id", "parent_id", "origin_squad", "target_squad",
     "created_at", "target_repo_id", "target_repo_subpath", "target_branch",
     "base_sha", "repo", "branch", "pp_team", "pp_profile", "related_prd", "owner",
 })
+# MemoryRef handle fields, kept inside ``context_refs`` items.
 _ATTENDED_KEEP_REF_KEYS = frozenset({"key", "tier", "cells"})
 
 
-def _redact_string_leaves(value: Any, *, in_refs: bool = False) -> Any:
-    """Return a copy of a dumped envelope with every string leaf redacted,
-    except under the structural keys above, ``_`` tags, and the MemoryRef
-    handle fields inside ``context_refs``."""
+def _redact_string_leaves(value: Any, *, top_level: bool = True) -> Any:
+    """Return a copy of a dumped envelope with every string leaf redacted.
+
+    Two exemptions, both positional: at the envelope's top level the structural
+    keys above and ``_`` tags, and in each top-level ``context_refs`` item the
+    MemoryRef handle fields.
+    """
     if isinstance(value, str):
         return redact_for_squad_boundary(value)
     if isinstance(value, list):
-        return [_redact_string_leaves(v, in_refs=in_refs) for v in value]
-    if isinstance(value, dict):
-        return {
-            k: v
-            if (k in _ATTENDED_KEEP_KEYS or k.startswith("_")
-                or (in_refs and k in _ATTENDED_KEEP_REF_KEYS))
-            else _redact_string_leaves(v, in_refs=in_refs or k == "context_refs")
-            for k, v in value.items()
-        }
-    return value
+        return [_redact_string_leaves(v, top_level=False) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out: dict = {}
+    for key, item in value.items():
+        if top_level and (key in _ATTENDED_KEEP_KEYS or key.startswith("_")):
+            out[key] = item
+        elif top_level and key == "context_refs":
+            out[key] = [
+                {k: v if k in _ATTENDED_KEEP_REF_KEYS
+                 else _redact_string_leaves(v, top_level=False)
+                 for k, v in ref.items()}
+                for ref in item
+            ]
+        else:
+            out[key] = _redact_string_leaves(item, top_level=False)
+    return out
 
 
 # ---------------------------------------------------------------------------

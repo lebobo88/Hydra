@@ -317,11 +317,12 @@ def _poisoned(etype: str, workflow_id) -> dict:
     env["do_not_touch"] = [leak]
     env["external_id"] = leak
     env["context_refs"] = [{"tier": "episodic", "key": "k1", "summary": leak}]
+    env["constraints"] = {"industries": [leak]}
     if etype == "PRD":
         env.update(
             user_personas=[leak], dependencies=[leak],
             acceptance_criteria=[leak], non_functional_requirements=[leak],
-            user_stories=[{"id": "US-1", "as_a": leak, "i_want": leak,
+            user_stories=[{"id": leak, "as_a": leak, "i_want": leak,
                            "so_that": leak}])
     elif etype == "ARCH_RFC":
         env.update(
@@ -348,6 +349,10 @@ def test_no_pii_in_stored_envelope_task_or_engineer_request(
     assert _EMAIL not in json.dumps(stored)
     assert _EMAIL not in json.dumps(task.model_dump(mode="json"))
     assert "[REDACTED]" in json.dumps(stored)
+    assert stored["id"] == env["id"]
+    if etype == "PRD":
+        # A nested key that shares its name with a top-level structural one.
+        assert stored["user_stories"][0]["id"] == "contact [REDACTED]"
 
     if task.target_repo_id is None:
         monkeypatch.setattr(cli, "_resolve_task_project_path",
@@ -358,6 +363,33 @@ def test_no_pii_in_stored_envelope_task_or_engineer_request(
     (start,) = [a for _s, t, a, _q in disp.calls[before:] if t == "start_run"]
     assert _EMAIL not in json.dumps(start)
     assert _EMAIL not in json.dumps(step)
+
+
+def test_leaf_redaction_exemptions_are_positional():
+    """No schema allows most of these shapes today, so the helper is driven
+    directly: an exempt name protects only its top-level or MemoryRef slot."""
+    leak = f"contact {_EMAIL}"
+    nested = {
+        **{key: leak for key in ingest_mod._ATTENDED_KEEP_KEYS},
+        **{key: leak for key in ingest_mod._ATTENDED_KEEP_REF_KEYS},
+        "_tag": leak,
+        "context_refs": [{"key": leak, "tier": leak, "cells": [leak]}],
+    }
+    out = ingest_mod._redact_string_leaves({
+        "id": leak,
+        "_task_id": leak,
+        "context_refs": [{"key": leak, "tier": leak, "cells": [leak],
+                          "summary": leak, "id": leak, "_tag": leak,
+                          "extra": {"key": leak}}],
+        "payload": [nested, {"owner": nested, "type": [leak], "id": [nested]}],
+    })
+
+    assert out["id"] == leak and out["_task_id"] == leak
+    ref = out["context_refs"][0]
+    assert (ref.pop("key"), ref.pop("tier"), ref.pop("cells")) == (
+        leak, leak, [leak])
+    assert _EMAIL not in json.dumps(ref)
+    assert _EMAIL not in json.dumps(out["payload"])
 
 
 @pytest.mark.parametrize("etype", _TYPES)
