@@ -20,10 +20,11 @@ empty, or any other value all mean on). With the flag disabled nothing seeds a
 planning task and no plan is authored — the engine behaves exactly as it did
 before this feature; that legacy path still exists for environments that
 cannot yet support an attended planning cursor (see "hostless production
-paths" in `ARCHITECTURE.md` §2a — anything that drives a fresh workflow
-through the graph with no attended host must pass
+paths" in `ARCHITECTURE.md` §2a). `--no-checkpoint` and `hydra replay` pass
 `force_trivial_plan_rigor=True` at `build_supervisor(...)` instead of
-disabling the flag wholesale). The flag gates *writers* of `plan_status`,
+disabling the flag wholesale. `hydra run --live` does not: a detached,
+non-trivial run with no approved plan parks on a `plan_required` HITL
+(Hydra#102). The flag gates *writers* of `plan_status`,
 never readers; that asymmetry is deliberate and is what stops turning the flag
 off mid-flight from releasing a barrier over unplanned work. See the
 `_PLAN_BARRIER_STATES` comment in `hydra_core/state.py`.

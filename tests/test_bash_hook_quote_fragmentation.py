@@ -1890,7 +1890,7 @@ class TestCommandWordPrefixChain:
     single previous word (start of string, after a `;`/`&`/`|`/newline
     separator, or the bare words `sudo`/`env`/`nice`). That missed a whole
     class of wrapper prefixes that still put `install` in command-word
-    position: `command` (POSIX builtin), a leading `\` (alias suppression),
+    position: `command` (POSIX builtin), a leading `\\` (alias suppression),
     a `VAR=value` assignment between a wrapper and the command, and a
     wrapper's own OPTION-WITH-VALUE (`sudo -u root`, `nice -n 5`), plus the
     `exec`/`time` wrappers. All seven measured exit 0 (falsely allowed) on
@@ -1902,7 +1902,7 @@ class TestCommandWordPrefixChain:
         [
             # the seven new forms this revision closes
             f"command install a {BLOCKED_REL}",
-            f"\install a {BLOCKED_REL}",
+            f"\\install a {BLOCKED_REL}",
             f"env FOO=1 install a {BLOCKED_REL}",
             f"sudo -u root install a {BLOCKED_REL}",
             f"nice -n 5 install a {BLOCKED_REL}",

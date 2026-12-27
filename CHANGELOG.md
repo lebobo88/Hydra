@@ -8,6 +8,10 @@ public-API boundary.
 
 ## [Unreleased]
 
+### Changed - detached runs require an approved plan
+
+- Hydra#102: `hydra run --live` (`hydra.workflow.launch`) no longer forces plan rigor to `trivial`. A detached, non-trivial run without an approved or bypassed plan now parks with a `plan_required` HITL (`gate_node` `planner`, options `abort`) and dispatches nothing. **Every `--repos` fleet run (2 or more repos) triages `major` (`hydra_core/plan_triage.py`), so fleet runs now need an attended plan first.** `--no-checkpoint` and `hydra replay` still force trivial, and `HYDRA_PLAN_PHASE=0` still turns the plan phase off. To unpark: abort with `/hydra:resume <wf> --reject`, plan the goal attended (`/hydra:run`) up to `plan_gate` and do not approve it there, then approve and execute it detached with `hydra resume <planned_wf> --action approve --live` (`HYDRA_ALLOW_DETACHED=1`).
+
 ### Changed - Claude pricing and default models
 
 - Hydra#240: the Claude rows in `hydra_core/pricing.py` now carry Anthropic's published rates (vendor pricing page, checked 2026-12-22), and `claude-opus-5-6`, `claude-opus-5-5`, `claude-sonnet-5-6` and `claude-sonnet-5-5` are added. Estimated costs change: for example `claude-opus-5` drops from $15/$75 to $5/$25 per Mtok and `claude-fable-5-1` rises from $3/$15 to $10/$50. `get_rate` prices an id ending in `[1m]` as its base id when there is no exact match. The default headless generation model is now `claude-opus-5-6` and the same-vendor judge model is `claude-sonnet-5-6`; `HYDRA_CLAUDE_MODEL` and an explicit `model` argument still win.
