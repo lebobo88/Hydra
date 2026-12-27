@@ -694,14 +694,18 @@ def build_supervisor(
     result to "trivial" regardless of triage/override, so no planning task is
     ever seeded. The planning squad is claude-native (see
     squads/planning/squad.yaml) and therefore attended-only -- it
-    unconditionally defers to a host cursor that does not exist on the
-    detached (`hydra run --live`, i.e. `hydra.workflow.launch`) path, so a
-    detached run that seeded one would park forever. `cli.py`'s `hydra run`
-    passes this for BOTH `--live` (detached) and `--no-checkpoint` (the
-    pure-python runner, which also has no interrupt/host-bridge semantics) --
-    it is deliberately an explicit caller signal, not implied by
+    unconditionally defers to a host cursor that does not exist on a hostless
+    path, so a run that seeded one would park forever. `cli.py`'s `hydra run`
+    passes this only for `--no-checkpoint` (the pure-python runner, which has
+    no interrupt/host-bridge semantics), and `hydra replay` passes it always
+    -- it is deliberately an explicit caller signal, not implied by
     `force_pure_python` alone, since other pure-python callers (tests
     included) use that runner without implying "no host is available".
+
+    Detached runs (`hydra run --live`, i.e. `hydra.workflow.launch`) no longer
+    force trivial (Hydra#102). With `execution_mode="detached"`, the plan phase
+    on, a non-trivial rigor and no approved (or bypassed) plan, `node_planner`
+    surfaces a `plan_required` HITL and nothing is dispatched.
 
     `plan_only` adds ``"dispatch"`` to the graph's ``interrupt_before`` set so a
     run halts after ``planner`` (before any squad executes). It is the engine
@@ -1720,6 +1724,62 @@ def build_supervisor(
             # exercising node_planner via the pure-python fallback).
             plan_rigor = "trivial"
             plan_rigor_source = "forced_trivial_no_host"
+
+        # Hydra#102: a detached run has no host to answer a planning task, and
+        # must not execute non-trivial work unplanned. Surface before seeding.
+        if (_plan_phase_on and not _attended and plan_rigor != "trivial"
+                and str(getattr(state, "plan_status", "none"))
+                not in ("approved", "bypassed")):
+            _next_action = (
+                f"Abort this run (/hydra:resume {state.workflow_id} --reject), "
+                "plan the goal attended (/hydra:run), approve it at plan_gate "
+                "(/hydra:approve), then execute detached with "
+                "`hydra resume <planned_wf> --live` (HYDRA_ALLOW_DETACHED=1)."
+            )
+            _reason_text = (
+                _rigor_reason if plan_rigor_source == "triage"
+                else f"operator --rigor override; triage: {_rigor_reason}"
+            )
+            _plan_req = HITLRequest(
+                workflow_id=state.workflow_id,
+                origin_squad="hydra",
+                target_squad="human",
+                reason="plan_required",
+                summary=(
+                    f"Detached run needs an approved plan. Goal: {state.root_goal!r}. "
+                    f"Rigor: {plan_rigor} ({_reason_text}). {_next_action}"
+                ),
+                options=["abort"],
+                default_option="abort",
+            ).model_dump(mode="json")
+            _plan_req.update({
+                "gate_node": "planner",
+                "plan_rigor": plan_rigor,
+                "plan_rigor_source": plan_rigor_source,
+                "next_action": _next_action,
+            })
+            eights.hitl_request(_plan_req, gate_node="planner")
+            emit_trace(
+                judge_trace_root,
+                state.workflow_id,
+                "supervisor.plan_required",
+                {"goal": state.root_goal, "rigor": plan_rigor,
+                 "reason": _reason_text, "execution_mode": execution_mode},
+            )
+            # Explicit writes (LastValue channels retain omitted keys). No
+            # "tasks"/"envelopes": nothing is seeded on a parked run.
+            _parked: dict = {
+                "phase": "surfaced",
+                "pending_hitl": _plan_req,
+                "plan_rigor": plan_rigor,
+                "plan_rigor_source": plan_rigor_source,
+                "plan_status": "none",
+                "plan_placeholder_task_ids": [],
+                "last_event": "detached run surfaced: plan_required",
+            }
+            if _new_hitl_history:
+                _parked["hitl_history"] = _new_hitl_history
+            return _parked
 
         # -----------------------------------------------------------------------
         # P5a: HYDRA_PLAN_PHASE seeding. Default OFF (see _plan_phase_enabled).
@@ -5001,6 +5061,11 @@ def build_supervisor(
         return "halt" if state.phase == "surfaced" else "planner"
 
     def after_planner(state: HydraState) -> str:
+        # Hydra#102: node_dispatch does not stop on phase=="surfaced", and
+        # fleet/campaign tasks are already in state -- route past it.
+        pending = state.pending_hitl
+        if isinstance(pending, dict) and pending.get("reason") == "plan_required":
+            return "halt"
         return "approval" if state.requires_human_approval else "dispatch"
 
     def after_dispatch(state: HydraState) -> str:
@@ -5097,6 +5162,7 @@ def build_supervisor(
     graph.add_conditional_edges("planner", after_planner, {
         "approval": "approval",
         "dispatch": "dispatch",
+        "halt": "postcheck",
     })
     graph.add_edge("approval", "dispatch")
     # F9: conditional edge from dispatch — resumable gates route to

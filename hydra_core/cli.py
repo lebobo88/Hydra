@@ -1025,12 +1025,11 @@ def _cmd_run(args) -> int:
         execution_mode="detached" if args.live else "attended",
         critique_client=critique_client,
         force_pure_python=getattr(args, "no_checkpoint", False),
-        # P5a: `--live` is the detached path (hydra.workflow.launch detaches
-        # exactly this); `--no-checkpoint` is the pure-python runner. Neither
-        # has an attended host cursor for the claude-native planning squad to
-        # defer to, so both must force plan_rigor to "trivial" or a plan-phase
-        # run would seed a planning task and park forever.
-        force_trivial_plan_rigor=bool(args.live) or bool(getattr(args, "no_checkpoint", False)),
+        # P5a: `--no-checkpoint` is the pure-python runner, which has no host
+        # cursor for the claude-native planning squad to defer to, so it forces
+        # plan_rigor to "trivial". `--live` (detached) does not force it
+        # (Hydra#102): node_planner surfaces `plan_required` instead.
+        force_trivial_plan_rigor=bool(getattr(args, "no_checkpoint", False)),
     )
     emit(project, workflow_id, "workflow_start",
          {"goal": _goal, "budget_usd": initial.budget.budget_usd, "risk": _risk})
@@ -8536,7 +8535,7 @@ def _cmd_replay(args) -> int:
         # Without this flag, a non-trivial-rigor replay seeds a real
         # owner_squad="planning" task, defers it to a host that will never
         # come, and the graph parks at phase="planning" forever. Mirrors
-        # `_cmd_run`'s `--live`/`--no-checkpoint` precedent (line ~724) --
+        # `_cmd_run`'s `--no-checkpoint` precedent (its build_supervisor call) --
         # ANY new hostless entry point that calls `sup.invoke()` on a fresh
         # thread_id must set this the same way.
         force_trivial_plan_rigor=True,
