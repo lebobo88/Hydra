@@ -1021,10 +1021,10 @@ def test_detached_gate_launch_allowed_with_env(
     assert out.get("ok") is True, f"expected ok=True, got: {out}"
 
 
-def test_detached_gate_launch_fleet_bypasses_gate(
+def test_detached_gate_launch_structured_fleet_allowed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """_launch_run bypasses the detached gate for fleet goals even when
+    """_launch_run admits a structured fleet (>=2 ids in ``repos``) even when
     HYDRA_ALLOW_DETACHED is not set (fleet is detached by design)."""
     from mcp_servers.hydra_control import server as _srv
 
@@ -1041,23 +1041,22 @@ def test_detached_gate_launch_fleet_bypasses_gate(
 
     monkeypatch.setattr(subprocess, "Popen", _RecordPopen)
 
-    fleet_goal = "fix bug --repos agentsmith,theeights"
-    out = _srv._launch_run(fleet_goal, squad=None, budget=None, workflow_id="wf-gate-4")
+    out = _srv._launch_run("fix bug", squad=None, budget=None, workflow_id="wf-gate-4",
+                           repos="agentsmith,theeights")
     assert popen_calls, (
-        "Popen must be called for a fleet goal even without HYDRA_ALLOW_DETACHED"
+        "Popen must be called for a fleet even without HYDRA_ALLOW_DETACHED"
     )
-    assert out.get("ok") is True, f"expected ok=True for fleet goal, got: {out}"
+    assert out.get("ok") is True, f"expected ok=True for fleet, got: {out}"
 
 
 @pytest.mark.parametrize("flag", ["--repos", "--fleet"])
 def test_detached_gate_single_id_remains_gated(
     flag: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A single-id token (no comma) must NOT bypass the detached gate.
+    """A single repo id must NOT bypass the detached gate.
 
-    ``--repos agentsmith`` and ``--fleet agentsmith`` each carry only one repo
-    id; they do not constitute a fleet run, so _is_fleet_goal must return False
-    and _launch_run must return the detached_disabled refusal.
+    One id, passed structurally in ``repos`` (and also mentioned in the goal),
+    is not a fleet, so _launch_run must return the detached_disabled refusal.
     """
     from mcp_servers.hydra_control import server as _srv
 
@@ -1073,12 +1072,10 @@ def test_detached_gate_single_id_remains_gated(
     monkeypatch.setattr(subprocess, "Popen", _ShouldNotBeCalled)
 
     single_id_goal = f"fix a bug {flag} agentsmith"
-    assert not _srv._is_fleet_goal(single_id_goal), (
-        f"_is_fleet_goal must be False for single-id goal: {single_id_goal!r}"
-    )
 
     out = _srv._launch_run(
-        single_id_goal, squad=None, budget=None, workflow_id="wf-single-id"
+        single_id_goal, squad=None, budget=None, workflow_id="wf-single-id",
+        repos="agentsmith",
     )
     assert out["ok"] is False, (
         f"single-id {flag} goal must be gated → ok=False, got: {out}"
@@ -1095,9 +1092,9 @@ def test_detached_gate_single_id_remains_gated(
 def test_detached_gate_ingest_always_allowed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """_launch_ingest is ungated: it always proceeds to Popen regardless of
-    HYDRA_ALLOW_DETACHED because it is the attended skill-squad continuation
-    transport (not a user-initiated detached launch)."""
+    """_launch_ingest has no env gate: it proceeds to Popen regardless of
+    HYDRA_ALLOW_DETACHED and marks the child as a skill continuation, which the
+    engine then verifies (not a user-initiated detached launch)."""
     from mcp_servers.hydra_control import server as _srv
 
     monkeypatch.delenv("HYDRA_ALLOW_DETACHED", raising=False)
@@ -1121,6 +1118,9 @@ def test_detached_gate_ingest_always_allowed(
         "Popen must be called for ingest regardless of HYDRA_ALLOW_DETACHED"
     )
     assert out.get("ok") is True, f"expected ok=True for ingest, got: {out}"
+    argv = popen_calls[0]
+    assert "--transport" in argv, f"ingest argv must name its transport: {argv}"
+    assert argv[argv.index("--transport") + 1] == "skill-continuation", argv
 
 
 def test_launch_ingest_refuses_non_finite_envelope_instead_of_writing_bare_nan(
@@ -1171,33 +1171,34 @@ def test_launch_ingest_pre_fix_bare_json_dumps_would_write_literal_nan() -> None
 
 
 # ===========================================================================
-# _FLEET_GOAL_RE unit cases (G4 routing-audit tightening)
+# Structured fleet ids (successor to the G4 goal-text token cases)
 # ===========================================================================
 
-@pytest.mark.parametrize("goal,expected", [
-    # ---- should match (genuine multi-id fleet) ----
-    ("--repos a,b", True),
-    ("fix bug --repos agentsmith,theeights", True),
-    ("fix bug --fleet agentsmith,theeights,xenia", True),
-    ("--repos a,b extra", True),        # trailing content after whitespace is fine
-    # ---- should NOT match ----
-    ("--repos a", False),               # single id, no comma
-    ("--fleet a", False),               # single id via --fleet
-    ("--repos a,b,", False),            # trailing comma — not a valid id list
-    ("refactor the --repos parser", False),  # prose: only one id, no comma
+@pytest.mark.parametrize("repos,expected_ids,reason", [
+    # ---- genuine multi-id fleet ----
+    ("agentsmith,theeights", ("agentsmith", "theeights"), "fleet"),
+    ("agentsmith,theeights,xenia", ("agentsmith", "theeights", "xenia"), "fleet"),
+    # ---- refused ----
+    ("agentsmith", (), "no_authorization"),                  # single id
+    ("agentsmith,theeights,", (), "invalid_repos"),          # trailing comma
+    ("refactor the --repos parser", (), "invalid_repos"),    # prose
+    ("agentsmith,theeights extra", (), "invalid_repos"),     # trailing words
+    ("agentsmith,notarepo", (), "invalid_repos"),            # unknown id
 ])
-def test_fleet_goal_re_token_boundaries(goal: str, expected: bool) -> None:
-    """_FLEET_GOAL_RE must respect token boundaries.
+def test_structured_fleet_repo_ids(
+    repos: str, expected_ids: tuple[str, ...], reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a clean list of 2+ allow-listed ids opens the launch surface."""
+    from hydra_core.detached_policy import decide_detached, resolve_fleet_repo_ids
 
-    Matches require 2+ comma-separated ids, the flag must follow start-of-string
-    or whitespace, and the id list must end at whitespace or end-of-string (so a
-    trailing comma does not sneak through).
-    """
-    from mcp_servers.hydra_control.server import _is_fleet_goal
-    result = _is_fleet_goal(goal)
-    assert result is expected, (
-        f"_is_fleet_goal({goal!r}): expected {expected}, got {result}"
-    )
+    monkeypatch.delenv("HYDRA_ALLOW_DETACHED", raising=False)
+    decision = decide_detached(surface="launch", repo_ids=repos)
+    assert decision.reason == reason, decision
+    assert decision.allowed is (reason == "fleet"), decision
+    assert decision.repo_ids == expected_ids, decision
+    if reason == "fleet":
+        assert resolve_fleet_repo_ids(repos) == expected_ids
 
 
 # ===========================================================================
