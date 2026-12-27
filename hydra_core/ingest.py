@@ -386,7 +386,7 @@ class IngestItemResult:
     envelope_id: str
     envelope_type: str | None
     target: str | None
-    status: str          # done | failed | surfaced | running | skipped_duplicate | deferred_to_host | unknown_target | drafted | plan_phase_disabled
+    status: str          # done | failed | surfaced | running | skipped_duplicate | deferred_to_host | unknown_target | drafted | plan_phase_disabled | queued_attended
     run_id: str | None = None
     detail: str = ""
     # E2-34: structured pydantic errors for a `failed` validation item, so the
@@ -457,6 +457,7 @@ def dispatch_ingested_envelopes(
     dispatcher: Any,
     already_ingested: Iterable[str] = (),
     emit_fn: Callable[[str, dict], None] | None = None,
+    attended: bool = False,
 ) -> IngestOutcome:
     """Deterministically dispatch host-completed skill envelopes.
 
@@ -479,6 +480,14 @@ def dispatch_ingested_envelopes(
         ``write_repo_artifact`` and returned with ``status="drafted"`` plus
         ``IngestOutcome.plan_patch`` — the caller re-enters the graph so
         ``node_plan_judge``/``node_plan_gate`` consume it, never a squad.
+
+    ``attended`` (Hydra#87): set by the attended submit path. An envelope bound
+    for the mcp ``engineering`` pack is then NOT dispatched here: after the same
+    redaction/validation it becomes a ``TaskState`` with
+    ``status="queued_attended"`` for the attended step loop to drive, its
+    redacted dict goes to ``new_envelopes``, the item reports
+    ``queued_attended``, and nothing is charged because nothing ran. The default
+    (``False``) dispatches through ``execute_squad``.
 
     Dedup: an envelope whose id is already a ``TaskState.envelope_id`` or in
     ``already_ingested`` (the ledger) is skipped (``skipped_duplicate``). Within
@@ -909,6 +918,47 @@ def dispatch_ingested_envelopes(
             pp_team=getattr(env, "pp_team", None),
             pp_profile=getattr(env, "pp_profile", None),
         )
+
+        if attended and target == "engineering":
+            # Hydra#87: queue for the attended step loop instead of driving the
+            # pp stage loop headlessly. `task.description` is what the engineer
+            # reads, so it is rebuilt from the REDACTED envelope; an envelope
+            # with no text field (ARCH_RFC) contributes its content fields.
+            task.status = "queued_attended"
+            task.envelope_type = etype
+            task.description = redact_for_squad_boundary(
+                getattr(safe_env, "instructions", None)
+                or getattr(safe_env, "summary", None)
+                or getattr(safe_env, "objective", None)
+                or safe_env.model_dump_json(
+                    exclude={"id", "workflow_id", "created_at", "related_prd"})
+            )
+            task.acceptance_criteria = [
+                redact_for_squad_boundary(c)
+                for c in getattr(safe_env, "acceptance_criteria", None) or []
+            ] or None
+            # The step loop reads these off the task (the landing-base pin
+            # guards begin_stage), so dropping them here would lose them.
+            task.target_repo_subpath = getattr(safe_env, "target_repo_subpath", None)
+            task.expects_no_changes = bool(getattr(safe_env, "expects_no_changes", False))
+            task.target_branch = getattr(safe_env, "target_branch", None) or None
+            task.base_sha = getattr(safe_env, "base_sha", None) or None
+            outcome.new_tasks.append(task)
+            d = safe_env.model_dump(mode="json")
+            d["_forwarded"] = True
+            d["_ingested"] = True
+            d["_task_id"] = str(task.task_id)
+            outcome.new_envelopes.append(d)
+            outcome.items.append(IngestItemResult(
+                envelope_id=eid, envelope_type=etype, target=target,
+                status="queued_attended",
+                detail="queued for the attended step loop; nothing has run yet",
+            ))
+            _emit("ingest.queued_attended", {
+                "envelope_id": eid, "type": etype, "target": target,
+                "task_id": str(task.task_id),
+            })
+            continue
 
         try:
             result = execute_squad(state, target_pack, safe_env, dispatcher)
