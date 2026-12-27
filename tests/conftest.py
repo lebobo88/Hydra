@@ -206,8 +206,9 @@ def _hermetic_hydra_env(request, monkeypatch, tmp_path):
     # Tests that need legacy (flag-off) behaviour opt out explicitly via
     # ``monkeypatch.setenv("HYDRA_PLAN_PHASE", "0")``; tests that need no
     # attended host at all pass ``force_trivial_plan_rigor=True`` to
-    # ``build_supervisor`` instead (the same signal every hostless production
-    # caller must set -- see cli.py's `_cmd_run`/`_cmd_replay`).
+    # ``build_supervisor`` instead (the signal cli.py sets for
+    # `--no-checkpoint` and `_cmd_replay`; detached `--live` does not set it
+    # and parks on `plan_required`, Hydra#102).
     monkeypatch.delenv("HYDRA_PLAN_PHASE", raising=False)
     # WS1 follow-up: redirect `plan_artifact.plan_artifact_repo_root`'s
     # "no resolved target repo" default root at this test's own `tmp_path`.

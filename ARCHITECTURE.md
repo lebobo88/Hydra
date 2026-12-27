@@ -146,7 +146,7 @@ to resolve a deferred `owner_squad="planning"` task must pass
 `force_trivial_plan_rigor=True` to `build_supervisor(...)` — this forces
 `plan_rigor="trivial"` regardless of triage, so no planning task is ever
 seeded and the legacy in-graph behaviour is preserved. `cli.py`'s `_cmd_run`
-sets it for the detached `--live` path and for `--no-checkpoint`; `_cmd_replay`
+sets it only for `--no-checkpoint`; `_cmd_replay`
 sets it unconditionally (it is *always* a detached-subprocess replay per its
 own docstring, live or not — see the fix and its mutation proof in
 `tests/test_replay_hostless_plan_phase.py`). This is an explicit **opt-in**,
@@ -157,6 +157,35 @@ callers declare that they *have* a host (opt-in to the dangerous case)
 instead of declaring that they don't, but restructuring that is out of scope
 for this flip; treat every new caller of `build_supervisor` that drives a
 fresh thread id as a checklist item against this section.
+
+**Detached runs park on `plan_required` (Hydra#102).** `hydra run --live`
+(`hydra.workflow.launch`) no longer forces trivial rigor. When the run is
+detached, the plan phase is on, `plan_rigor` is not `trivial` and `plan_status`
+is neither `approved` nor `bypassed`, `node_planner` surfaces a `plan_required`
+HITL (`gate_node="planner"`, `options=["abort"]`, `phase="surfaced"`) before
+seeding anything. The `after_planner` edge then routes `halt` → `postcheck`,
+past `dispatch`, so pre-seeded fleet or campaign tasks do not run either.
+
+To unpark, follow the gate's `next_action`:
+
+1. Abort the parked run: `/hydra:resume <wf> --reject`.
+2. Plan the goal attended: `/hydra:run`.
+3. Approve the plan at `plan_gate`: `/hydra:approve`.
+4. Execute detached: `hydra resume <planned_wf> --live` with
+   `HYDRA_ALLOW_DETACHED=1`.
+
+Steps 3 and 4 do not work literally as `next_action` words them (read from
+`hydra_core/cli.py`): `hydra resume` requires `--action`, and an attended
+(`--gate-only`) approval at `plan_gate` leaves the checkpoint with no next node,
+so a later `--live` resume reports `no_pending_gate` and runs nothing. To execute
+detached, leave the `plan_gate` approval pending and give it as
+`HYDRA_ALLOW_DETACHED=1 hydra resume <planned_wf> --action approve --live`
+instead of step 3.
+
+A `trivial` rigor override (`plan_rigor_override="trivial"`, the `--rigor
+trivial` flag) bypasses this gate, and a downgrade from the triaged value is
+recorded in `hitl_history` as `plan_rigor_override_downgrade`. The CLI flag
+exists on `hydra plan` only, not on `hydra run`.
 
 `hydra run`'s default path (no `--live`, no `--no-checkpoint`) is deliberately
 **not** on this checklist and does **not** set `force_trivial_plan_rigor` — it
