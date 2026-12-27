@@ -5169,7 +5169,10 @@ def _all_tasks_deferred_to_host(state: HydraState, packs: dict) -> bool:
     does not answer.
     """
     tasks = list(getattr(state, "tasks", []) or [])
-    if not tasks or not all(t.status == "deferred_to_host" for t in tasks):
+    # Hydra#87: "queued_attended" is parked for the attended host too.
+    if not tasks or not all(
+        t.status in ("deferred_to_host", "queued_attended") for t in tasks
+    ):
         return False
     return any(
         getattr(packs.get(t.owner_squad), "entrypoint", None) == "mcp"
@@ -5200,7 +5203,8 @@ def _plan_authoring_parked(state: HydraState) -> bool:
     if not tasks:
         return False
     return all(
-        t.owner_squad == "planning" or t.status in ("pending", "blocked")
+        t.owner_squad == "planning"
+        or t.status in ("pending", "blocked", "queued_attended")
         for t in tasks
     )
 
