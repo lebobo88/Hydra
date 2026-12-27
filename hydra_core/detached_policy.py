@@ -21,6 +21,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
+from urllib.parse import quote
 
 from .repo_registry import parse_repos_arg
 from .squad_loader import discover_squads
@@ -130,6 +131,18 @@ def checkpoint_db_path() -> Path:
                 or Path.home() / ".hydra" / "checkpoints.db")
 
 
+def _readonly_uri(db_path: Path) -> str:
+    """``file:`` URI opening *db_path* read-only.
+
+    The path is percent-encoded so that ``?``, ``#`` and ``%`` stay part of the
+    file name and cannot cut off or rewrite ``mode=ro``.
+    """
+    encoded = quote(db_path.resolve().as_posix(), safe="/:")
+    if encoded.startswith("//"):  # UNC: keep the server out of the authority
+        encoded = "//" + encoded
+    return f"file:{encoded}?mode=ro"
+
+
 def read_checkpoint_values_readonly(
     db_path: Path, thread_id: str,
 ) -> dict[str, Any] | None:
@@ -147,7 +160,7 @@ def read_checkpoint_values_readonly(
     serde = make_checkpoint_serde()
     if serde is None:  # langgraph absent: nothing can have been checkpointed
         return None
-    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(_readonly_uri(db_path), uri=True)
     try:
         try:
             # checkpoint_ns '' is the root graph (not a subgraph namespace).
@@ -184,9 +197,15 @@ def verify_skill_continuation(
     Read-only. Returns ``(True, "verified")`` or
     ``(False, "<reason code>: <detail>")``.
     """
-    # a. Payload location.
+    # a. Payload location. workflow_id must be a single path component.
+    if workflow_id in ("", ".", "..") or "/" in workflow_id or "\\" in workflow_id:
+        return False, f"payload_location: invalid workflow_id {workflow_id!r}"
     payload = envelopes_path.resolve()
-    workflow_dir = (project / ".hydra" / workflow_id).resolve()
+    hydra_dir = (project / ".hydra").resolve()
+    workflow_dir = (hydra_dir / workflow_id).resolve()
+    if hydra_dir not in workflow_dir.parents:
+        return False, (f"payload_location: workflow directory {workflow_dir} "
+                       f"is not inside {hydra_dir}")
     if not (payload.is_relative_to(workflow_dir)
             and fnmatch.fnmatchcase(payload.name, _PAYLOAD_GLOB)):
         return False, (f"payload_location: expected {_PAYLOAD_GLOB} inside "
@@ -194,6 +213,9 @@ def verify_skill_continuation(
     # b. Workflow binding.
     if not envelopes:
         return False, "workflow_mismatch: no envelopes"
+    for index, env in enumerate(envelopes):
+        if not isinstance(env, dict):
+            return False, f"malformed_envelope: envelope {index} is not an object"
     for env in envelopes:
         carried = env.get("workflow_id")
         if carried is not None and str(carried) != workflow_id:

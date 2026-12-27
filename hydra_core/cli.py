@@ -31,8 +31,11 @@ import sys
 import threading
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from .detached_policy import DetachedDecision
 
 # Validation regex for workflow ids supplied via --workflow-id.
 # BYTE-IDENTICAL to _WORKFLOW_ID_RE in mcp_servers/hydra_control/server.py.
@@ -895,7 +898,7 @@ def _cmd_repo(args) -> int:
     return 1
 
 
-def _refuse_detached(decision, workflow_id: str | None = None) -> int:
+def _refuse_detached(decision: DetachedDecision, workflow_id: str | None = None) -> int:
     """Print a detached-policy refusal to stderr and return the exit code."""
     refusal = decision.to_refusal()
     if workflow_id:

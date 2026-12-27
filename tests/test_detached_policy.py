@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import itertools
+import os
 import shutil
 from pathlib import Path
 from uuid import uuid4
@@ -239,3 +240,57 @@ def test_verify_refusals(tmp_path, case, code):
     ok, why = verify_skill_continuation(project, wf, path, envelopes)
     assert not ok
     assert why.startswith(code + ":"), why
+
+
+@pytest.mark.parametrize("name", [
+    "a#b", "100%41done", "q?mode=rwc",
+])
+def test_reader_treats_reserved_characters_as_path(tmp_path, name):
+    folder = tmp_path / "reserved"
+    folder.mkdir()
+    db = folder / f"{name}.db"
+    if "?" in name and os.name == "nt":
+        # "?" cannot occur in a Windows file name: only the missing case exists.
+        assert read_checkpoint_values_readonly(db, "wf") is None
+        assert list(folder.iterdir()) == []
+        return
+    assert read_checkpoint_values_readonly(db, "wf") is None
+    assert list(folder.iterdir()) == []
+    seed = tmp_path / "seed.db"
+    _seed(seed, "wf", tasks=[_task("garland")])
+    seed.replace(db)
+    values = read_checkpoint_values_readonly(db, "wf")
+    assert [t.owner_squad for t in values["tasks"]] == ["garland"]
+    # Only the database and its own WAL sidecars.
+    names = {p.name for p in folder.iterdir()}
+    assert db.name in names
+    assert names <= {db.name, f"{db.name}-wal", f"{db.name}-shm"}
+
+
+def test_readonly_uri_escapes_reserved_characters(tmp_path):
+    uri = dp._readonly_uri(tmp_path / "a#b?c%41.db")
+    assert uri.endswith("/a%23b%3Fc%2541.db?mode=ro")
+    assert (uri.count("?"), uri.count("#")) == (1, 0)
+
+
+@pytest.mark.parametrize("wf", ["", ".", "..", "a/b", "a\\b"])
+def test_verify_rejects_unsafe_workflow_id(tmp_path, wf):
+    project = _project(tmp_path)
+    # Place the payload where the unchecked join would have accepted it.
+    folder = project / ".hydra" / wf
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "ingest_envelopes_00.json"
+    path.write_text("[]", encoding="utf-8")
+    ok, why = verify_skill_continuation(
+        project, wf, path, [{"origin_squad": "garland"}])
+    assert not ok
+    assert why.startswith("payload_location: invalid workflow_id"), why
+
+
+@pytest.mark.parametrize("bad", ["text", 7, None, ["x"]])
+def test_verify_rejects_non_object_envelope(tmp_path, bad):
+    project, wf = _project(tmp_path), str(uuid4())
+    ok, why = verify_skill_continuation(
+        project, wf, _payload(project, wf), [{"origin_squad": "garland"}, bad])
+    assert not ok
+    assert why == "malformed_envelope: envelope 1 is not an object"
