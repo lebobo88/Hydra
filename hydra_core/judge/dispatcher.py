@@ -12,12 +12,15 @@ Phase 2 will inject `MCPCritiqueClient` that calls the actual tools.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Protocol, Sequence
 from uuid import UUID, uuid4
 
 from .registry import get_rubric
 from .schemas import JudgeOutcome, JudgeVendor, JudgeVerdict
+from .. import telemetry
 from ..strict_json import find_non_finite_field
 
 
@@ -77,6 +80,19 @@ def classify_judge_error(text: str) -> tuple[JudgeErrorReason, bool]:
             or "non-dict" in t or "parsed block" in t):
         return "bad_response", False
     return "unknown", False
+
+
+def _bad_response_retries() -> int:
+    """Extra critique attempts allowed after a ``bad_response`` failure.
+
+    Read from ``HYDRA_JUDGE_BAD_RESPONSE_RETRIES`` on every call. Unset, empty,
+    non-integer or negative gives 1; 0 disables the retry.
+    """
+    try:
+        n = int(os.environ.get("HYDRA_JUDGE_BAD_RESPONSE_RETRIES", ""))
+    except ValueError:
+        return 1
+    return n if n >= 0 else 1
 
 
 # Per PP's `harness-server.ts:115-132` pragmatic-pass guard.
@@ -192,11 +208,15 @@ def dispatch_judge(
     parent_verdict_id: UUID | None = None,
     retry_index: int = 0,
     client: CritiqueClient | None = None,
+    trace_root: Path | None = None,
 ) -> JudgeVerdict:
     """Apply one rubric to one envelope. Returns a JudgeVerdict envelope.
 
     The client is injected so tests can use NoOpCritiqueClient while production
     uses MCPCritiqueClient. Default is NoOpCritiqueClient (skeleton).
+
+    A ``bad_response`` failure is retried (see ``_bad_response_retries``), with
+    each retry traced under ``trace_root`` (default: the current directory).
     """
     rubric = get_rubric(rubric_id)
     try:
@@ -219,19 +239,37 @@ def dispatch_judge(
         ) from e
     use_client = client or NoOpCritiqueClient()
 
-    try:
-        raw = use_client.critique(
-            vendor=judge_vendor,
-            artifact_text=artifact_text,
-            rubric_md=rubric.body_md,
-        )
-    except Exception as e:
-        reason, retryable = classify_judge_error(str(e))
-        raise JudgeDispatchError(
-            f"critique call failed (vendor={judge_vendor}, rubric={rubric_id}): {e}",
-            vendor=judge_vendor, rubric_id=rubric_id,
-            reason=reason, retryable=retryable,
-        ) from e
+    max_retries = _bad_response_retries()
+    attempt = 0
+    while True:
+        try:
+            raw = use_client.critique(
+                vendor=judge_vendor,
+                artifact_text=artifact_text,
+                rubric_md=rubric.body_md,
+            )
+            break
+        except Exception as e:
+            reason, retryable = classify_judge_error(str(e))
+            if reason != "bad_response" or attempt >= max_retries:
+                raise JudgeDispatchError(
+                    f"critique call failed (vendor={judge_vendor}, rubric={rubric_id}): {e}",
+                    vendor=judge_vendor, rubric_id=rubric_id,
+                    reason=reason, retryable=retryable,
+                ) from e
+        attempt += 1
+        try:
+            telemetry.emit(
+                trace_root or Path.cwd(), workflow_id, "judge.bad_response_retry",
+                {
+                    "workflow_id": str(workflow_id),
+                    "vendor": judge_vendor,
+                    "rubric_id": rubric_id,
+                    "attempt": attempt,
+                },
+            )
+        except Exception:  # noqa: BLE001 -- telemetry must not change the verdict
+            pass
 
     outcome, critique, scores = _apply_pragmatic_pass_guard(raw)
 
