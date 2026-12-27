@@ -1708,10 +1708,10 @@ def build_supervisor(
         _plan_phase_on = _plan_phase_enabled()
         if _plan_phase_on and force_trivial_plan_rigor and plan_rigor != "trivial":
             # See build_supervisor's docstring: `force_trivial_plan_rigor` is
-            # an explicit caller signal (cli.py sets it for `--no-checkpoint`
-            # AND for the detached `hydra run --live` path) that there is no
-            # attended host cursor for the claude-native planning squad to
-            # defer to -- seeding a planning task would park the run forever.
+            # an explicit caller signal (in cli.py only `--no-checkpoint` and
+            # `hydra replay` set it) that there is no attended host cursor for
+            # the claude-native planning squad to defer to -- seeding a
+            # planning task would park the run forever.
             # Deliberately NOT keyed off `force_pure_python` alone: plenty of
             # callers (tests included) use the pure-python runner without
             # implying "no host", and this must stay an explicit opt-in.
@@ -1732,9 +1732,10 @@ def build_supervisor(
                 not in ("approved", "bypassed")):
             _next_action = (
                 f"Abort this run (/hydra:resume {state.workflow_id} --reject), "
-                "plan the goal attended (/hydra:run), approve it at plan_gate "
-                "(/hydra:approve), then execute detached with "
-                "`hydra resume <planned_wf> --live` (HYDRA_ALLOW_DETACHED=1)."
+                "plan the goal attended (/hydra:run) up to plan_gate and do not "
+                "approve it there, then approve and execute it detached with "
+                "`hydra resume <planned_wf> --action approve --live` "
+                "(HYDRA_ALLOW_DETACHED=1)."
             )
             _reason_text = (
                 _rigor_reason if plan_rigor_source == "triage"

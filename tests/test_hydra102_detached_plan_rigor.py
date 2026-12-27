@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -163,6 +165,31 @@ def test_detached_run_live_nontrivial_without_plan_surfaces_plan_required_and_di
 
 def test_detached_resume_live_with_approved_plan_proceeds(project, executed):
     """Attended planning to an approved plan, then a detached resume."""
+    _wf, config = _plan_attended_to_plan_gate(project)
+
+    executed.clear()
+    detached = build_supervisor(project_root=project,
+                                dispatcher=_RecordingDispatcher(),
+                                execution_mode="detached")
+    try:
+        gated = HydraState.model_validate(detached.get_state(config).values)
+        resolved = {"gate_node": "plan_gate", "resolution": "approve",
+                    "option": None, "plan_revision": gated.plan_revision}
+        patch = materialise_plan_steps(gated, approved_resolution=True)
+        patch.update({"pending_hitl": None, "hitl_history": [resolved]})
+        detached.update_state(config, patch)
+        detached.invoke(None, config=config)
+        final = HydraState.model_validate(detached.get_state(config).values)
+    finally:
+        close_supervisor(detached)
+
+    assert final.plan_status == "approved"
+    assert executed == [("engineering", "planned step alpha")]
+    assert (final.pending_hitl or {}).get("reason") != "plan_required"
+
+
+def _plan_attended_to_plan_gate(project: Path):
+    """Plan GOAL attended and ingest a PLAN; return (workflow_id, config)."""
     from hydra_core.ingest import dispatch_ingested_envelopes
 
     state = _state()
@@ -191,26 +218,103 @@ def test_detached_resume_live_with_approved_plan_proceeds(project, executed):
         assert tuple(attended.get_state(config).next) == ("plan_gate",)
     finally:
         close_supervisor(attended)
+    return wf, config
 
-    executed.clear()
-    detached = build_supervisor(project_root=project,
-                                dispatcher=_RecordingDispatcher(),
-                                execution_mode="detached")
+
+def _checkpoint(project: Path, config: dict):
+    sup = build_supervisor(project_root=project, dispatcher=cli._NullDispatcher())
     try:
-        gated = HydraState.model_validate(detached.get_state(config).values)
-        resolved = {"gate_node": "plan_gate", "resolution": "approve",
-                    "option": None, "plan_revision": gated.plan_revision}
-        patch = materialise_plan_steps(gated, approved_resolution=True)
-        patch.update({"pending_hitl": None, "hitl_history": [resolved]})
-        detached.update_state(config, patch)
-        detached.invoke(None, config=config)
-        final = HydraState.model_validate(detached.get_state(config).values)
+        snap = sup.get_state(config)
+        return HydraState.model_validate(snap.values), tuple(snap.next or ())
     finally:
-        close_supervisor(detached)
+        close_supervisor(sup)
 
+
+def _cli_body(capsys, project: Path, argv: list) -> dict:
+    capsys.readouterr()
+    assert cli.main(["--project", str(project), *argv]) == 0
+    out = capsys.readouterr().out
+    return json.loads(out[out.index("{"):])
+
+
+@pytest.fixture
+def live_cli(monkeypatch) -> list:
+    """Detached CLI runs are allowed and talk to the recording dispatcher."""
+    calls: list = []
+    monkeypatch.setenv("HYDRA_ALLOW_DETACHED", "1")
+    monkeypatch.delenv("HYDRA_OPERATOR_ID", raising=False)
+    monkeypatch.delenv("HYDRA_OPERATOR_KEY", raising=False)
+    monkeypatch.setattr("hydra_core.dispatcher.MCPStdioDispatcher",
+                        lambda *a, **k: _RecordingDispatcher(calls=calls))
+    monkeypatch.setattr("hydra_core.judge.MCPCritiqueClient",
+                        lambda **_k: None)
+    return calls
+
+
+def _park_abort_and_plan(project: Path, capsys, executed: list):
+    """Everything before execution: park detached, abort, plan attended.
+
+    Returns (advertised command as argv, planned workflow id, config).
+    """
+    parked_wf = str(uuid4())
+    body = _cli_body(capsys, project, [
+        "run", GOAL, "--live", "--squad", "engineering", "--repo", "hydra",
+        "--budget", "50", "--workflow-id", parked_wf])
+    assert body["pending_hitl"]["reason"] == "plan_required"
+    next_action = body["pending_hitl"]["next_action"]
+
+    body = _cli_body(capsys, project,
+                     ["resume", parked_wf, "--action", "reject"])
+    assert body["gate_node"] == "planner"
+    assert body["phase"] == "surfaced"
+
+    wf, config = _plan_attended_to_plan_gate(project)
+    gated, nxt = _checkpoint(project, config)
+    assert nxt == ("plan_gate",)
+    assert gated.pending_hitl["reason"] == "plan_approval"
+    executed.clear()
+
+    commands = re.findall(r"`(hydra [^`]+)`", next_action)
+    assert len(commands) == 1, next_action
+    argv = shlex.split(commands[0].replace("<planned_wf>", str(wf)))[1:]
+    return argv, str(wf), config
+
+
+def test_advertised_unpark_sequence_executes_the_approved_plan(
+    project, capsys, executed, live_cli,
+):
+    argv, wf, config = _park_abort_and_plan(project, capsys, executed)
+
+    _cli_body(capsys, project, argv)
+
+    final, _nxt = _checkpoint(project, config)
     assert final.plan_status == "approved"
     assert executed == [("engineering", "planned step alpha")]
-    assert (final.pending_hitl or {}).get("reason") != "plan_required"
+    assert argv == ["resume", wf, "--action", "approve", "--live"]
+
+
+@pytest.mark.parametrize("later_action", ["approve", "force-dispatch"])
+def test_attended_approval_first_leaves_detached_resume_nothing_to_run(
+    project, capsys, monkeypatch, executed, live_cli, later_action,
+):
+    """Why next_action says not to approve attended first."""
+    _argv, wf, config = _park_abort_and_plan(project, capsys, executed)
+    # An attended (gate-only) approval needs a known operator identity.
+    monkeypatch.setenv("HYDRA_OPERATOR_ID", "test-operator")
+    monkeypatch.setenv("HYDRA_OPERATOR_KEY", "test-key-material")
+
+    body = _cli_body(capsys, project,
+                     ["resume", wf, "--action", "approve", "--gate-only"])
+    assert body["graph_reentered"] is False
+    approved, nxt = _checkpoint(project, config)
+    assert approved.plan_status == "approved"
+    assert nxt == ()
+
+    body = _cli_body(capsys, project,
+                     ["resume", wf, "--action", later_action, "--live"])
+    assert body["resumed"] is False
+    assert body["reason"] == "no_pending_gate"
+    assert executed == []
 
 
 def _packs(project: Path):
@@ -286,8 +390,9 @@ def test_plan_required_hitl_validates_and_next_action_present(project, executed)
                                                risk_tolerance="high"))
     _assert_parked(final)
     hitl = final.pending_hitl
-    for needle in ("--reject", "/hydra:run", "/hydra:approve", "hydra resume",
-                   "--live"):
+    for needle in ("--reject", "/hydra:run", "plan_gate", "do not approve",
+                   "`hydra resume <planned_wf> --action approve --live`",
+                   "HYDRA_ALLOW_DETACHED=1"):
         assert needle in hitl["next_action"], needle
     assert str(final.workflow_id) in hitl["next_action"]
     assert GOAL in hitl["summary"]

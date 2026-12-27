@@ -38,6 +38,7 @@ LangGraph builds with `interrupt_before=["approval", "hitl_gate_dispatch", "hitl
 
 | Gate | Reason codes |
 |---|---|
+| planner (detached) (planner → postcheck) | `plan_required` — a detached, non-trivial run with no approved or bypassed plan; options `['abort']`. Next action: abort with `/hydra:resume <wf> --reject`, plan the goal attended (`/hydra:run`) up to `plan_gate` and do not approve it there, then approve and execute it detached with `hydra resume <planned_wf> --action approve --live` (`HYDRA_ALLOW_DETACHED=1`). `--rigor trivial` (on `hydra plan`; not a `hydra run` flag) bypasses the gate, and a downgrade is recorded in `hitl_history` |
 | approval (planning → dispatch) | `budget_approval`, `high_risk`, `acceptance_criteria`, `over_budget`, `policy_breach`, `campaign_signoff` — `high_risk`/`acceptance_criteria` fire here only when the plan gate is NOT active (rigor `trivial`, a checkpoint predating the plan phase, or `HYDRA_PLAN_PHASE=0`); `over_budget` always fires here regardless (§6 stand-down deliberately excludes budget exhaustion) |
 | plan_gate (dispatch → dispatch) | `plan_approval` — the DEFAULT for a high-risk/AC-qualifying workflow now that `HYDRA_PLAN_PHASE` ships on: fires whenever rigor is not `trivial` and the flag is not explicitly disabled with `HYDRA_PLAN_PHASE=0` |
 | hitl_gate_dispatch (dispatch → dispatch) | any `HITL_REQUEST` a squad emits mid-dispatch (`hitl_return_node="dispatch"`); resuming clears the gate and re-enters dispatch |
