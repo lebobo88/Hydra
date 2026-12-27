@@ -1367,9 +1367,10 @@ def _claude_cli_generation_enabled(dispatcher: "Dispatcher") -> bool:
         unit-test / scaffold double) with the ``claude`` CLI actually installed.
 
     This keeps codex out of the GENERATOR role whenever a genuine Claude
-    capability is attached, without ever spawning a subprocess inside unit tests
-    (the scripted test dispatchers set no ``live_execution`` and so resolve to
-    codex, preserving the documented headless-fallback path).
+    capability is attached. Most scripted test dispatchers set no
+    ``live_execution`` and so resolve to codex, the documented headless-fallback
+    path, but some tests do set it. Such a test must supply its own fake
+    generator; ``hydra_core.vendor_guard`` refuses the real CLI under tests.
     """
     if os.environ.get("HYDRA_DISABLE_CLAUDE_ENGINEER") == "1":
         return False

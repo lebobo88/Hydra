@@ -74,6 +74,18 @@ class _StubCritique:
 
 
 @pytest.fixture(autouse=True)
+def _fake_claude_generator(monkeypatch):
+    """The live dispatcher below enables the headless ``claude`` engineer, so
+    stand in for it: this test must never reach a real CLI (Hydra#246)."""
+    monkeypatch.setattr(
+        "hydra_core.squad_node._run_claude_cli",
+        lambda _prompt, **_k: {
+            "text": "edited foo.py", "model": "claude-fake", "status": "done",
+            "cost_usd": 0.0, "cost_source": "unmeasured",
+            "tokens_in": 0, "tokens_out": 0})
+
+
+@pytest.fixture(autouse=True)
 def _no_git_harvest(monkeypatch):
     monkeypatch.setattr("hydra_core.squad_node.harvest_pp_run_artifacts",
                         lambda **_k: None)
