@@ -353,6 +353,27 @@ def _verdict_outcome(record: dict) -> object:
     return None
 
 
+def _overridden_verdict_ids(hitl_history: list[dict[str, Any]]) -> set[str]:
+    """Hydra#103: ids of the judge verdicts an operator already overrode.
+
+    A judge `policy_breach` gate names the verdicts it covers (`verdict_ids`);
+    the resume path spreads that gate into its `hitl_history` entry. Approving
+    the gate (with `approve_override` or no option, as /hydra:approve sends)
+    or force-dispatching past it overrides exactly those verdicts, so a later
+    judge pass does not open the same gate again. Reject and abort override
+    nothing.
+    """
+    ids: set[str] = set()
+    for entry in hitl_history or []:
+        if (isinstance(entry, dict)
+                and entry.get("reason") == "policy_breach"
+                and entry.get("gate_node") in ("judge_per_squad", "judge_synthesis")
+                and entry.get("resolution") in ("approve", "force-dispatch")
+                and entry.get("option") not in ("abort", "reject")):
+            ids.update(str(i) for i in entry.get("verdict_ids") or [])
+    return ids
+
+
 # Map an envelope's ORIGIN to the real model vendor that produced it (NOT the
 # squad slug — the slug is not a vendor). Squads routed through Hydra's host
 # (executive impersonation, claude-skill packs, best-of-N candidates) are
@@ -3576,6 +3597,26 @@ def build_supervisor(
         # Hydra#103: `revise` on a host-produced (`_attended`) envelope. The
         # engine never re-dispatches that work; it asks the operator.
         attended_revise: list[tuple[dict, dict]] = []
+        overridden = _overridden_verdict_ids(state.hitl_history)
+
+        def _substantive_revises(env: dict, verdicts: list[dict]) -> list[dict]:
+            """`revise` verdicts on an attended envelope that must gate.
+
+            A squad with no real judge, and a skeleton verdict the engine
+            itself produced (downgraded by the pragmatic-pass guard), gate
+            nothing. ALL verdicts on the envelope are inspected.
+            """
+            if not (env.get("_attended")
+                    and judge_policy.squad_enabled(env.get("origin_squad"))):
+                return []
+            return [
+                v for v in verdicts
+                if str(v.get("target_envelope_id")) == str(env.get("id"))
+                and v.get("outcome") == "revise"
+                and v.get("engine_skeleton") is not True
+                and str(v.get("id")) not in overridden
+            ]
+
         active_ceiling = effective_max_retry_index(
             max_retry_override=state.reflexion_override_granted_until or None
         )
@@ -3628,7 +3669,8 @@ def build_supervisor(
             if _verdict_outcome(prior) == "unjudgeable" and unjudgeable_hit is None:
                 unjudgeable_hit = prior
             if (prior.get("outcome") == "fail"
-                    and judge_policy.is_hitl_severity(prior.get("rubric_id", ""))):
+                    and judge_policy.is_hitl_severity(prior.get("rubric_id", ""))
+                    and str(prior.get("id")) not in overridden):
                 breach = prior
                 break
 
@@ -3791,19 +3833,16 @@ def build_supervisor(
                 continue  # don't bother retrying a HITL-severity failure
 
             # (2) Reflexion retry on the first revise verdict.
+            if env.get("_attended"):
+                substantive = _substantive_revises(env, env_verdicts)
+                if substantive:
+                    attended_revise.append((env, substantive[0]))
+                continue
             revise = next(
                 (v for v in env_verdicts if v.get("outcome") == "revise"),
                 None,
             )
             if revise is None:
-                continue
-            if env.get("_attended"):
-                # Same "synthetic revise" suppression as the ceiling branch
-                # below: a squad with no real judge, or a skeleton verdict
-                # downgraded by the pragmatic-pass guard, opens no gate.
-                if (judge_policy.squad_enabled(env.get("origin_squad"))
-                        and not (revise.get("score_json") or {}).get("_skeleton")):
-                    attended_revise.append((env, revise))
                 continue
             prior_retry = int(env.get("_retry_index", 0) or 0)
             if prior_retry >= active_ceiling:
@@ -3849,6 +3888,32 @@ def build_supervisor(
         # envelope-level scan instead of this raw fallback.
         if unjudgeable_hit is None and verdict_only_unjudgeable_hit is not None:
             unjudgeable_hit = verdict_only_unjudgeable_hit
+
+        # Hydra#103: an attended envelope judged on an EARLIER pass whose
+        # substantive revise never got its own gate (a higher-priority gate
+        # took that pass) still needs one.
+        for env in state.envelopes:
+            if env.get("id") not in already_judged:
+                continue
+            prior_revise = _substantive_revises(env, state.verdicts)
+            if prior_revise:
+                attended_revise.append((env, prior_revise[0]))
+
+        def _covered_verdict_ids(env_id: object) -> list[str]:
+            """Every verdict on one envelope that would gate: what an
+            operator overrides by approving that envelope's gate."""
+            verdicts = state.verdicts + new_verdicts + retry_verdicts
+            env = next((e for e in state.envelopes
+                        if str(e.get("id")) == str(env_id)), {})
+            ids = [
+                str(v.get("id")) for v in verdicts
+                if str(v.get("target_envelope_id")) == str(env_id)
+                and v.get("outcome") == "fail"
+                and judge_policy.is_hitl_severity(v.get("rubric_id", ""))
+                and str(v.get("id")) not in overridden
+            ]
+            ids += [str(v.get("id")) for v in _substantive_revises(env, verdicts)]
+            return ids
 
         # R3-tail: also scan the just-completed retry verdicts. If a retry
         # envelope's own re-judge came back `revise`, the next pass would need
@@ -3927,6 +3992,12 @@ def build_supervisor(
                 "envelope_id": unjudgeable_hit.get("target_envelope_id"),
             })
         elif breach:
+            covered = _covered_verdict_ids(breach.get("target_envelope_id"))
+            also = sorted({
+                str(v.get("rubric_id"))
+                for v in state.verdicts + new_verdicts + retry_verdicts
+                if str(v.get("id")) in covered and v.get("id") != breach.get("id")
+            })
             hitl = HITLRequest(
                 workflow_id=state.workflow_id,
                 origin_squad="hydra-judge",
@@ -3934,7 +4005,8 @@ def build_supervisor(
                 reason="policy_breach",
                 summary=(
                     f"Per-squad judge FAIL on rubric {breach.get('rubric_id')}. "
-                    f"Critique: {(breach.get('critique_md') or '')[:240]}"
+                    + (f"Also covers {', '.join(also)}. " if also else "")
+                    + f"Critique: {(breach.get('critique_md') or '')[:240]}"
                 ),
                 # F10: "send_back_for_revision" had no distinct engine behaviour
                 # (it was identical to "reject" without a clear mechanism to
@@ -3945,6 +4017,7 @@ def build_supervisor(
             )
             hitl_dict = hitl.model_dump(mode="json")
             hitl_dict["gate_node"] = "judge_per_squad"  # C2 dedupe key half
+            hitl_dict["verdict_ids"] = covered
             eights.hitl_request(hitl_dict, gate_node="judge_per_squad")
             out["pending_hitl"] = hitl_dict
             out["phase"] = "surfaced"
@@ -3974,6 +4047,10 @@ def build_supervisor(
             )
             hitl_dict = hitl.model_dump(mode="json")
             hitl_dict["gate_node"] = "judge_per_squad"  # C2 dedupe key half
+            hitl_dict["verdict_ids"] = [
+                vid for env, _ in attended_revise
+                for vid in _covered_verdict_ids(env.get("id"))
+            ]
             eights.hitl_request(hitl_dict, gate_node="judge_per_squad")
             out["pending_hitl"] = hitl_dict
             out["phase"] = "surfaced"
@@ -4523,6 +4600,11 @@ def build_supervisor(
             )
             hitl_dict = hitl.model_dump(mode="json")
             hitl_dict["gate_node"] = "judge_synthesis"  # C2 dedupe key half
+            hitl_dict["verdict_ids"] = [
+                str(v.get("id")) for v in verdicts
+                if v.get("outcome") == "fail"
+                and judge_policy.is_hitl_severity(v.get("rubric_id", ""))
+            ]
             eights.hitl_request(hitl_dict, gate_node="judge_synthesis")
             out["pending_hitl"] = hitl_dict
             out["phase"] = "surfaced"

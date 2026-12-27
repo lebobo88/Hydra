@@ -166,12 +166,21 @@ only through the structured `repos` param (>=2 distinct allow-listed ids).
    `no_pending_task` field is still set for older hosts). Call
    `hydra.workflow.finalize {workflow_id}`: it materialises every attended
    result into squad `DECISION_RECORD` envelopes + artifact rows and resumes the
-   graph so `synthesis → judge_synthesis → postcheck` run over the real outputs,
-   persisting the engine `DECISION_RECORD` to episodic memory (RA-8) and driving
-   the phase terminal. Then present THAT record — its decision line, rationale,
-   preserved dissents and `artifact_refs` — plus the commit/worktree paths from
-   the stage results. `{status:"tasks_pending", pending:[...]}` means a task is
-   still open: go back to (3)/(4). A second finalize is a no-op
+   graph (the bounded `drive_tail` loop) so `judge_per_squad → synthesis →
+   judge_synthesis → postcheck` run over the real outputs, persisting the engine
+   `DECISION_RECORD` to episodic memory (RA-8). Then present THAT record — its
+   decision line, rationale, preserved dissents and `artifact_refs` — plus the
+   commit/worktree paths from the stage results.
+   `{status:"tasks_pending", pending:[...]}` means a task is still open: go back
+   to (3)/(4).
+   `{status:"pending_hitl", pending_hitl}` means a gate is open (a per-squad or
+   synthesis judge gate, a `postcheck` constitution gate, or any other): nothing
+   was finalized. Show it to the operator, who resolves it with `/hydra:approve`
+   or `/hydra:resume`; then call finalize again. A second finalize while the gate
+   is open returns the same gate.
+   `{status:"tail_incomplete", stopped, next}` means the graph stopped short of
+   the end with no gate: call finalize again, and report it if it repeats.
+   Once finalized, another finalize is a no-op
    (`{status:"already_finalized", decision_record_id}`). Never hand the operator
    a hand-written summary in place of the engine record.
 

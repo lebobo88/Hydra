@@ -7465,11 +7465,15 @@ def _cmd_finalize(args) -> int:
     real squad output.
 
     Contract:
+      * any HITL gate pending  -> ``{ok:false, status:"pending_hitl",
+                                     pending_hitl, next}``, whether it was
+                                     already open or this tail opened it. No
+                                     record id is persisted; resolve it with
+                                     /hydra:approve or /hydra:resume, then
+                                     finalize again
       * any task still pending -> ``{ok:false, status:"tasks_pending", pending}``
       * already finalized      -> ``{ok:true, status:"already_finalized",
                                      decision_record_id}`` (idempotent)
-      * a HITL gate opens      -> ``{ok:false, status:"pending_hitl",
-                                     pending_hitl, next}``
       * the tail stops short   -> ``{ok:false, status:"tail_incomplete",
                                      stopped, next}``
       * otherwise              -> ``{ok:true, status:"finalized",
@@ -7511,6 +7515,16 @@ def _cmd_finalize(args) -> int:
             print(_cli_json_dumps({"ok": False, "workflow_id": wf,
                               "error": f"checkpoint_invalid: {e}"}), file=sys.stderr)
             return 1
+
+        # Hydra#103: the gate wins. ANY pending gate, whichever node filed it,
+        # is the operator's to resolve: finalize neither clears it through the
+        # patch below nor reports `already_finalized` over it.
+        if state.pending_hitl:
+            print(_cli_json_dumps(_finalize_halted_payload(project, wf, state, {
+                "stopped": "pending_hitl", "pending_hitl": state.pending_hitl,
+                "next": list(getattr(snap, "next", ()) or ()),
+            }), indent=2, default=str))
+            return 0
 
         # Idempotent: a second call never re-synthesizes (that would duplicate
         # the episodic rows RA-8 writes inside node_synthesis). Checked
@@ -7554,17 +7568,6 @@ def _cmd_finalize(args) -> int:
                 "detail": ("attended tasks still open — drive them with "
                            "`hydra step` / `hydra submit-host-result` first"),
             }, indent=2, default=str))
-            return 0
-
-        # Hydra#103: a judge gate this tail opened is the operator's to resolve.
-        # Re-running finalize must not clear it through the patch below.
-        _open_gate = state.pending_hitl
-        if (isinstance(_open_gate, dict) and _open_gate.get("gate_node")
-                in ("judge_per_squad", "judge_synthesis")):
-            print(_cli_json_dumps(_finalize_halted_payload(project, wf, state, {
-                "stopped": "pending_hitl", "pending_hitl": _open_gate,
-                "next": list(getattr(snap, "next", ()) or ()),
-            }), indent=2, default=str))
             return 0
 
         envelopes, artifacts = _materialize_attended_results(state)
@@ -7624,14 +7627,9 @@ def _cmd_finalize(args) -> int:
             sup.update_state(config, patch, as_node="hitl_gate_judge")
 
         tail = drive_tail(sup, config)
-        # A gate `postcheck` itself filed (Hydra#163 constitution_breach) is
-        # raised AFTER the whole tail ran, on a finished record: that is END,
-        # and finalize records it as before with the gate in the payload.
-        postcheck_gate = (
-            tail["stopped"] == "pending_hitl" and not tail["next"]
-            and (tail["pending_hitl"] or {}).get("gate_node") == "postcheck"
-        )
-        if tail["stopped"] != "end" and not postcheck_gate:
+        # "end" implies no open gate: `drive_tail` ranks a gate first, also one
+        # `postcheck` filed (Hydra#163) after the whole tail had run.
+        if tail["stopped"] != "end":
             halted_state = HydraState.model_validate(sup.get_state(config).values)
             emit(project, wf, "finalize.halted", {
                 "stopped": tail["stopped"], "next": tail["next"],
@@ -7668,7 +7666,7 @@ def _cmd_finalize(args) -> int:
             "artifact_refs": [a.get("key") for a in ((record or {}).get("artifacts") or [])],
             "dissent_count": len((record or {}).get("dissenting_opinions") or []),
             "sealed": (record or {}).get("sealed"),
-            "pending_hitl": final_state.pending_hitl,
+            "pending_hitl": None,
             "trace": str(trace_path(project, wf)),
         }
         surfaced_reason = _build_surfaced_reason(final_state)

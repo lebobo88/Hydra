@@ -98,6 +98,29 @@ Conditional edges from `postcheck` route to `done`, back to `dispatch`
 (if a missed dependency was discovered), or to `surfaced` (a terminal
 state meaning "human must intervene").
 
+**Attended finalize and `drive_tail` (Hydra#103).** `cli.drive_tail` is the
+one bounded `invoke(None)` loop over a parked graph. It reads the checkpoint
+before each invoke and after the last, never writes state, and reports why it
+stopped (`pending_hitl`, `end`, `target`, `bound`). Attended finalize,
+plan-revision re-entry and the bare-interrupt resume use it. The resume that
+has just resolved an explicit gate, and the first-step dispatch pass, stay
+single direct invokes.
+
+`hydra.workflow.finalize` (`cli._cmd_finalize`) re-enters the graph at
+`judge_per_squad`, so attended results are judged per squad before synthesis.
+The engine does not re-dispatch host-produced work: a `revise` on it opens a
+`policy_breach` gate, unless the verdict is the engine's own skeleton
+(`JudgeVerdict.engine_skeleton`, set by `dispatch_judge` and never read from a
+critique response). A judge gate records the `verdict_ids` it covers, and
+approving it (`hitl_history`) stops those verdicts from gating again.
+
+The gate wins: while any HITL gate is pending, including one `postcheck`
+filed, finalize returns it (`status: "pending_hitl"`), persists no
+`attended_finalized_record_id` and clears nothing. Resolve it with
+`/hydra:approve` or `/hydra:resume`, then finalize again. A tail that stops
+short of END without a gate returns `status: "tail_incomplete"`; finalize can
+be re-run.
+
 ### 2a. The plan phase (`HYDRA_PLAN_PHASE`, default ON)
 
 Two further nodes, `plan_judge` and `plan_gate`, sit on a loop **through**

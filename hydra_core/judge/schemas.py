@@ -62,3 +62,7 @@ class JudgeVerdict(HydraEnvelope):
     parent_verdict_id: Optional[UUID] = None
     # Set True when the verdict was inherited from PP (we skipped re-judging).
     judged_externally: bool = False
+    # Hydra#103: engine-side provenance, set only by `dispatch_judge` when the
+    # engine's own NoOpCritiqueClient produced the verdict. Never read from a
+    # critique response (unlike anything inside `score_json`).
+    engine_skeleton: bool = False

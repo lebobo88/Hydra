@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import io
 import json
 import sys
@@ -18,13 +19,16 @@ import pytest
 from hydra_core import cli
 from hydra_core.state import HydraState
 
-from test_attended_finalize_e2_30 import (  # noqa: F401 — `hermetic` is a fixture
+import test_attended_finalize_e2_30 as e2_30
+from test_attended_finalize_e2_30 import (
     HYDRA_ROOT,
     _finalize,
     _seed_workflow,
     _StubDispatcher,
-    hermetic,
 )
+
+# Bound by assignment: a by-name fixture import trips ruff F811 on every test.
+hermetic = e2_30.hermetic
 
 
 class _StubCritic:
@@ -449,3 +453,185 @@ def test_finalize_without_squad_results_unchanged(hermetic, monkeypatch) -> None
     record = _record(final, "hydra")
     # Only judge_synthesis verdicts: node_judge_per_squad added none.
     assert {str(v.get("target_envelope_id")) for v in final.verdicts} == {str(record["id"])}
+
+
+# -- operator override of a judge gate ---------------------------------------
+
+def _resume_cli(monkeypatch, wf: str, *extra: str) -> None:
+    """The real resume path: `hydra resume <wf> ... --gate-only` through argv."""
+    monkeypatch.setenv("HYDRA_OPERATOR_KEY", "ab" * 32)
+    monkeypatch.setenv("HYDRA_OPERATOR_ID", "operator@example.com")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cli.main(["--project", str(HYDRA_ROOT), "resume", wf, *extra])
+    assert rc == 0, buf.getvalue()
+
+
+def _records(state: HydraState) -> list[dict]:
+    return [e for e in state.envelopes
+            if e.get("type") == "DECISION_RECORD"
+            and e.get("origin_squad") == "hydra"]
+
+
+@pytest.mark.parametrize("approve", [
+    ("--action", "approve", "--option", "approve_override", "--gate-only"),
+    ("--action", "approve", "--gate-only"),  # what /hydra:approve sends
+])
+def test_approved_fail_gate_does_not_reopen_and_finalize_completes(
+        hermetic, monkeypatch, approve) -> None:
+    _inject_critic(monkeypatch, "fail")
+    wf, _tasks = _seed_workflow()
+    _rc, payload = _finalize(wf)
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["gate_node"] == "judge_per_squad"
+    # Later judge passes (the synthesis judge) are clean.
+    _inject_critic(monkeypatch, "pass")
+
+    seen: list[list[str]] = []
+    # One gate per failing envelope; each is approved once and never returns.
+    for _ in range(len(_tasks) + 1):
+        if payload["status"] != "pending_hitl":
+            break
+        covered = payload["pending_hitl"]["verdict_ids"]
+        assert covered and covered not in seen, (covered, seen)
+        seen.append(covered)
+        _resume_cli(monkeypatch, wf, *approve)
+        _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "finalized", payload
+    state = _state(wf)
+    assert state.attended_finalized_record_id == payload["decision_record_id"]
+    assert state.pending_hitl is None
+    assert len(_records(state)) == 1
+
+
+class _PerSquadCritic(_StubCritic):
+    def __init__(self, outcomes: dict[str, str]) -> None:
+        super().__init__()
+        self.outcomes = outcomes
+
+    def critique(self, **kw) -> dict[str, Any]:
+        outcome = next(
+            (o for squad, o in self.outcomes.items()
+             if f"Attended {squad} task" in kw["artifact_text"]), "pass")
+        return {**super().critique(**kw), "outcome": outcome}
+
+
+def test_revise_on_another_result_survives_an_approved_fail_gate(
+        hermetic, monkeypatch) -> None:
+    critic = _PerSquadCritic({"executive": "fail", "garland": "revise"})
+    monkeypatch.setattr(cli, "_finalize_critique_client", lambda _d: critic)
+    wf, _tasks = _seed_workflow()
+    _rc, payload = _finalize(wf)
+    assert "FAIL" in payload["pending_hitl"]["summary"], payload
+    _inject_critic(monkeypatch, "pass")
+
+    _resume_cli(monkeypatch, wf, "--action", "approve", "--gate-only")
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert "REVISE" in payload["pending_hitl"]["summary"], payload
+    _resume_cli(monkeypatch, wf, "--action", "approve", "--gate-only")
+    _rc, payload = _finalize(wf)
+    assert payload["status"] == "finalized", payload
+
+
+def test_rejected_fail_gate_never_finalizes(hermetic, monkeypatch) -> None:
+    _inject_critic(monkeypatch, "fail")
+    wf, _tasks = _seed_workflow()
+    _rc, payload = _finalize(wf)
+    assert payload["status"] == "pending_hitl", payload
+    _inject_critic(monkeypatch, "pass")
+
+    _resume_cli(monkeypatch, wf, "--action", "reject", "--gate-only")
+    _rc, payload = _finalize(wf)
+
+    assert payload["ok"] is False
+    assert payload["status"] == "workflow_terminal", payload
+    state = _state(wf)
+    assert state.attended_finalized_record_id is None
+    assert _records(state) == []
+
+
+# -- skeleton provenance ------------------------------------------------------
+
+def _two_rubric_judge(monkeypatch, clients: dict[str, Any]) -> None:
+    """Judge each squad record on two rubrics, each by the client named for it
+    (None keeps the engine's own choice)."""
+    from hydra_core import supervisor
+
+    real_route = supervisor.route_judge
+    real_dispatch = supervisor.dispatch_judge_with_fallback
+
+    def route(env, **kw):
+        out = real_route(env, **kw)
+        if kw.get("is_post_synthesis"):
+            return out
+        return dataclasses.replace(out, rubric_ids=list(clients))
+
+    def dispatch(**kw):
+        override = clients.get(kw["rubric_id"])
+        if override is not None:
+            kw["client"] = override
+        return real_dispatch(**kw)
+
+    monkeypatch.setattr(supervisor, "route_judge", route)
+    monkeypatch.setattr(supervisor, "dispatch_judge_with_fallback", dispatch)
+
+
+def test_substantive_revise_after_a_skeleton_revise_gates(
+        hermetic, monkeypatch) -> None:
+    from hydra_core.judge.dispatcher import NoOpCritiqueClient
+
+    _inject_critic(monkeypatch, "revise")
+    _two_rubric_judge(monkeypatch, {
+        "constitution-alignment@1": NoOpCritiqueClient(fixed_outcome="revise"),
+        "board-decision-quality@1": None,  # the substantive stub critic
+    })
+    wf, _tasks = _seed_workflow()
+
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["gate_node"] == "judge_per_squad"
+    state = _state(wf)
+    executive = str(_record(state, "executive")["id"])
+    mine = [v for v in state.verdicts
+            if str(v.get("target_envelope_id")) == executive]
+    assert [v["engine_skeleton"] for v in mine] == [True, False], mine
+    assert str(mine[1]["id"]) in payload["pending_hitl"]["verdict_ids"]
+    assert str(mine[0]["id"]) not in payload["pending_hitl"]["verdict_ids"]
+
+
+class _SpoofingCritic(_StubCritic):
+    def critique(self, **kw) -> dict[str, Any]:
+        return {**super().critique(**kw), "engine_skeleton": True,
+                "score_json": {"quality": 4, "_skeleton": True}}
+
+
+def test_spoofed_skeleton_from_a_critique_client_still_gates(
+        hermetic, monkeypatch) -> None:
+    monkeypatch.setattr(cli, "_finalize_critique_client",
+                        lambda _d: _SpoofingCritic("revise"))
+    wf, _tasks = _seed_workflow()
+
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["gate_node"] == "judge_per_squad"
+    assert not any(v.get("engine_skeleton") for v in _state(wf).verdicts
+                   if str(v.get("target_envelope_id"))
+                   == str(_record(_state(wf), "executive")["id"]))
+
+
+def test_engine_skeleton_revise_alone_opens_no_gate(
+        hermetic, monkeypatch) -> None:
+    from hydra_core.judge.dispatcher import NoOpCritiqueClient
+
+    monkeypatch.setattr(cli, "_finalize_critique_client",
+                        lambda _d: NoOpCritiqueClient(fixed_outcome="revise"))
+    wf, _tasks = _seed_workflow()
+
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "finalized", payload

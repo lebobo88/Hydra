@@ -8,6 +8,10 @@ public-API boundary.
 
 ## [Unreleased]
 
+### Changed - attended finalize judges each squad and never passes a pending gate
+
+- Hydra#103: `hydra finalize` (`hydra.workflow.finalize`) now runs the per-squad judge (`judge_per_squad`) over attended results before synthesis. A HITL-severity `fail`, or a substantive `revise`, opens a `policy_breach` gate; approving it overrides exactly the verdicts it covers. The graph tail is driven by one bounded loop, `drive_tail`. **Finalize returns any pending HITL gate** (`status: "pending_hitl"`, no record id persisted), including a `postcheck` `constitution_breach` gate that it previously finalized over, and it no longer clears a gate filed by another node. Resolve with `/hydra:approve` or `/hydra:resume`, then finalize again. A tail that stops short of END returns `status: "tail_incomplete"` (exit 1) and can be re-run. `JudgeVerdict` gains `engine_skeleton`, set only by the engine.
+
 ### Changed - detached runs require an approved plan
 
 - Hydra#102: `hydra run --live` (`hydra.workflow.launch`) no longer forces plan rigor to `trivial`. A detached, non-trivial run without an approved or bypassed plan now parks with a `plan_required` HITL (`gate_node` `planner`, options `abort`) and dispatches nothing. **Every `--repos` fleet run (2 or more repos) triages `major` (`hydra_core/plan_triage.py`), so fleet runs now need an attended plan first.** `--no-checkpoint` and `hydra replay` still force trivial, and `HYDRA_PLAN_PHASE=0` still turns the plan phase off. To unpark: abort with `/hydra:resume <wf> --reject`, plan the goal attended (`/hydra:run`) up to `plan_gate` and do not approve it there, then approve and execute it detached with `hydra resume <planned_wf> --action approve --live` (`HYDRA_ALLOW_DETACHED=1`).
