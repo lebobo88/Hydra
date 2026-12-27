@@ -308,6 +308,100 @@ def test_creative_brief_still_deferred_to_host_when_attended():
     assert outcome.new_tasks == []
 
 
+# --- AC4: every text leaf, not only the top-level fields -----------------------
+
+def _poisoned(etype: str, workflow_id) -> dict:
+    """An envelope with the email in every text-bearing list or nested field."""
+    env = _envelope(etype, workflow_id, text=f"build it, notify {_EMAIL}")
+    leak = f"contact {_EMAIL}"
+    env["do_not_touch"] = [leak]
+    env["external_id"] = leak
+    env["context_refs"] = [{"tier": "episodic", "key": "k1", "summary": leak}]
+    if etype == "PRD":
+        env.update(
+            user_personas=[leak], dependencies=[leak],
+            acceptance_criteria=[leak], non_functional_requirements=[leak],
+            user_stories=[{"id": "US-1", "as_a": leak, "i_want": leak,
+                           "so_that": leak}])
+    elif etype == "ARCH_RFC":
+        env.update(
+            requires_approvals=[leak],
+            proposed_changes=[{"component": leak, "change_type": "modify",
+                               "details": leak}])
+    else:
+        env.update(test_plan=[leak], files_touched=[leak],
+                   acceptance_criteria=[leak])
+    return env
+
+
+@pytest.mark.parametrize("etype", _TYPES)
+def test_no_pii_in_stored_envelope_task_or_engineer_request(
+        hermetic, monkeypatch, etype):
+    disp, wf, opened, snapshot = _seed(monkeypatch)
+    env = _poisoned(etype, wf)
+    body = _submit(hermetic, wf, opened, [env])
+    assert [i["status"] for i in body["ingest"]] == ["queued_attended"], body
+
+    state = snapshot()
+    (task,) = [t for t in state.tasks if t.owner_squad == "engineering"]
+    (stored,) = [e for e in state.envelopes if str(e.get("id")) == env["id"]]
+    assert _EMAIL not in json.dumps(stored)
+    assert _EMAIL not in json.dumps(task.model_dump(mode="json"))
+    assert "[REDACTED]" in json.dumps(stored)
+
+    if task.target_repo_id is None:
+        monkeypatch.setattr(cli, "_resolve_task_project_path",
+                            lambda *a, **k: str(hermetic / "repo"))
+    before = len(disp.calls)
+    step = _call(cli._cmd_attended_step, workflow_id=wf)
+    assert step["host_action"]["agent_type"] == "engineer", step
+    (start,) = [a for _s, t, a, _q in disp.calls[before:] if t == "start_run"]
+    assert _EMAIL not in json.dumps(start)
+    assert _EMAIL not in json.dumps(step)
+
+
+@pytest.mark.parametrize("etype", _TYPES)
+def test_structural_fields_survive_leaf_redaction(etype):
+    """Each value here matches a redaction pattern on purpose, so a key that
+    fell off the keep-list would change."""
+    state = HydraState(root_goal="x")
+    env = _envelope(etype, state.workflow_id, text="build it")
+    env["context_refs"] = [{"tier": "episodic", "key": "run@host.example"}]
+    if etype == "DEV_TASK":
+        env.update(repo="git@github.com", branch="feature/5551234567",
+                   target_branch="release/5551234567",
+                   base_sha="1234567890123456", target_repo_id="hydra",
+                   pp_team="team@pp.example")
+    outcome = ingest_mod.dispatch_ingested_envelopes(
+        state, [env], packs=_PACKS, dispatcher=_Recorder(), attended=True)
+
+    assert [i.status for i in outcome.items] == ["queued_attended"], outcome.items
+    (stored,), (task,) = outcome.new_envelopes, outcome.new_tasks
+    for key in ("id", "workflow_id", "target_repo_id", "target_branch",
+                "base_sha", "repo", "branch", "pp_team"):
+        if key in env:
+            assert stored[key] == env[key], key
+    assert stored["context_refs"][0]["key"] == "run@host.example"
+    assert task.base_sha == env.get("base_sha")
+    assert task.target_branch == env.get("target_branch")
+    assert task.pp_team == env.get("pp_team")
+
+
+def test_invalid_after_redaction_is_failed_not_queued(monkeypatch):
+    monkeypatch.setattr(ingest_mod, "_redact_string_leaves",
+                        lambda d: {k: v for k, v in d.items() if k != "owner"})
+    state = HydraState(root_goal="x")
+    outcome = ingest_mod.dispatch_ingested_envelopes(
+        state, [_envelope("DEV_TASK", state.workflow_id, text="build it")],
+        packs=_PACKS, dispatcher=_Recorder(), attended=True)
+
+    (item,) = outcome.items
+    assert item.status == "failed" and item.errors, item
+    assert "redaction/validation failed" in item.detail
+    assert cli._ingest_item_should_release_claim(item)
+    assert outcome.new_tasks == [] and outcome.new_envelopes == []
+
+
 # --- TaskState.status readers changed for the new literal ---------------------
 
 def _queued() -> TaskState:

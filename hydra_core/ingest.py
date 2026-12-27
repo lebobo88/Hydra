@@ -77,6 +77,34 @@ def _redact_envelope_dict(env_dict: dict) -> dict:
     return redacted
 
 
+# Hydra#87: routing and identity keys the attended queue keeps byte-identical.
+_ATTENDED_KEEP_KEYS = frozenset({
+    "id", "type", "workflow_id", "parent_id", "origin_squad", "target_squad",
+    "created_at", "target_repo_id", "target_repo_subpath", "target_branch",
+    "base_sha", "repo", "branch", "pp_team", "pp_profile", "related_prd", "owner",
+})
+_ATTENDED_KEEP_REF_KEYS = frozenset({"key", "tier", "cells"})
+
+
+def _redact_string_leaves(value: Any, *, in_refs: bool = False) -> Any:
+    """Return a copy of a dumped envelope with every string leaf redacted,
+    except under the structural keys above, ``_`` tags, and the MemoryRef
+    handle fields inside ``context_refs``."""
+    if isinstance(value, str):
+        return redact_for_squad_boundary(value)
+    if isinstance(value, list):
+        return [_redact_string_leaves(v, in_refs=in_refs) for v in value]
+    if isinstance(value, dict):
+        return {
+            k: v
+            if (k in _ATTENDED_KEEP_KEYS or k.startswith("_")
+                or (in_refs and k in _ATTENDED_KEEP_REF_KEYS))
+            else _redact_string_leaves(v, in_refs=in_refs or k == "context_refs")
+            for k, v in value.items()
+        }
+    return value
+
+
 # ---------------------------------------------------------------------------
 # E2-34: pack-envelope normalization
 # ---------------------------------------------------------------------------
@@ -921,22 +949,37 @@ def dispatch_ingested_envelopes(
 
         if attended and target == "engineering":
             # Hydra#87: queue for the attended step loop instead of driving the
-            # pp stage loop headlessly. `task.description` is what the engineer
-            # reads, so it is rebuilt from the REDACTED envelope; an envelope
-            # with no text field (ARCH_RFC) contributes its content fields.
+            # pp stage loop headlessly. The stored dict and the task both live
+            # in the checkpoint, so every text leaf (lists and nested models
+            # too) is redacted here, not only the top-level fields above.
+            try:
+                d = _redact_string_leaves(safe_env.model_dump(mode="json"))
+                safe_env = validate_envelope(d)
+            except Exception as exc:  # noqa: BLE001
+                errors = validation_error_details(exc)
+                outcome.items.append(IngestItemResult(
+                    envelope_id=eid, envelope_type=etype, target=target,
+                    status="failed", detail=f"redaction/validation failed: {exc}",
+                    errors=errors,
+                ))
+                _emit("ingest.invalid_envelope", {
+                    "envelope_id": eid, "type": etype, "errors": errors,
+                })
+                continue
             task.status = "queued_attended"
             task.envelope_type = etype
-            task.description = redact_for_squad_boundary(
+            # An envelope with no text field (ARCH_RFC) contributes its
+            # content fields.
+            task.description = (
                 getattr(safe_env, "instructions", None)
                 or getattr(safe_env, "summary", None)
                 or getattr(safe_env, "objective", None)
                 or safe_env.model_dump_json(
                     exclude={"id", "workflow_id", "created_at", "related_prd"})
             )
-            task.acceptance_criteria = [
-                redact_for_squad_boundary(c)
-                for c in getattr(safe_env, "acceptance_criteria", None) or []
-            ] or None
+            task.acceptance_criteria = list(
+                getattr(safe_env, "acceptance_criteria", None) or []
+            ) or None
             # The step loop reads these off the task (the landing-base pin
             # guards begin_stage), so dropping them here would lose them.
             task.target_repo_subpath = getattr(safe_env, "target_repo_subpath", None)
@@ -944,7 +987,6 @@ def dispatch_ingested_envelopes(
             task.target_branch = getattr(safe_env, "target_branch", None) or None
             task.base_sha = getattr(safe_env, "base_sha", None) or None
             outcome.new_tasks.append(task)
-            d = safe_env.model_dump(mode="json")
             d["_forwarded"] = True
             d["_ingested"] = True
             d["_task_id"] = str(task.task_id)
