@@ -113,6 +113,7 @@ def test_live_engine_defers_nonmcp_and_dispatches_engineering():
         # a real planning task is never seeded (mirrors cli.py's --live/
         # --no-checkpoint precedent).
         force_trivial_plan_rigor=True,
+        execution_mode="detached",
     )
     # Force-select a claude-skill squad + the mcp engineering squad.
     # WS1-E: engineering dispatch requires an explicit, resolved target repo
