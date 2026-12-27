@@ -52,7 +52,8 @@ def _patch_critique(monkeypatch) -> list:
 def test_live_dispatcher_autowires_drive_and_critique(monkeypatch) -> None:
     constructed = _patch_critique(monkeypatch)
     disp = _LiveDisp()
-    build_supervisor(project_root=HYDRA_ROOT, dispatcher=disp, force_pure_python=True)
+    build_supervisor(project_root=HYDRA_ROOT, dispatcher=disp, force_pure_python=True,
+                     execution_mode="detached")
     # drive loop enabled so engineering dispatch generates code, not just scaffolds.
     assert getattr(disp, "drive_pp_loop", False) is True
     # a real cross-vendor judge was wired for the judge-enabled squads.
@@ -74,7 +75,8 @@ def test_explicit_critique_client_not_overridden(monkeypatch) -> None:
     sentinel = object()
     disp = _LiveDisp()
     build_supervisor(project_root=HYDRA_ROOT, dispatcher=disp,
-                     critique_client=sentinel, force_pure_python=True)
+                     critique_client=sentinel, force_pure_python=True,
+                     execution_mode="detached")
     # A caller-supplied critique client wins; we do not construct a second one.
     assert not constructed
     # drive loop is still enabled (independent of the critique client).

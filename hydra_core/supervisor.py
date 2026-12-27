@@ -16,7 +16,7 @@ import re
 import threading
 import weakref
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 from uuid import uuid4
 
 from . import boundary as _boundary
@@ -677,10 +677,18 @@ def build_supervisor(
     force_pure_python: bool = False,
     plan_only: bool = False,
     force_trivial_plan_rigor: bool = False,
+    execution_mode: Literal["attended", "detached"] = "attended",
 ):
     """Build a compiled supervisor. Returns the compiled graph if LangGraph is
     installed; otherwise returns a callable that runs the graph step-by-step
     in pure Python (suitable for headless tests).
+
+    `execution_mode` says who drives the engineering (pp) stage loop on a
+    ``live_execution`` dispatcher. ``"attended"`` (the default, so a caller can
+    never go headless silently) leaves it to the host: the mcp pack is marked
+    ``deferred_to_host``, the fleet path is skipped and ``drive_pp_loop`` is
+    not set. ``"detached"`` runs it in-graph. The real critique client is
+    auto-wired in both modes. Any other value raises ``ValueError``.
 
     `force_trivial_plan_rigor` forces `node_planner`'s HYDRA_PLAN_PHASE rigor
     result to "trivial" regardless of triage/override, so no planning task is
@@ -704,6 +712,12 @@ def build_supervisor(
     ``approval`` interrupt instead (with ``pending_hitl`` populated) — either way
     nothing dispatches. Requires the LangGraph/checkpoint path (the pure-Python
     runner has no interrupt semantics)."""
+    if execution_mode not in ("attended", "detached"):
+        raise ValueError(
+            f"execution_mode must be 'attended' or 'detached', got {execution_mode!r}"
+        )
+    _attended = execution_mode == "attended"
+
     packs = discover_squads(project_root)
     if not packs:
         raise RuntimeError("No squads discovered. Expected `squads/<name>/squad.yaml`.")
@@ -722,31 +736,34 @@ def build_supervisor(
     # workflow start so the spool drains the next time eights is healthy.
     eights = EightsAttestor(dispatcher=dispatcher)
 
-    # RC3/RC4 — autonomous codegen + real judge on every real-dispatcher run.
+    # RC3/RC4 — autonomous codegen + real judge on real-dispatcher runs.
     # Historically only the cli `--live` path set drive_pp_loop and wired
-    # MCPCritiqueClient; the interactive skill / gateway / host-bound paths left
-    # them unset, so engineering dispatch only scaffolded (no codegen) and the
-    # judge fell back to the NoOp skeleton (every verdict downgraded to "revise"
-    # → pointless Reflexion churn). We now key off the dispatcher's
-    # `live_execution` marker (set by MCPStdioDispatcher) so ANY run against a
-    # real dispatcher drives pp to real code generation AND scores with a real
-    # cross-vendor critique — no `--live` flag required. Stub/test dispatchers
-    # lack the marker and keep their dry behaviour. Explicit caller-supplied
-    # values win (we only fill in when unset).
-    if getattr(dispatcher, "live_execution", False):
+    # MCPCritiqueClient; other paths left them unset, so engineering dispatch
+    # only scaffolded and the judge fell back to the NoOp skeleton (every
+    # verdict downgraded to "revise"). Both key off the dispatcher's
+    # `live_execution` marker (set by MCPStdioDispatcher); stub/test
+    # dispatchers lack it and keep their dry behaviour. Explicit
+    # caller-supplied values win (we only fill in when unset).
+
+    # Headless codegen: DETACHED runs only. In attended mode the host drives
+    # the pp stage loop, so the engine must never drive it itself.
+    if execution_mode == "detached" and getattr(dispatcher, "live_execution", False):
         if not getattr(dispatcher, "drive_pp_loop", False):
             try:
                 dispatcher.drive_pp_loop = True
             except Exception:  # noqa: BLE001 — never crash build on a frozen dispatcher
                 pass
-        if critique_client is None:
-            try:
-                from .judge import MCPCritiqueClient
-                critique_client = MCPCritiqueClient(
-                    dispatcher=dispatcher, cwd=judge_trace_root,
-                )
-            except Exception:  # noqa: BLE001 — degrade to skeleton (traced at judge time)
-                critique_client = None
+
+    # Real cross-vendor judge: BOTH modes. The attended finalize/synthesis
+    # judge needs it as much as a detached run does.
+    if critique_client is None and getattr(dispatcher, "live_execution", False):
+        try:
+            from .judge import MCPCritiqueClient
+            critique_client = MCPCritiqueClient(
+                dispatcher=dispatcher, cwd=judge_trace_root,
+            )
+        except Exception:  # noqa: BLE001 — degrade to skeleton (traced at judge time)
+            critique_client = None
 
     # Cerberus' venom registry is hydrated from cerberus.yaml at boot.
     # Capabilities not pre-registered raise VenomUnregistered when invoked
@@ -2561,6 +2578,9 @@ def build_supervisor(
             and len(_distinct_non_none_repo_ids) >= 2
             # P1: never race a parallel fleet against an active plan barrier.
             and not plan_barrier_active(state)
+            # Hydra#88: the fleet runs mcp tasks in-graph, so an attended live
+            # supervisor must take the sequential path, which defers them.
+            and not (_attended and getattr(dispatcher, "live_execution", False))
         )
 
         if _use_fleet:
@@ -2926,11 +2946,16 @@ def build_supervisor(
                         and pack.entrypoint not in ("mcp", "stub"))
                     or (not _live_dispatch
                         and pack.entrypoint == "mcp"
-                        and not _offline_mcp_ok)):
+                        and not _offline_mcp_ok)
+                    # Hydra#88: attended mode never runs engineering in-graph,
+                    # even live -- the host drives the pp stage loop.
+                    or (_attended and _live_dispatch
+                        and pack.entrypoint == "mcp")):
                 emit_trace(judge_trace_root, state.workflow_id, "dispatch.deferred_to_host", {
                     "squad": pack.slug,
                     "entrypoint": pack.entrypoint,
                     "task_id": str(task.task_id),
+                    "execution_mode": execution_mode,
                 })
                 # Detached-path deferral for non-mcp packs is intentional: the
                 # attended path handles these squads via host_bridge.begin_squad_stage
