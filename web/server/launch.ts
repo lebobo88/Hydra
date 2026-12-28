@@ -1,24 +1,31 @@
 /**
  * web/server/launch.ts
  *
- * Detached-subprocess launcher for Hydra workflow runs.
- * Mirrors _launch_resume() in mcp_servers/hydra_control/server.py:
+ * Launcher for Hydra workflow runs from the cockpit.
+ *
+ * LIVE launches (live === true) never spawn a process here. They call
+ * hydra.workflow.launch on hydra_control, so the engine's detached-launch gate
+ * decides. The result is 'started' only for a complete engine success;
+ * everything else is 'refused'. There is no fallback spawn.
+ *
+ * DRY-RUN launches spawn `python -m hydra_core.cli run` locally, without the
+ * live flag. This path is UNGATED because a dry run dispatches nothing:
  *   - Windows: DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP creation flags.
  *   - Fixed argv array — no shell:true, no string interpolation.
  *   - stdin: DEVNULL; stdout+stderr piped to per-workflow log file.
- *   - Returns {workflow_id, pid, log} immediately (fire-and-attach pattern).
  *
  * SECURITY INVARIANTS:
  *   1. workflow_id is minted SERVER-SIDE (uuid v4). The browser NEVER supplies it.
- *   2. All user-supplied values (goal, squads) are passed as separate argv tokens,
+ *   2. User-supplied values are passed as separate MCP arguments or argv tokens,
  *      never interpolated into a shell string. shell:false is the only mode.
- *   3. Each token is validated against the appropriate alphabet before use:
+ *   3. Each value is validated against the appropriate alphabet before use:
  *        goal     — non-empty, ≤ 2000 chars, no null bytes.
  *        squads   — comma-separated [a-z0-9-]+ slugs, 1–10 per call.
  *        budgetUsd — positive finite number.
- *      Validation rejects before spawn; no partial-execution on bad input.
- *   4. The log directory (~/.hydra/<workflow_id>/) is created before spawn so
- *      stdout/stderr are captured even if the process dies immediately.
+ *      Validation rejects before dispatch; no partial-execution on bad input.
+ *   4. Dry-run only: the log directory (~/.hydra/<workflow_id>/) is created
+ *      before spawn so output is captured even if the process dies immediately.
+ *      A live launch reports the engine's log path verbatim.
  *
  * The caller (index.ts POST /api/launch) has already verified CSRF + nonce.
  * This module does not check CSRF — that is the route handler's responsibility.
@@ -30,6 +37,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { findHydraRoot } from './hydra-root.js';
+import { sharedHydraControlClient, type HydraControlClient } from './hydra-control-client.js';
 
 // ---------------------------------------------------------------------------
 // Validation alphabets — BYTE-IDENTICAL to hydra_control/server.py
@@ -127,6 +135,19 @@ export function _setSpawnerForTest(fn: SpawnFn | null): void {
 }
 
 // ---------------------------------------------------------------------------
+// Live launcher injection for tests (production uses the shared control client)
+// ---------------------------------------------------------------------------
+
+export type LaunchClient = Pick<HydraControlClient, 'launch'>;
+
+let _launchClientOverride: LaunchClient | null = null;
+
+/** For testing only — inject a fake live launcher. */
+export function _setLaunchClientForTest(c: LaunchClient | null): void {
+  _launchClientOverride = c;
+}
+
+// ---------------------------------------------------------------------------
 // Input validation
 // ---------------------------------------------------------------------------
 
@@ -198,18 +219,73 @@ export interface LaunchInput {
   live?: unknown;
 }
 
-export interface LaunchResult {
+export interface LaunchStarted {
+  status: 'started';
   workflow_id: string;
   pid: number;
   log: string;
 }
 
+export interface LaunchRefused {
+  status: 'refused';
+  workflow_id: string;
+  error: string;
+  reason?: string;
+  detail?: string;
+  remediation?: string;
+}
+
+export type LaunchResult = LaunchStarted | LaunchRefused;
+
+function malformed(workflowId: string, detail: string): LaunchRefused {
+  return { status: 'refused', workflow_id: workflowId, error: 'malformed_launch_result', detail };
+}
+
 /**
- * Spawn a detached `python -m hydra_core.cli run` subprocess and return
- * {workflow_id, pid, log} immediately. The workflow_id is minted server-side
- * (uuid v4); the browser never supplies it.
+ * Turn the engine's reply into a LaunchResult. 'started' requires every
+ * success field to be present and well-formed.
+ */
+function readLaunchReply(reply: unknown, workflowId: string): LaunchResult {
+  if (typeof reply !== 'object' || reply === null) {
+    return malformed(workflowId, 'reply is not an object');
+  }
+  const r = reply as Record<string, unknown>;
+
+  if (r['ok'] === false) {
+    if (typeof r['error'] !== 'string') {
+      return malformed(workflowId, "field 'error' is missing on an ok:false reply");
+    }
+    const refused: LaunchRefused = { status: 'refused', workflow_id: workflowId, error: r['error'] };
+    for (const key of ['reason', 'detail', 'remediation'] as const) {
+      if (r[key] !== undefined) refused[key] = r[key] as string;
+    }
+    return refused;
+  }
+
+  if (r['ok'] !== true) return malformed(workflowId, "field 'ok' is not true");
+  if (r['launched'] !== true) return malformed(workflowId, "field 'launched' is not true");
+  const pid = r['pid'];
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
+    return malformed(workflowId, "field 'pid' is not a positive integer");
+  }
+  const log = r['log'];
+  if (typeof log !== 'string' || log.trim() === '') {
+    return malformed(workflowId, "field 'log' is not a non-blank string");
+  }
+  if (r['workflow_id'] !== workflowId) {
+    return malformed(workflowId, "field 'workflow_id' does not match the requested id");
+  }
+  return { status: 'started', workflow_id: workflowId, pid, log };
+}
+
+/**
+ * Launch a workflow. The workflow_id is minted server-side (uuid v4); the
+ * browser never supplies it.
  *
- * Throws LaunchValidationError on bad input (before any spawn).
+ * Live: asks hydra_control to launch and returns 'started' or 'refused'.
+ * Dry-run: spawns a local detached `python -m hydra_core.cli run`.
+ *
+ * Throws LaunchValidationError on bad input (before any dispatch).
  */
 export async function launchWorkflow(input: LaunchInput): Promise<LaunchResult> {
   // --- validate inputs ---
@@ -228,7 +304,29 @@ export async function launchWorkflow(input: LaunchInput): Promise<LaunchResult> 
     throw new LaunchValidationError(`minted workflow_id ${workflowId} failed validation`, 'INTERNAL');
   }
 
-  // --- prepare log directory ---
+  // --- live: the engine launches (and gates); this path never spawns ---
+  if (live) {
+    const client = _launchClientOverride ?? sharedHydraControlClient;
+    let reply: unknown;
+    try {
+      reply = await client.launch({
+        goal,
+        workflow_id: workflowId,
+        ...(squads !== null ? { squad: squads.join(',') } : {}),
+        ...(budgetUsd !== null ? { budget: budgetUsd } : {}),
+      });
+    } catch (e) {
+      return {
+        status: 'refused',
+        workflow_id: workflowId,
+        error: 'launch_transport_error',
+        detail: e instanceof Error ? e.message : String(e),
+      };
+    }
+    return readLaunchReply(reply, workflowId);
+  }
+
+  // --- dry-run: prepare log directory ---
   const hydraRoot = findHydraRoot();
   const logDir = join(homedir(), '.hydra', workflowId);
   mkdirSync(logDir, { recursive: true });
@@ -249,13 +347,7 @@ export async function launchWorkflow(input: LaunchInput): Promise<LaunchResult> 
     argv.push('--squad', squads.join(','));
   }
 
-  // budgetUsd: the CLI does not yet have a --budget arg (C6 territory);
-  // we include it in the log header comment for now but do not pass it.
-  // TODO(C6): add --budget flag to hydra_core.cli run and wire it here. // ANTI-PATTERN-OK: C6 scope per COCKPIT-DESIGN.md §5.2
-
-  if (live) {
-    argv.push('--live');
-  }
+  // budgetUsd is not passed here: a dry run spends nothing.
 
   const env: Record<string, string | undefined> = {
     ...process.env,
@@ -279,6 +371,7 @@ export async function launchWorkflow(input: LaunchInput): Promise<LaunchResult> 
   const result = spawner(pythonExe, argv, spawnOpts);
 
   return {
+    status: 'started',
     workflow_id: workflowId,
     pid: result.pid,
     log: logPath,

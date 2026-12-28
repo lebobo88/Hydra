@@ -31,10 +31,12 @@
  * Browser input NEVER touches envelope fields.
  *
  * WRITE surface:
- *   This client is the WRITE transport for the five gate-resume actions.
- *   It exposes only two tool calls:
+ *   This client is the WRITE transport for the five gate-resume actions and
+ *   for live workflow launch. Its typed tool calls are:
  *     - ping()         → hydra.control.ping (liveness probe)
- *     - resume(...)    → hydra.workflow.resume (the only write tool)
+ *     - resume(...)    → hydra.workflow.resume (write)
+ *     - launch(...)    → hydra.workflow.launch (write; the engine gates it)
+ *     - audit(...)     → hydra.cockpit.audit (audit envelope)
  *   No read tools are accessible through this client — the read/write split
  *   is structural: reads go through HydraMemClient, writes through this client.
  */
@@ -65,6 +67,22 @@ export interface ResumeResult {
   action?: string;
   log?: string;
   error?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Launch result shape (mirrors hydra_control/server.py _launch_run return)
+// ---------------------------------------------------------------------------
+
+export interface LaunchToolResult {
+  ok: boolean;
+  launched?: boolean;
+  pid?: number;
+  workflow_id?: string;
+  log?: string;
+  error?: string;
+  reason?: string;
+  detail?: string;
+  remediation?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +253,21 @@ export class HydraControlClient {
   }
 
   /**
+   * Typed launch helper — calls hydra.workflow.launch. The engine decides
+   * whether a detached launch is allowed; callers must check the result.
+   *
+   * @param args - goal, server-minted workflow_id, optional squad and budget
+   */
+  async launch(args: {
+    goal: string;
+    workflow_id: string;
+    squad?: string;
+    budget?: number;
+  }): Promise<LaunchToolResult> {
+    return this.call<LaunchToolResult>('hydra.workflow.launch', args);
+  }
+
+  /**
    * C5: File a cockpit_write audit envelope to TheEights via hydra.cockpit.audit.
    *
    * SPOOL-SAFE: if TheEights is offline, the Python tool spools the payload
@@ -401,6 +434,9 @@ export class HydraControlClient {
     }
   }
 }
+
+/** The bridge's one control-server client (resume, audit and live launch). */
+export const sharedHydraControlClient = new HydraControlClient();
 
 const isBusy = (e: unknown): boolean =>
   e instanceof Error && /busy executing a query/i.test(e.message);

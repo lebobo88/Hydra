@@ -4,16 +4,19 @@
  * Coverage:
  *   1. Input validation — rejects bad goal, bad squad slug, negative budget
  *   2. workflow_id is minted server-side; browser-supplied value is IGNORED
- *   3. argv construction has no shell metacharacters; --workflow-id is present
+ *   3. Dry-run argv has no shell metacharacters and no live flag; live launch
+ *      sends MCP args to the launcher and never spawns
  *   4. Live launch without a valid nonce → 403 NONCE_REQUIRED (route-level)
  *   5. Dry-run without a nonce → proceeds (nonce not required for dry-run)
  *   6. Nonce: issue, single-use, expiry
  *   7. CSRF required on both POST routes (csrfOk gate)
  *   8. write-whitelist: all 8 entries, isWriteAllowed, needsNonce
+ *   9. Live refusals, malformed successes, engine log path
+ *  10. POST /api/launch: 409 on refusal, 202 on start
  *
  * No real Hydra process is spawned — a fake spawner is injected via
- * _setSpawnerForTest(). No real HTTP port is bound — route logic is exercised
- * via the mock HTTP harness from bridge.test.ts patterns.
+ * _setSpawnerForTest() and a fake launcher via _setLaunchClientForTest().
+ * Route tests serve the exported handle() on an ephemeral loopback port.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -26,9 +29,15 @@ import {
   WINDOWS_DETACH_FLAGS,
   buildSpawnOptions,
   _setSpawnerForTest,
+  _setLaunchClientForTest,
   type SpawnResult,
   type DetachOptions,
 } from '../../server/launch.js';
+import type { LaunchToolResult, HydraControlClient } from '../../server/hydra-control-client.js';
+import { createServer, request, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   mintNonce,
   consumeNonce,
@@ -44,17 +53,36 @@ import {
   getWriteEntry,
 } from '../../server/write-whitelist.js';
 import { sessionToken } from '../../server/operator.js';
-import { csrfOk } from '../../server/index.js';
+import { csrfOk, handle, _setHydraControlForTest } from '../../server/index.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** Build a captured argv list via the fake spawner. */
-function buildFakeSpawner(captured: { cmd: string; argv: string[] }[]): ReturnType<typeof _setSpawnerForTest> extends void ? never : never {
-  // Return the SpawnFn shape
-  return undefined as never; // type trick — actual usage below
+type LaunchArgs = Parameters<HydraControlClient['launch']>[0];
+
+/** Inject a fake live launcher; returns the args of every call it received. */
+function stubLauncher(reply: (args: LaunchArgs) => unknown): LaunchArgs[] {
+  const received: LaunchArgs[] = [];
+  _setLaunchClientForTest({
+    launch: async (args) => {
+      received.push(args);
+      return reply(args) as LaunchToolResult;
+    },
+  });
+  return received;
+}
+
+/** A complete engine success for the given call. */
+function engineSuccess(args: LaunchArgs): LaunchToolResult {
+  return {
+    ok: true,
+    launched: true,
+    pid: 4242,
+    workflow_id: args.workflow_id,
+    log: `C:/repo/.hydra/${args.workflow_id}/run.log`,
+  };
 }
 
 /** Capture spawner: records calls and returns a fake pid. */
@@ -103,6 +131,19 @@ describe('launchWorkflow — input validation', () => {
   });
   afterEach(() => {
     _setSpawnerForTest(null);
+  });
+
+  it('bad live input throws and never reaches the launcher', async () => {
+    const received = stubLauncher(engineSuccess);
+    for (const bad of [
+      { goal: '', live: true },
+      { goal: 'ok', squads: 'eng;ls', live: true },
+      { goal: 'ok', budgetUsd: -1, live: true },
+    ]) {
+      await expect(launchWorkflow(bad)).rejects.toThrow(LaunchValidationError);
+    }
+    expect(received).toHaveLength(0);
+    _setLaunchClientForTest(null);
   });
 
   it('rejects empty goal string', async () => {
@@ -260,11 +301,18 @@ describe('launchWorkflow — argv construction', () => {
     expect(calls[0]!.argv).not.toContain('--live');
   });
 
-  it('argv includes --live for live launch', async () => {
+  it('live launch sends MCP args to the launcher and spawns nothing', async () => {
     const calls: Array<{ cmd: string; argv: string[] }> = [];
     _setSpawnerForTest(makeCaptureSpawner(calls));
-    await launchWorkflow({ goal: 'live test', live: true });
-    expect(calls[0]!.argv).toContain('--live');
+    const received = stubLauncher(engineSuccess);
+    const shellMeta = 'goal; rm -rf / ; echo "pwned"';
+
+    const result = await launchWorkflow({ goal: shellMeta, live: true });
+    _setLaunchClientForTest(null);
+
+    // No squad or budget keys when the caller supplied none.
+    expect(received).toStrictEqual([{ goal: shellMeta, workflow_id: result.workflow_id }]);
+    expect(calls).toHaveLength(0);
   });
 
   it('argv contains python -m hydra_core.cli run as the command head', async () => {
@@ -650,5 +698,253 @@ describe('buildSpawnOptions — production detach options (Reflexion fix)', () =
     if (process.platform === 'win32') {
       expect(opts.windowsCreationFlags).toBe(WINDOWS_DETACH_FLAGS);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Live launch: the engine decides; the bridge never spawns
+// ---------------------------------------------------------------------------
+
+describe('launchWorkflow — live launch goes through the engine', () => {
+  let spawns: Array<{ cmd: string; argv: string[] }>;
+
+  beforeEach(() => {
+    spawns = [];
+    _setSpawnerForTest(makeCaptureSpawner(spawns));
+  });
+  afterEach(() => {
+    _setSpawnerForTest(null);
+    _setLaunchClientForTest(null);
+  });
+
+  it('(a) refused-detached: engine fields are returned verbatim, 0 spawns', async () => {
+    const refusal = {
+      ok: false,
+      error: 'detached_disabled',
+      reason: 'no_authorization',
+      detail: 'detached launch is automation-only',
+      remediation: 'use plan/step/submit_host_result (attended)',
+    };
+    stubLauncher(() => refusal);
+
+    const result = await launchWorkflow({ goal: 'live', live: true });
+
+    expect(result).toStrictEqual({
+      status: 'refused',
+      workflow_id: expect.stringMatching(WORKFLOW_ID_RE),
+      error: refusal.error,
+      reason: refusal.reason,
+      detail: refusal.detail,
+      remediation: refusal.remediation,
+    });
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('(b) refused-arbitrary: an unknown code passes through, 0 spawns', async () => {
+    stubLauncher(() => ({ ok: false, error: 'zz_unknown_code_123', detail: 'x' }));
+
+    const result = await launchWorkflow({ goal: 'live', live: true });
+
+    expect(result).toStrictEqual({
+      status: 'refused',
+      workflow_id: expect.stringMatching(WORKFLOW_ID_RE),
+      error: 'zz_unknown_code_123',
+      detail: 'x',
+    });
+    expect(spawns).toHaveLength(0);
+  });
+
+  const without = (key: keyof LaunchToolResult) => (args: LaunchArgs): unknown => {
+    const reply: Record<string, unknown> = { ...engineSuccess(args) };
+    delete reply[key];
+    return reply;
+  };
+  const withField = (field: Record<string, unknown>) => (args: LaunchArgs): unknown => ({
+    ...engineSuccess(args),
+    ...field,
+  });
+
+  it.each<[string, (args: LaunchArgs) => unknown, string]>([
+    ['{ok:true} only', () => ({ ok: true }), 'launched'],
+    ['no launched', without('launched'), 'launched'],
+    ['launched:false', withField({ launched: false }), 'launched'],
+    ['pid missing', without('pid'), 'pid'],
+    ['pid 0', withField({ pid: 0 }), 'pid'],
+    ['pid -1', withField({ pid: -1 }), 'pid'],
+    ['pid 1.5', withField({ pid: 1.5 }), 'pid'],
+    ["pid '42'", withField({ pid: '42' }), 'pid'],
+    ['log missing', without('log'), 'log'],
+    ["log ''", withField({ log: '' }), 'log'],
+    ["log '   '", withField({ log: '   ' }), 'log'],
+    ['other workflow_id', withField({ workflow_id: 'other-id' }), 'workflow_id'],
+    ['ok missing', without('ok'), 'ok'],
+    ['ok:false without error', () => ({ ok: false }), 'error'],
+    ['null reply', () => null, 'reply'],
+  ])('(c) malformed success — %s', async (_name, reply, badField) => {
+    stubLauncher(reply);
+
+    const result = await launchWorkflow({ goal: 'live', live: true });
+
+    expect(result).toMatchObject({ status: 'refused', error: 'malformed_launch_result' });
+    expect((result as { detail: string }).detail).toContain(badField);
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('(d) authorized: started with the minted id and the engine log path', async () => {
+    const received = stubLauncher(engineSuccess);
+
+    const result = await launchWorkflow({
+      goal: 'ship it',
+      squads: 'engineering, executive',
+      budgetUsd: 12.5,
+      live: true,
+    });
+
+    const minted = result.workflow_id;
+    expect(received).toStrictEqual([
+      { goal: 'ship it', workflow_id: minted, squad: 'engineering,executive', budget: 12.5 },
+    ]);
+    expect(result).toStrictEqual({
+      status: 'started',
+      workflow_id: minted,
+      pid: 4242,
+      log: `C:/repo/.hydra/${minted}/run.log`,
+    });
+    expect((result as { log: string }).log).not.toBe(join(homedir(), '.hydra', minted, 'run.log'));
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('(e) client transport error is a refusal, 0 spawns', async () => {
+    stubLauncher(() => {
+      throw new Error('hydra_control child exited with code 1');
+    });
+
+    const result = await launchWorkflow({ goal: 'live', live: true });
+
+    expect(result).toMatchObject({
+      status: 'refused',
+      error: 'launch_transport_error',
+      detail: 'hydra_control child exited with code 1',
+    });
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('dry-run spawns locally without the live flag and never calls the launcher', async () => {
+    const received = stubLauncher(engineSuccess);
+
+    const result = await launchWorkflow({ goal: 'dry', live: false });
+
+    expect(result.status).toBe('started');
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]!.argv).not.toContain('--live');
+    expect(received).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 10. POST /api/launch — HTTP status and body
+// ---------------------------------------------------------------------------
+
+describe('POST /api/launch — live results', () => {
+  let server: Server;
+  let port: number;
+  let spawns: Array<{ cmd: string; argv: string[] }>;
+  let auditOk: boolean;
+
+  beforeEach(async () => {
+    spawns = [];
+    auditOk = true;
+    _setSpawnerForTest(makeCaptureSpawner(spawns));
+    _setHydraControlForTest({
+      audit: async () => ({ ok: auditOk }),
+    } as unknown as HydraControlClient);
+    server = createServer((req, res) => void handle(req, res));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+  });
+  afterEach(async () => {
+    _setSpawnerForTest(null);
+    _setLaunchClientForTest(null);
+    _setHydraControlForTest(null);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  function postLaunch(body: Record<string, unknown>): Promise<{ status: number; body: unknown }> {
+    return new Promise((resolve, reject) => {
+      const req = request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/api/launch',
+          method: 'POST',
+          headers: { 'x-hydra-token': sessionToken(), 'content-type': 'application/json' },
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (c: Buffer) => { data += c.toString(); });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(data) }));
+        },
+      );
+      req.on('error', reject);
+      req.end(JSON.stringify(body));
+    });
+  }
+
+  const liveBody = () => ({ goal: 'live', live: true, confirmNonce: mintNonce('launch').nonce });
+
+  it('(f) refusal answers 409 with the engine fields', async () => {
+    const engine = {
+      error: 'detached_disabled',
+      reason: 'no_authorization',
+      detail: 'd',
+      remediation: 'r',
+    };
+    stubLauncher(() => ({ ok: false, ...engine }));
+
+    const res = await postLaunch(liveBody());
+
+    expect(res.status).toBe(409);
+    expect(res.body).toStrictEqual({
+      refused: true,
+      workflow_id: expect.stringMatching(WORKFLOW_ID_RE),
+      ...engine,
+    });
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('(f) refusal carries audit:"degraded" when the audit failed', async () => {
+    auditOk = false;
+    stubLauncher(() => ({ ok: false, error: 'detached_disabled' }));
+
+    const res = await postLaunch(liveBody());
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ refused: true, audit: 'degraded' });
+  });
+
+  it('(f) authorized launch answers 202 with the engine log path', async () => {
+    const received = stubLauncher(engineSuccess);
+
+    const res = await postLaunch({ ...liveBody(), workflow_id: 'browser-chosen-id' });
+
+    const minted = received[0]!.workflow_id;
+    expect(minted).not.toBe('browser-chosen-id');
+    expect(res.status).toBe(202);
+    expect(res.body).toStrictEqual({
+      workflow_id: minted,
+      pid: 4242,
+      log: `C:/repo/.hydra/${minted}/run.log`,
+    });
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('a validation error stays 400 and never reaches the launcher', async () => {
+    const received = stubLauncher(engineSuccess);
+
+    const res = await postLaunch({ ...liveBody(), goal: '' });
+
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ code: 'INVALID_GOAL' });
+    expect(received).toHaveLength(0);
   });
 });
