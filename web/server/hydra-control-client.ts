@@ -111,6 +111,21 @@ export interface AuditArgs {
 }
 
 // ---------------------------------------------------------------------------
+// Transport errors
+// ---------------------------------------------------------------------------
+
+/**
+ * The tool request was never written to the child, so the engine cannot have
+ * acted on it. Any OTHER error from call() leaves the outcome unknown.
+ */
+export class HydraControlNotSentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HydraControlNotSentError';
+  }
+}
+
+// ---------------------------------------------------------------------------
 // HydraControlClient — stdio MCP child client
 // ---------------------------------------------------------------------------
 
@@ -210,7 +225,12 @@ export class HydraControlClient {
    * Args are merged with the fixed cockpit envelope — browser cannot override envelope fields.
    */
   async call<T = unknown>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
-    await this.ensureConnected();
+    try {
+      await this.ensureConnected();
+    } catch (e) {
+      // Child start or handshake failed: no tools/call has been written.
+      throw new HydraControlNotSentError(e instanceof Error ? e.message : String(e));
+    }
     return this.serialize<T>(async () => {
       try {
         return await this._callRaw<T>(tool, args);
@@ -362,7 +382,9 @@ export class HydraControlClient {
   }
 
   private send(method: string, params: Record<string, unknown>): Promise<unknown> {
-    if (!this.proc) return Promise.reject(new Error('hydra-control client not connected'));
+    if (!this.proc) {
+      return Promise.reject(new HydraControlNotSentError('hydra-control client not connected'));
+    }
     const id = this.nextId++;
     const payload = { jsonrpc: '2.0', id, method, params };
     return new Promise((resolve, reject) => {

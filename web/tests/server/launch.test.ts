@@ -19,7 +19,7 @@
  * Route tests serve the exported handle() on an ephemeral loopback port.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   launchWorkflow,
   LaunchValidationError,
@@ -33,7 +33,7 @@ import {
   type SpawnResult,
   type DetachOptions,
 } from '../../server/launch.js';
-import type { LaunchToolResult, HydraControlClient } from '../../server/hydra-control-client.js';
+import { HydraControlClient, type LaunchToolResult } from '../../server/hydra-control-client.js';
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
@@ -814,18 +814,66 @@ describe('launchWorkflow — live launch goes through the engine', () => {
     expect(spawns).toHaveLength(0);
   });
 
-  it('(e) client transport error is a refusal, 0 spawns', async () => {
-    stubLauncher(() => {
+  it('(e) child death after dispatch is unknown, not refused, 0 spawns', async () => {
+    const received = stubLauncher(() => {
       throw new Error('hydra_control child exited with code 1');
     });
 
     const result = await launchWorkflow({ goal: 'live', live: true });
 
-    expect(result).toMatchObject({
-      status: 'refused',
+    const minted = received[0]!.workflow_id;
+    expect(result).toStrictEqual({
+      status: 'unknown',
+      workflow_id: minted,
       error: 'launch_transport_error',
-      detail: 'hydra_control child exited with code 1',
+      detail:
+        `launch outcome unknown: the engine may have started workflow ${minted}; ` +
+        'check its status before retrying (hydra_control child exited with code 1)',
     });
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('(e) a real client timeout after the request is written is unknown', async () => {
+    const written: string[] = [];
+    const client = new HydraControlClient();
+    // A connected child that accepts the request and never replies.
+    Object.assign(client, {
+      proc: { stdin: { write: (line: string) => written.push(line) } },
+      handshakeComplete: true,
+    });
+    _setLaunchClientForTest(client);
+
+    vi.useFakeTimers();
+    try {
+      const pending = launchWorkflow({ goal: 'live', live: true });
+      await vi.advanceTimersByTimeAsync(15_000);
+      const result = await pending;
+
+      expect(written).toHaveLength(1);
+      const sent = JSON.parse(written[0]!) as { params: { arguments: { workflow_id: string } } };
+      expect(result).toMatchObject({
+        status: 'unknown',
+        workflow_id: sent.params.arguments.workflow_id,
+        error: 'launch_transport_error',
+      });
+      expect((result as { detail: string }).detail).toContain('timeout');
+      expect(spawns).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['handshake failure', { connect: async () => { throw new Error('handshake failed'); } }],
+    ['no child at send time', { connect: async () => {}, proc: null }],
+  ])('(e) a failure before dispatch stays a refusal — %s', async (_name, internals) => {
+    const client = new HydraControlClient();
+    Object.assign(client, internals);
+    _setLaunchClientForTest(client);
+
+    const result = await launchWorkflow({ goal: 'live', live: true });
+
+    expect(result).toMatchObject({ status: 'refused', error: 'launch_transport_error' });
     expect(spawns).toHaveLength(0);
   });
 
@@ -934,6 +982,25 @@ describe('POST /api/launch — live results', () => {
       workflow_id: minted,
       pid: 4242,
       log: `C:/repo/.hydra/${minted}/run.log`,
+    });
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('(f) a timeout after dispatch answers 504 outcome_unknown, not 409', async () => {
+    const received = stubLauncher(() => {
+      throw new Error('hydra-control: timeout waiting for response to tools/call (id=2)');
+    });
+
+    const res = await postLaunch(liveBody());
+
+    const minted = received[0]!.workflow_id;
+    expect(res.status).toBe(504);
+    expect(res.body).toStrictEqual({
+      refused: false,
+      outcome_unknown: true,
+      workflow_id: minted,
+      error: 'launch_transport_error',
+      detail: expect.stringContaining(`may have started workflow ${minted}`),
     });
     expect(spawns).toHaveLength(0);
   });

@@ -374,23 +374,43 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
 
-      const launchResp: Record<string, unknown> = result.status === 'refused'
-        ? {
+      let launchStatus: number;
+      let launchResp: Record<string, unknown>;
+      switch (result.status) {
+        case 'started':
+          launchStatus = 202;
+          launchResp = {
+            workflow_id: result.workflow_id,
+            pid: result.pid,
+            log: result.log,
+          };
+          break;
+        case 'refused':
+          launchStatus = 409;
+          launchResp = {
             refused: true,
             workflow_id: result.workflow_id,
             error: result.error,
             reason: result.reason,
             detail: result.detail,
             remediation: result.remediation,
-          }
-        : {
-            workflow_id: result.workflow_id,
-            pid: result.pid,
-            log: result.log,
           };
+          break;
+        case 'unknown':
+          // The engine may be running this workflow: neither refused nor started.
+          launchStatus = 504;
+          launchResp = {
+            refused: false,
+            outcome_unknown: true,
+            workflow_id: result.workflow_id,
+            error: result.error,
+            detail: result.detail,
+          };
+          break;
+      }
       // Surface audit degradation to caller (degraded-mode doctrine: surface, don't block)
       if (_launchAuditNote === 'degraded') launchResp['audit'] = 'degraded';
-      json(res, result.status === 'refused' ? 409 : 202, launchResp);
+      json(res, launchStatus, launchResp);
       return;
     }
 

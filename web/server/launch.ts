@@ -5,8 +5,10 @@
  *
  * LIVE launches (live === true) never spawn a process here. They call
  * hydra.workflow.launch on hydra_control, so the engine's detached-launch gate
- * decides. The result is 'started' only for a complete engine success;
- * everything else is 'refused'. There is no fallback spawn.
+ * decides. The result is 'started' only for a complete engine success. It is
+ * 'unknown' when the request may have reached the engine but no reply arrived
+ * (timeout, child death): the workflow may be running. Everything else is
+ * 'refused'. There is no fallback spawn.
  *
  * DRY-RUN launches spawn `python -m hydra_core.cli run` locally, without the
  * live flag. This path is UNGATED because a dry run dispatches nothing:
@@ -37,7 +39,11 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { findHydraRoot } from './hydra-root.js';
-import { sharedHydraControlClient, type HydraControlClient } from './hydra-control-client.js';
+import {
+  sharedHydraControlClient,
+  HydraControlNotSentError,
+  type HydraControlClient,
+} from './hydra-control-client.js';
 
 // ---------------------------------------------------------------------------
 // Validation alphabets — BYTE-IDENTICAL to hydra_control/server.py
@@ -235,7 +241,15 @@ export interface LaunchRefused {
   remediation?: string;
 }
 
-export type LaunchResult = LaunchStarted | LaunchRefused;
+/** No reply to a request that may have been delivered. Not a refusal. */
+export interface LaunchUnknown {
+  status: 'unknown';
+  workflow_id: string;
+  error: 'launch_transport_error';
+  detail: string;
+}
+
+export type LaunchResult = LaunchStarted | LaunchRefused | LaunchUnknown;
 
 function malformed(workflowId: string, detail: string): LaunchRefused {
   return { status: 'refused', workflow_id: workflowId, error: 'malformed_launch_result', detail };
@@ -282,7 +296,7 @@ function readLaunchReply(reply: unknown, workflowId: string): LaunchResult {
  * Launch a workflow. The workflow_id is minted server-side (uuid v4); the
  * browser never supplies it.
  *
- * Live: asks hydra_control to launch and returns 'started' or 'refused'.
+ * Live: asks hydra_control to launch; returns 'started', 'refused' or 'unknown'.
  * Dry-run: spawns a local detached `python -m hydra_core.cli run`.
  *
  * Throws LaunchValidationError on bad input (before any dispatch).
@@ -316,11 +330,22 @@ export async function launchWorkflow(input: LaunchInput): Promise<LaunchResult> 
         ...(budgetUsd !== null ? { budget: budgetUsd } : {}),
       });
     } catch (e) {
+      const cause = e instanceof Error ? e.message : String(e);
+      if (e instanceof HydraControlNotSentError) {
+        return {
+          status: 'refused',
+          workflow_id: workflowId,
+          error: 'launch_transport_error',
+          detail: cause,
+        };
+      }
       return {
-        status: 'refused',
+        status: 'unknown',
         workflow_id: workflowId,
         error: 'launch_transport_error',
-        detail: e instanceof Error ? e.message : String(e),
+        detail:
+          `launch outcome unknown: the engine may have started workflow ${workflowId}; ` +
+          `check its status before retrying (${cause})`,
       };
     }
     return readLaunchReply(reply, workflowId);
