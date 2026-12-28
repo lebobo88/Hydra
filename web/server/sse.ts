@@ -22,9 +22,11 @@
  *   trace  { ts, kind, workflow_id, ...kindSpecificFields }
  *            — raw trace record forwarded verbatim from trace.jsonl
  *   state  { workflow_id, phase, budget: { spent, cap, pct } | null,
- *             pending_hitl, tasks, envelope_count, verdict_count, updated_at }
+ *             pending_hitl, tasks, envelope_count, verdict_count, updated_at,
+ *             launch_outcome }
  *            — current workflow state; emitted on checkpoint mtime bump
- *   gate   { workflow_id, gate_node, reason, summary, options, default_option, expires_at }
+ *   gate   { workflow_id, gate_node, reason, summary, options, default_option, expires_at,
+ *             next_action }
  *            — derived from first non-null pending_hitl; emitted once per hitl surfacing
  *   ping   (SSE comment frame ":" — keeps connection + proxies alive)
  *   done   { workflow_id, phase }
@@ -57,6 +59,7 @@ import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { checkpointsReader } from './checkpoints-reader.js';
 import { findHydraRoot } from './hydra-root.js';
+import { KNOWN_PHASES } from './replay.js';
 
 // ---------------------------------------------------------------------------
 // Hydra root resolution (shared — see ./hydra-root.ts)
@@ -133,7 +136,14 @@ export interface StatePayload {
   envelope_count: number;
   verdict_count: number;
   updated_at: string | null;
+  launch_outcome: LaunchOutcome;
 }
+
+/** What a launched workflow has been confirmed to be doing. */
+export type LaunchOutcome =
+  | { kind: 'refused'; reason: 'plan_required'; next_action: string | null; summary: string | null }
+  | { kind: 'pending' }
+  | { kind: 'running' };
 
 export interface GatePayload {
   workflow_id: string;
@@ -143,6 +153,7 @@ export interface GatePayload {
   options: string[];
   default_option: string | null;
   expires_at: string | null;
+  next_action: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +185,8 @@ function deriveGatePayload(workflowId: string, pendingHitl: unknown): GatePayloa
       : [];
   return {
     workflow_id: workflowId,
-    gate_node: typeof hitl['node'] === 'string' ? hitl['node']
+    gate_node: typeof hitl['gate_node'] === 'string' ? hitl['gate_node']
+      : typeof hitl['node'] === 'string' ? hitl['node']
       : typeof hitl['interrupt_type'] === 'string' ? hitl['interrupt_type'] : null,
     reason: typeof hitl['reason'] === 'string' ? hitl['reason'] : null,
     summary: typeof hitl['summary'] === 'string' ? hitl['summary'] : null,
@@ -183,6 +195,7 @@ function deriveGatePayload(workflowId: string, pendingHitl: unknown): GatePayloa
       : typeof hitl['default'] === 'string' ? hitl['default'] : null,
     expires_at: typeof hitl['expires_at'] === 'string' ? hitl['expires_at']
       : typeof hitl['expires'] === 'string' ? hitl['expires'] : null,
+    next_action: typeof hitl['next_action'] === 'string' ? hitl['next_action'] : null,
   };
 }
 
@@ -199,6 +212,44 @@ export interface WorkflowStatus {
   envelope_count?: number;
   verdict_count?: number;
   updated_at?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Launch outcome classification
+// ---------------------------------------------------------------------------
+
+/**
+ * Phases that prove the planner has been passed: everything after 'planning' in
+ * KNOWN_PHASES, plus the engine's two spellings of 'judge' (HydraState.phase).
+ * Any other value, including one a newer engine adds, stays 'pending'.
+ */
+const PAST_PLANNER_PHASES: ReadonlySet<string> = new Set<string>([
+  ...KNOWN_PHASES.slice(KNOWN_PHASES.indexOf('planning') + 1),
+  'judge_per_squad',
+  'judge_synthesis',
+]);
+
+/**
+ * Classify a workflow_status for the launch UI. The engine raises
+ * plan_required asynchronously, so it is only visible here, after launch.
+ * 'done' and 'surfaced' are 'pending': a workflow can surface before the
+ * planner, and the UI shows terminal phases on their own.
+ */
+export function launchOutcome(status: WorkflowStatus): LaunchOutcome {
+  const hitl = status.pending_hitl && typeof status.pending_hitl === 'object'
+    ? (status.pending_hitl as Record<string, unknown>)
+    : null;
+  if (hitl?.['reason'] === 'plan_required') {
+    return {
+      kind: 'refused',
+      reason: 'plan_required',
+      next_action: typeof hitl['next_action'] === 'string' ? hitl['next_action'] : null,
+      summary: typeof hitl['summary'] === 'string' ? hitl['summary'] : null,
+    };
+  }
+  return typeof status.phase === 'string' && PAST_PLANNER_PHASES.has(status.phase)
+    ? { kind: 'running' }
+    : { kind: 'pending' };
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +492,7 @@ export function streamWorkflow(
         envelope_count: status.envelope_count ?? 0,
         verdict_count: status.verdict_count ?? 0,
         updated_at: status.updated_at ?? null,
+        launch_outcome: launchOutcome(status),
       };
       writeFrame(sseFrame('state', statePayload));
 
@@ -592,6 +644,7 @@ export async function pollWorkflow(
       envelope_count: status.envelope_count ?? 0,
       verdict_count: status.verdict_count ?? 0,
       updated_at: status.updated_at ?? null,
+      launch_outcome: launchOutcome(status),
     };
   } catch {
     // hydra-mem unreachable — return a degraded state
@@ -604,6 +657,7 @@ export async function pollWorkflow(
       envelope_count: 0,
       verdict_count: 0,
       updated_at: null,
+      launch_outcome: { kind: 'pending' },
     };
   }
 

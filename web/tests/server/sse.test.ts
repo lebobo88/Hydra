@@ -49,7 +49,9 @@ import {
   type FileWatcherFn,
   type TracePathResolver,
   type PollResult,
+  launchOutcome,
 } from '../../server/sse.js';
+import { KNOWN_PHASES } from '../../server/replay.js';
 import { CheckpointsReader } from '../../server/checkpoints-reader.js';
 import { WORKFLOW_ID_RE } from '../../server/launch.js';
 
@@ -736,5 +738,98 @@ describe('streamWorkflow — state re-pull on mtime change', () => {
     expect(laterFrames.some((f) => f.includes('event: state'))).toBe(true);
 
     try { rmSync(myTempDir, { recursive: true, force: true }); } catch { /**/ }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 13. Hydra#104 — async plan_required park and launch outcome
+// ---------------------------------------------------------------------------
+
+const PLAN_REQUIRED_STATUS: WorkflowStatus = {
+  phase: 'surfaced',
+  pending_hitl: {
+    reason: 'plan_required',
+    gate_node: 'planner',
+    summary: 'S',
+    next_action: 'NA-verbatim',
+    options: ['abort'],
+  },
+};
+
+/** Stream one status and return the parsed data of each named frame. */
+async function framesFor(status: WorkflowStatus): Promise<Record<string, Record<string, unknown>>> {
+  const dir = makeTempDir();
+  const wfId = `launch-${randomUUID().slice(0, 8)}`;
+  const tracePath = join(dir, 'trace.jsonl');
+  writeFileSync(tracePath, '', 'utf8');
+  const { res, frames } = fakeSseRes();
+  const { req, triggerClose } = fakeSseReq();
+  streamWorkflow(req, res, wfId, 0, mockStatusGetter(status), () => null, noopWatcher, makeResolver(wfId, tracePath));
+  await flushAsync();
+  triggerClose();
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /**/ }
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const frame of frames) {
+    const m = /^event: (\w+)\ndata: (.*)\n\n$/.exec(frame);
+    if (m) out[m[1]!] = JSON.parse(m[2]!) as Record<string, unknown>;
+  }
+  return out;
+}
+
+describe('launchOutcome', () => {
+  it('classifies a plan_required park as refused with next_action verbatim', () => {
+    expect(launchOutcome(PLAN_REQUIRED_STATUS)).toEqual({
+      kind: 'refused', reason: 'plan_required', next_action: 'NA-verbatim', summary: 'S',
+    });
+  });
+
+  it('a plan_required park wins over a past-planner phase', () => {
+    expect(launchOutcome({ ...PLAN_REQUIRED_STATUS, phase: 'dispatch' }).kind).toBe('refused');
+  });
+
+  it('dispatch with no park is running', () => {
+    expect(launchOutcome({ phase: 'dispatch', pending_hitl: null })).toEqual({ kind: 'running' });
+  });
+
+  const plannerIndex = KNOWN_PHASES.indexOf('planning');
+  it.each(KNOWN_PHASES.map((p, i) => [p, i <= plannerIndex ? 'pending' : 'running']))(
+    'KNOWN_PHASES %s is %s',
+    (phase, kind) => {
+      expect(launchOutcome({ phase }).kind).toBe(kind);
+    },
+  );
+
+  it.each(['judge_per_squad', 'judge_synthesis'])('engine phase %s is running', (phase) => {
+    expect(launchOutcome({ phase }).kind).toBe('running');
+  });
+
+  it.each([
+    null, undefined, '', 'plan', 'plan_judge', 'plan_gate', 'replanning', 'Dispatch',
+    'zz_new_phase', 'done', 'surfaced',
+  ])('unknown or unconfirmed phase %j stays pending', (phase) => {
+    expect(launchOutcome(phase === undefined ? {} : { phase }).kind).toBe('pending');
+  });
+});
+
+describe('streamWorkflow — launch_outcome and next_action frames', () => {
+  it('state frame carries the refusal and gate frame carries next_action + gate_node', async () => {
+    const frames = await framesFor(PLAN_REQUIRED_STATUS);
+    expect(frames['state']?.['launch_outcome']).toMatchObject({
+      kind: 'refused', next_action: 'NA-verbatim',
+    });
+    expect(frames['gate']).toMatchObject({ next_action: 'NA-verbatim', gate_node: 'planner' });
+  });
+
+  it('gate_node still resolves from node when gate_node is absent', async () => {
+    const frames = await framesFor({ phase: 'approval', pending_hitl: { node: 'approval' } });
+    expect(frames['gate']?.['gate_node']).toBe('approval');
+    expect(frames['gate']?.['next_action']).toBeNull();
+  });
+
+  it('poll state carries launch_outcome too', async () => {
+    const result = await pollWorkflow(
+      'launch-poll', 0, mockStatusGetter(PLAN_REQUIRED_STATUS), () => join(tmpdir(), randomUUID()),
+    );
+    expect(result.state.launch_outcome.kind).toBe('refused');
   });
 });
