@@ -38,7 +38,9 @@ from .judge import dispatch_judge, dispatch_judge_with_fallback, route_judge, lo
 from .judge.dispatcher import (
     CritiqueClient, JudgeDispatchError, NoOpCritiqueClient, _unjudgeable_verdict,
 )
+from .judge.policy import JudgePolicy
 from .judge.reflexion import MAX_RETRY_INDEX, effective_max_retry_index, package_retry
+from .judge.registry import get_rubric
 from .judge.schemas import JudgeVerdict
 from .strict_json import find_non_finite_field
 from .plan_artifact import sum_finite_budgets
@@ -354,8 +356,52 @@ def _verdict_outcome(record: dict) -> object:
     return None
 
 
-_LEGACY_GATE_RUBRIC_RE = re.compile(r"judge (?:verdict )?FAIL on rubric (\S+?)\.(?:\s|$)",
-                                    re.IGNORECASE)
+# Matched at the start only: the gate's own opening words name what it showed.
+# The same words quoted later, inside a model-written critique, name nothing.
+_LEGACY_GATE_RUBRIC_RE = re.compile(
+    r"(Per-squad judge|Judge verdict) FAIL on rubric (\S+?)\.(?:\s|$)")
+_LEGACY_GATE_OPENING = {"judge_per_squad": "Per-squad judge",
+                        "judge_synthesis": "Judge verdict"}
+
+
+def _verdict_id(value: object) -> str | None:
+    """A verdict id that can identify one verdict, else None. A missing id
+    must never become the string "None" and match another missing id."""
+    text = "" if value is None else str(value)
+    return text if text.strip() and text != "None" else None
+
+
+def _fail_must_gate(verdict: dict[str, Any], policy: JudgePolicy) -> bool:
+    """The one severity check for judge gates.
+
+    A `fail` gates when its rubric is HITL-severity, or cannot be classified:
+    not a non-empty stripped string, or unknown to the rubric registry. A
+    registered rubric outside `hitl_on_fail` does not gate.
+    """
+    if verdict.get("outcome") != "fail":
+        return False
+    rubric = verdict.get("rubric_id")
+    if not isinstance(rubric, str) or not rubric or rubric != rubric.strip():
+        return True
+    if policy.is_hitl_severity(rubric):
+        return True
+    try:
+        get_rubric(rubric)
+    except KeyError:
+        return True
+    return False
+
+
+def _reject_only_if_uncoverable(gate: dict[str, Any]) -> None:
+    """A judge gate that covers no verdict cannot be overridden: approving it
+    would cover nothing and the same gate would open again."""
+    if gate["verdict_ids"]:
+        return
+    gate["options"] = ["reject"]
+    gate["default_option"] = "reject"
+    gate["summary"] = (
+        "Malformed verdict record; it cannot be overridden. Reject this run "
+        "and re-run it. " + gate["summary"])
 
 
 def _legacy_gate_coverage(
@@ -366,25 +412,34 @@ def _legacy_gate_coverage(
     Such a gate named one `fail` verdict, by rubric only: the first on that
     rubric for `judge_per_squad`, the newest for `judge_synthesis`. Only
     verdicts that already existed when the gate was filed are eligible, so a
-    later failure is never covered. Anything unreadable covers nothing.
+    later failure is never covered. Anything unreadable covers nothing: the
+    filing time is the gate's own `created_at` (never the resolution time),
+    and a same-rubric failure of unknown age makes "which one" unanswerable.
     """
     def _when(value: object) -> datetime | None:
         try:
-            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         except ValueError:
             return None
+        return when if when.tzinfo is not None else None
 
-    named = _LEGACY_GATE_RUBRIC_RE.search(str(entry.get("summary") or ""))
-    filed = _when(entry.get("created_at") or entry.get("resolved_at"))
-    if named is None or filed is None or filed.tzinfo is None:
+    named = _LEGACY_GATE_RUBRIC_RE.match(str(entry.get("summary") or ""))
+    filed = _when(entry.get("created_at"))
+    if (named is None or filed is None
+            or named.group(1) != _LEGACY_GATE_OPENING.get(str(entry.get("gate_node")))):
         return []
-    matches = []
+    matches: list[dict[str, Any]] = []
     for v in verdicts:
+        if v.get("outcome") != "fail" or v.get("rubric_id") != named.group(2):
+            continue
         made = _when(v.get("created_at"))
-        if (v.get("outcome") == "fail" and v.get("rubric_id") == named.group(1)
-                and made is not None and made.tzinfo is not None and made <= filed):
-            matches.append(str(v.get("id")))
-    return matches[-1:] if entry.get("gate_node") == "judge_synthesis" else matches[:1]
+        if made is None:
+            return []
+        if made <= filed:
+            matches.append(v)
+    shown = matches[-1:] if entry.get("gate_node") == "judge_synthesis" else matches[:1]
+    # Sliced first: an id-less shown verdict never passes coverage to the next.
+    return [vid for v in shown if (vid := _verdict_id(v.get("id")))]
 
 
 def _overridden_verdict_ids(
@@ -396,9 +451,9 @@ def _overridden_verdict_ids(
     the resume path spreads that gate into its `hitl_history` entry. Approving
     the gate (with `approve_override` or no option, as /hydra:approve sends)
     or force-dispatching past it overrides exactly those verdicts, so a later
-    judge pass does not open the same gate again. Reject and abort override
-    nothing. A gate filed before `verdict_ids` existed is read through
-    `_legacy_gate_coverage`.
+    judge pass does not open the same gate again. Reject, abort, any other
+    option and an entry that records no option override nothing. A gate filed
+    before `verdict_ids` existed is read through `_legacy_gate_coverage`.
     """
     ids: set[str] = set()
     for entry in hitl_history or []:
@@ -406,11 +461,13 @@ def _overridden_verdict_ids(
                 and entry.get("reason") == "policy_breach"
                 and entry.get("gate_node") in ("judge_per_squad", "judge_synthesis")
                 and entry.get("resolution") in ("approve", "force-dispatch")
-                and entry.get("option") not in ("abort", "reject")):
-            if "verdict_ids" in entry:
-                ids.update(str(i) for i in entry["verdict_ids"] or [])
-            else:
+                and "option" in entry
+                and entry["option"] in (None, "approve_override")):
+            if "verdict_ids" not in entry:
                 ids.update(_legacy_gate_coverage(entry, verdicts))
+            elif isinstance(entry["verdict_ids"], list):
+                ids.update(vid for i in entry["verdict_ids"]
+                           if (vid := _verdict_id(i)))
     return ids
 
 
@@ -3645,7 +3702,8 @@ def build_supervisor(
         attended_revise: list[tuple[dict, dict]] = []
         overridden = _overridden_verdict_ids(state.hitl_history, state.verdicts)
         skeleton_ids: list[str] = []  # this pass's NoOp skeleton verdicts
-        earlier_skeletons = set(state.skeleton_verdict_ids)
+        earlier_skeletons = {
+            vid for i in state.skeleton_verdict_ids if (vid := _verdict_id(i))}
 
         def _substantive_revises(env: dict, verdicts: list[dict]) -> list[dict]:
             """`revise` verdicts on an attended envelope that must gate.
@@ -3717,8 +3775,7 @@ def build_supervisor(
                 continue
             if _verdict_outcome(prior) == "unjudgeable" and unjudgeable_hit is None:
                 unjudgeable_hit = prior
-            if (prior.get("outcome") == "fail"
-                    and judge_policy.is_hitl_severity(prior.get("rubric_id", ""))
+            if (_fail_must_gate(prior, judge_policy)
                     and str(prior.get("id")) not in overridden):
                 breach = prior
                 break
@@ -3873,9 +3930,7 @@ def build_supervisor(
 
             # (3) HITL escalation per envelope.
             severity_fail = next(
-                (v for v in env_verdicts
-                 if v.get("outcome") == "fail"
-                 and judge_policy.is_hitl_severity(v.get("rubric_id", ""))),
+                (v for v in env_verdicts if _fail_must_gate(v, judge_policy)),
                 None,
             )
             if severity_fail and breach is None:
@@ -3952,19 +4007,22 @@ def build_supervisor(
 
         def _covered_verdict_ids(env_id: object) -> list[str]:
             """Every verdict on one envelope that would gate: what an
-            operator overrides by approving that envelope's gate."""
+            operator overrides by approving that envelope's gate.
+
+            With no envelope id there is no "one envelope": cover nothing."""
+            if not env_id:
+                return []
             verdicts = state.verdicts + new_verdicts + retry_verdicts
             env = next((e for e in state.envelopes
                         if str(e.get("id")) == str(env_id)), {})
             ids = [
                 str(v.get("id")) for v in verdicts
                 if str(v.get("target_envelope_id")) == str(env_id)
-                and v.get("outcome") == "fail"
-                and judge_policy.is_hitl_severity(v.get("rubric_id", ""))
+                and _fail_must_gate(v, judge_policy)
                 and str(v.get("id")) not in overridden
             ]
             ids += [str(v.get("id")) for v in _substantive_revises(env, verdicts)]
-            return ids
+            return [vid for i in ids if (vid := _verdict_id(i))]
 
         # R3-tail: also scan the just-completed retry verdicts. If a retry
         # envelope's own re-judge came back `revise`, the next pass would need
@@ -4070,6 +4128,7 @@ def build_supervisor(
             hitl_dict = hitl.model_dump(mode="json")
             hitl_dict["gate_node"] = "judge_per_squad"  # C2 dedupe key half
             hitl_dict["verdict_ids"] = covered
+            _reject_only_if_uncoverable(hitl_dict)
             eights.hitl_request(hitl_dict, gate_node="judge_per_squad")
             out["pending_hitl"] = hitl_dict
             out["phase"] = "surfaced"
@@ -4103,6 +4162,7 @@ def build_supervisor(
                 vid for env, _ in attended_revise
                 for vid in _covered_verdict_ids(env.get("id"))
             ]
+            _reject_only_if_uncoverable(hitl_dict)
             eights.hitl_request(hitl_dict, gate_node="judge_per_squad")
             out["pending_hitl"] = hitl_dict
             out["phase"] = "surfaced"
@@ -4592,9 +4652,7 @@ def build_supervisor(
 
         # HITL escalation: any fail on a high-severity rubric surfaces.
         breach = next(
-            (v for v in verdicts
-             if v.get("outcome") == "fail"
-             and judge_policy.is_hitl_severity(v.get("rubric_id", ""))),
+            (v for v in verdicts if _fail_must_gate(v, judge_policy)),
             None,
         )
         out: dict[str, Any] = {"verdicts": verdicts, "phase": "postcheck"}
@@ -4653,10 +4711,11 @@ def build_supervisor(
             hitl_dict = hitl.model_dump(mode="json")
             hitl_dict["gate_node"] = "judge_synthesis"  # C2 dedupe key half
             hitl_dict["verdict_ids"] = [
-                str(v.get("id")) for v in verdicts
-                if v.get("outcome") == "fail"
-                and judge_policy.is_hitl_severity(v.get("rubric_id", ""))
+                vid for v in verdicts
+                if _fail_must_gate(v, judge_policy)
+                and (vid := _verdict_id(v.get("id")))
             ]
+            _reject_only_if_uncoverable(hitl_dict)
             eights.hitl_request(hitl_dict, gate_node="judge_synthesis")
             out["pending_hitl"] = hitl_dict
             out["phase"] = "surfaced"

@@ -727,3 +727,290 @@ def test_legacy_coverage_excludes_verdicts_made_after_the_gate() -> None:
                  "summary": "Judge verdict FAIL on rubric r@1. Critique: x"}
     assert _overridden_verdict_ids([synthesis], [shown, second, later]) == {"second"}
     assert _overridden_verdict_ids([{**entry, "verdict_ids": []}], [shown]) == set()
+
+
+# -- missing or unreadable fields cover nothing --------------------------------
+
+def _entry(**over) -> dict:
+    return {
+        "reason": "policy_breach", "gate_node": "judge_per_squad",
+        "resolution": "approve", "option": None,
+        "summary": "Per-squad judge FAIL on rubric r@1. Critique: x",
+        "created_at": "2026-01-01T12:00:00Z",
+        "resolved_at": "2026-01-02T00:00:00Z", **over,
+    }
+
+
+def _fail(vid: object = "v", at: object = "2026-01-01T11:00:00Z") -> dict:
+    return {"id": vid, "outcome": "fail", "rubric_id": "r@1", "created_at": at}
+
+
+def _covered(entry: dict, *verdicts: dict) -> set[str]:
+    from hydra_core.supervisor import _overridden_verdict_ids
+
+    return _overridden_verdict_ids([entry], list(verdicts))
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize("created_at", [
+    _ABSENT, "", None, "not-a-time", "2026-01-01T12:00:00",
+], ids=["missing", "empty", "null", "unparseable", "naive"])
+def test_legacy_gate_without_a_filing_time_covers_nothing(created_at) -> None:
+    entry = _entry(created_at=created_at)
+    if created_at is _ABSENT:
+        del entry["created_at"]
+    unseen = _fail("unseen-later-failure", "2026-01-01T18:00:00Z")
+
+    assert _covered(entry, unseen) == set()
+
+
+@pytest.mark.parametrize("summary", [
+    "Per-squad judge REVISE on 1 attended result(s). Critique: the earlier "
+    "Per-squad judge FAIL on rubric r@1. was not addressed",
+    "Judge verdict FAIL on rubric r@1. Critique: x",  # the other gate's words
+], ids=["quoted-in-critique", "other-gate"])
+def test_legacy_coverage_reads_only_the_gates_own_opening(summary) -> None:
+    assert _covered(_entry(summary=summary), _fail()) == set()
+
+
+@pytest.mark.parametrize("at", ["", "2026-01-01T11:00:00"], ids=["empty", "naive"])
+def test_legacy_coverage_never_skips_past_a_failure_of_unknown_age(at) -> None:
+    assert _covered(_entry(), _fail("shown", at), _fail("not-shown")) == set()
+
+
+@pytest.mark.parametrize("vid", [None, "", "None"])
+def test_legacy_coverage_of_an_id_less_verdict_is_empty(vid) -> None:
+    assert _covered(_entry(), _fail(vid), _fail("not-shown")) == set()
+
+
+@pytest.mark.parametrize("listed", [[None, "None", ""], "abc", 7],
+                         ids=["id-less", "string", "number"])
+def test_unusable_verdict_ids_cover_nothing(listed) -> None:
+    assert _covered(_entry(verdict_ids=listed), _fail()) == set()
+
+
+@pytest.mark.parametrize("option", [
+    _ABSENT, "", "Reject", "acknowledge", "accept_partial",
+], ids=["missing", "empty", "Reject", "acknowledge", "accept_partial"])
+def test_only_a_recorded_override_option_overrides(option) -> None:
+    entry = _entry(option=option, verdict_ids=["v"])
+    if option is _ABSENT:
+        del entry["option"]
+
+    assert _covered(entry, _fail()) == set()
+
+
+@pytest.mark.parametrize("over", [
+    {"reason": "over_budget"}, {"reason": None},
+    {"gate_node": "postcheck"}, {"gate_node": None},
+    {"resolution": "reject"}, {"resolution": None},
+    {"option": "abort"},
+])
+def test_non_judge_resolutions_override_nothing(over) -> None:
+    assert _covered(_entry(verdict_ids=["v"], **over), _fail()) == set()
+
+
+@pytest.mark.parametrize("rubric", [
+    "constitution-alignment@1",  # the rubric the gate's shown verdict failed
+    "financial-hardcoding@1",    # the shown verdict is gone: only the later one
+], ids=["shown-still-in-state", "only-the-later-one"])
+@pytest.mark.parametrize("created_at", [_ABSENT, ""], ids=["missing", "empty"])
+def test_legacy_gate_without_filing_time_keeps_the_later_fail_gating(
+        hermetic, monkeypatch, rubric, created_at) -> None:
+    """Real resume CLI: a failure recorded after the gate was filed, but before
+    it was approved, must still be in front of the operator."""
+    wf, legacy = _legacy_fail_gate(monkeypatch)
+    target = str(_record(_state(wf), "executive")["id"])
+    legacy["summary"] = legacy["summary"].replace(
+        "constitution-alignment@1", rubric)
+    if created_at is _ABSENT:
+        del legacy["created_at"]
+    else:
+        legacy["created_at"] = created_at
+    later = _claimed_skeleton_verdict(
+        wf, target, outcome="fail", rubric_id=rubric)
+    sup, config = _open(wf)
+    sup.update_state(config, {"pending_hitl": legacy, "verdicts": [later]})
+
+    _resume_cli(monkeypatch, wf, "--action", "approve", "--gate-only")
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "pending_hitl", payload
+    state = _state(wf)
+    fails = {str(v["id"]) for v in state.verdicts
+             if v.get("outcome") == "fail"
+             and str(v.get("target_envelope_id")) == target}
+    assert later["id"] in fails
+    # The approval covered nothing, so every failure is in front of them again.
+    assert set(payload["pending_hitl"]["verdict_ids"]) == fails
+    assert state.attended_finalized_record_id is None
+
+
+def _finalize_with_verdicts(monkeypatch, *overrides: dict, **state) -> dict:
+    """Finalize with verdicts already in state on the executive result. A None
+    override removes that key, as a damaged checkpoint would."""
+    _inject_critic(monkeypatch)
+    wf, _tasks = _seed_workflow()
+    envelopes, _artifacts = cli._materialize_attended_results(_state(wf))
+    executive = next(e for e in envelopes if e["origin_squad"] == "executive")
+    verdicts = []
+    for over in overrides:
+        verdict = _claimed_skeleton_verdict(wf, executive["id"])
+        verdict.update(over)
+        verdicts.append({k: v for k, v in verdict.items() if v is not None})
+    sup, config = _open(wf)
+    sup.update_state(
+        config, {"envelopes": envelopes, "verdicts": verdicts, **state},
+        as_node="judge_per_squad")
+    _rc, payload = _finalize(wf)
+    return payload
+
+
+def test_fail_with_no_rubric_gates(hermetic, monkeypatch) -> None:
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"outcome": "fail", "rubric_id": None})
+
+    assert payload["status"] == "pending_hitl", payload
+    assert len(payload["pending_hitl"]["verdict_ids"]) == 1
+
+
+def test_gate_never_records_an_id_less_verdict(hermetic, monkeypatch) -> None:
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"outcome": "fail", "id": None})
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["verdict_ids"] == []
+
+
+def test_gate_with_no_target_covers_nothing(hermetic, monkeypatch) -> None:
+    over = {"outcome": "fail", "target_envelope_id": None}
+    payload = _finalize_with_verdicts(monkeypatch, over, over)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["verdict_ids"] == []
+
+
+def test_id_less_skeleton_record_does_not_hide_an_id_less_revise(
+        hermetic, monkeypatch) -> None:
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"id": None}, skeleton_verdict_ids=["None"])
+
+    assert payload["status"] == "pending_hitl", payload
+    assert "REVISE" in payload["pending_hitl"]["summary"], payload
+
+
+# -- rubrics the severity check cannot classify --------------------------------
+
+_UNCLASSIFIABLE = [
+    "   ", 7, ["x"], "unknown@1", " constitution-alignment@1", "",
+]
+_UNCLASSIFIABLE_IDS = [
+    "blank", "number", "list", "unregistered", "unstripped", "empty"]
+
+
+@pytest.mark.parametrize("rubric", _UNCLASSIFIABLE, ids=_UNCLASSIFIABLE_IDS)
+def test_stored_fail_with_unclassifiable_rubric_gates(
+        hermetic, monkeypatch, rubric) -> None:
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"outcome": "fail", "rubric_id": rubric})
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["gate_node"] == "judge_per_squad"
+    assert len(payload["pending_hitl"]["verdict_ids"]) == 1
+    assert payload["pending_hitl"]["options"] == ["approve_override", "reject"]
+
+
+def test_stored_fail_on_a_registered_low_severity_rubric_does_not_gate(
+        hermetic, monkeypatch) -> None:
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"outcome": "fail", "rubric_id": "brand-consistency@1"})
+
+    assert payload["status"] == "finalized", payload
+
+
+def _damage_fresh_verdicts(monkeypatch, origin: str, **damage) -> None:
+    """Damage the verdicts the judge node gets back for one origin's results."""
+    from hydra_core import supervisor
+
+    real = supervisor.dispatch_judge_with_fallback
+
+    def damaged(**kw):
+        verdict, attempts = real(**kw)
+        if kw["envelope"].get("origin_squad") == origin:
+            verdict = verdict.model_copy(update=damage)
+        return verdict, attempts
+
+    monkeypatch.setattr(supervisor, "dispatch_judge_with_fallback", damaged)
+
+
+def _fresh_gate(monkeypatch, gate: str, **damage) -> tuple[str, dict]:
+    """Finalize into a fail gate at `gate` built from damaged fresh verdicts."""
+    from uuid import uuid4
+
+    if gate == "judge_per_squad":
+        critic = _PerSquadCritic({"executive": "fail"})
+        monkeypatch.setattr(cli, "_finalize_critique_client", lambda _d: critic)
+        _damage_fresh_verdicts(monkeypatch, "executive", **damage)
+        wf, _tasks = _seed_workflow()
+    else:
+        _inject_critic(monkeypatch, "fail")
+        _damage_fresh_verdicts(monkeypatch, "hydra", **damage)
+        wf = str(uuid4())
+        sup, config = _open(wf)
+        sup.update_state(config, HydraState(
+            workflow_id=wf, root_goal="no squad results",
+            phase="synthesis").model_dump(mode="json"), as_node="judge_per_squad")
+    _rc, payload = _finalize(wf)
+    return wf, payload
+
+
+_GATES = ["judge_per_squad", "judge_synthesis"]
+
+
+@pytest.mark.parametrize("gate", _GATES)
+@pytest.mark.parametrize("rubric", [["x"], "unknown@1"],
+                         ids=["list", "unregistered"])
+def test_fresh_fail_with_unclassifiable_rubric_gates(
+        hermetic, monkeypatch, gate, rubric) -> None:
+    _wf, payload = _fresh_gate(monkeypatch, gate, rubric_id=rubric)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["gate_node"] == gate
+    assert payload["pending_hitl"]["options"] == ["approve_override", "reject"]
+
+
+# -- a gate that covers nothing can only be rejected ---------------------------
+
+def _uncoverable_gate(monkeypatch, kind: str) -> tuple[str, dict]:
+    if kind == "judge_synthesis":
+        return _fresh_gate(monkeypatch, kind, id=None)
+    outcome = "fail" if kind == "per_squad_fail" else "revise"
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"outcome": outcome, "id": None})
+    return str(payload["pending_hitl"]["workflow_id"]), payload
+
+
+@pytest.mark.parametrize(
+    "kind", ["per_squad_fail", "attended_revise", "judge_synthesis"])
+def test_uncoverable_gate_offers_only_reject_and_rejecting_ends_the_run(
+        hermetic, monkeypatch, kind) -> None:
+    wf, payload = _uncoverable_gate(monkeypatch, kind)
+
+    assert payload["status"] == "pending_hitl", payload
+    gate = payload["pending_hitl"]
+    assert gate["verdict_ids"] == []
+    assert gate["options"] == ["reject"]
+    assert gate["default_option"] == "reject"
+    assert "cannot be overridden" in gate["summary"]
+    assert "re-run" in gate["summary"]
+
+    _resume_cli(monkeypatch, wf, "--action", "reject", "--gate-only")
+    for _ in range(2):  # no loop: the same terminal answer every time
+        _rc, payload = _finalize(wf)
+        assert payload["status"] == "workflow_terminal", payload
+    state = _state(wf)
+    assert state.phase == "surfaced"
+    assert state.pending_hitl is None
+    assert state.attended_finalized_record_id is None

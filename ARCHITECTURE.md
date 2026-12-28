@@ -112,10 +112,13 @@ The engine does not re-dispatch host-produced work: a `revise` on it opens a
 `policy_breach` gate, unless the verdict is the engine's own skeleton. That is
 recorded by the judge node in `HydraState.skeleton_verdict_ids`; nothing inside
 a verdict dict or a critique response can claim it. A judge gate records the
-`verdict_ids` it covers, and approving it (`hitl_history`) stops those verdicts
-from gating again. A gate filed without `verdict_ids` covers only the one
-`fail` verdict it named (by rubric), and only if that verdict existed when the
-gate was filed.
+`verdict_ids` it covers, and approving it (`hitl_history`, with no option or
+`approve_override`) stops those verdicts from gating again. A gate filed
+without `verdict_ids` covers only the one `fail` verdict it named (by rubric),
+and only if that verdict existed when the gate was filed. A missing or
+unreadable field covers nothing; a `fail` whose rubric is missing, malformed or
+unknown to the registry gates. A judge gate that covers no usable verdict offers
+only `reject`: the run is rejected and re-run.
 
 The gate wins: while any HITL gate is pending, including one `postcheck`
 filed, finalize returns it (`status: "pending_hitl"`), persists no
