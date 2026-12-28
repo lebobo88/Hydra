@@ -168,7 +168,9 @@ def test_sign_verify_roundtrip(child):
     r2 = _verifier().verify(sanitised, TOOL_NAME, ARGS)
     assert r2.ok and r2.claims["child_session"] is child
     assert gi.expected_tool_names(TOOL_NAME) == (
-        "mcp__hydra_gateway__gateway.health", "mcp__hydra_gateway__gateway_health")
+        "mcp__hydra_gateway__gateway.health", "mcp__hydra_gateway__gateway_health",
+        "mcp__plugin_hydra_hydra_gateway__gateway.health",
+        "mcp__plugin_hydra_hydra_gateway__gateway_health")
 
 
 def _flip(s, **over):

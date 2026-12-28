@@ -539,6 +539,10 @@ def _handle_post(
 # byte-for-byte parity; the hook must stay stdlib-only.
 
 GATEWAY_TOOL_PREFIX: str = "mcp__hydra_gateway__"
+GATEWAY_PLUGIN_TOOL_PREFIX: str = "mcp__plugin_hydra_hydra_gateway__"
+# Mirrors hydra_core.tool_names.GATEWAY_PREFIX_RE (Hydra#272): both forms.
+GATEWAY_PREFIX_RE: re.Pattern[str] = re.compile(
+    r"^mcp__(?:plugin_[A-Za-z0-9_-]+?_)?hydra_gateway__")
 GATEWAY_SERVER_NAME: str = "hydra_gateway"
 STAMP_FIELD: str = "_hydra_ctx"
 IDENTITY_MODE_ENV: str = "HYDRA_GATEWAY_IDENTITY_MODE"
@@ -762,6 +766,7 @@ def _handle_gateway_pre(
     payload: dict[str, Any], tool_name: str, environ: Any,
 ) -> int:
     """Stamp (or strip) ``_hydra_ctx`` on a ``mcp__hydra_gateway__*`` call.
+    Plugin-form calls arrive here too but stay unbound (Hydra#272/#273).
     Any exception -> stderr note + exit 2 (the hooks.json entry is
     ``onFailure: block``). Never prints key material."""
     try:
@@ -882,9 +887,11 @@ _CURATED_READONLY_MCP_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _cc_visible(server: str, tool: str) -> tuple[str, str]:
+def _cc_visible(server: str, tool: str) -> tuple[str, str, str]:
+    """Direct, gateway and 'hydra' plugin forms."""
     t = tool.replace(".", "_").replace("-", "_")
-    return f"mcp__{server}__{t}", f"{GATEWAY_TOOL_PREFIX}{server}__{t}"
+    return (f"mcp__{server}__{t}", f"{GATEWAY_TOOL_PREFIX}{server}__{t}",
+            f"{GATEWAY_PLUGIN_TOOL_PREFIX}{server}__{t}")
 
 
 READONLY_TOOL_NAMES: frozenset[str] = frozenset(
@@ -1442,7 +1449,7 @@ def main(
 
         tool_name = payload.get("tool_name")
         if (mode == "pre" and isinstance(tool_name, str)
-                and tool_name.startswith(GATEWAY_TOOL_PREFIX)):
+                and GATEWAY_PREFIX_RE.match(tool_name)):
             return _handle_gateway_pre(payload, tool_name, environ)
 
         root_raw = environ.get("CLAUDE_PROJECT_DIR")

@@ -8993,6 +8993,8 @@ def _cmd_gateway_migrate_hooks(args) -> int:
         # Naturally idempotent: every migrated form starts with
         # "mcp__hydra_gateway__", which never contains an un-migrated
         # "mcp__<backend>__" substring, so no "already migrated" guard needed.
+        # The plugin form ("mcp__plugin_<plugin>_hydra_gateway__...") contains
+        # none either, so it is left untouched (Hydra#272).
         occurrences = raw.count(old)
         if occurrences:
             raw = raw.replace(old, new)
