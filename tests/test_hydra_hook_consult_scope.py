@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from hydra_core import consult, consult_scope, head_registry
+from hydra_core import consult, consult_scope, head_registry, tool_names
 from hydra_core.head_registry import HeadResolution
 
 REPO = Path(__file__).resolve().parents[1]
@@ -369,7 +369,7 @@ def test_hooks_json_scope_entry():
         for h in g["hooks"]:
             if "hydra_hook.py" in h["command"] and h["command"].rstrip().endswith(" scope"):
                 found.append((g, h))
-            elif "hydra_hook.py" in h["command"] and g.get("matcher", "").startswith("^mcp__hydra_gateway"):
+            elif "hydra_hook.py" in h["command"] and g.get("matcher") == "^" + tool_names.GATEWAY_PREFIX_FRAGMENT + ".+$":
                 stamp.append((g, h))
     assert len(found) == 1 and stamp
     g, h = found[0]

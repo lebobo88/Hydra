@@ -14,7 +14,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from hydra_core import dispatch_seam, gateway_identity as gi
+from hydra_core import dispatch_seam, gateway_identity as gi, tool_names
 
 REPO = Path(__file__).resolve().parents[1]
 HOOK_PATH = REPO / "plugins" / "hydra" / "hooks" / "hydra_hook.py"
@@ -25,7 +25,7 @@ key_env = "HYDRA_GATEWAY_IDENTITY_KEY_PATH"
 sources_env = "HYDRA_GATEWAY_MCP_SOURCES"
 mode_env = "HYDRA_GATEWAY_IDENTITY_MODE"
 child_env = "CLAUDE_CODE_CHILD_SESSION"
-gw_matcher = "^mcp__hydra_gateway__.+$"
+gw_matcher = "^" + tool_names.GATEWAY_PREFIX_FRAGMENT + ".+$"
 allowed_expects = {"orchestrator", "subagent", "unbound", "not_gateway"}
 FIXTURE_NAMES = sorted(p.stem for p in FIXTURE_DIR.glob("*.json"))
 sentinel = "sentinel-7f3a"

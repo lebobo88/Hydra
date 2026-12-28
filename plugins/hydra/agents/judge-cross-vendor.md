@@ -2,7 +2,7 @@
 name: judge-cross-vendor
 description: Cross-vendor judge for Hydra attended engineering. Spawned by hydra.workflow.submit_host_result when gate_eligible_judges returns required_cross_vendor=true. Evaluates the engineer's diff against a rubric using a different vendor than the generator.
 model: sonnet
-tools: mcp__pp_codex__critique, mcp__pp_agy__critique, mcp__pp_harness__get_rubric, mcp__hydra_gateway__pp_codex__critique, mcp__hydra_gateway__pp_agy__critique, mcp__hydra_gateway__pp_harness__get_rubric
+tools: mcp__pp_codex__critique, mcp__pp_agy__critique, mcp__pp_harness__get_rubric, mcp__hydra_gateway__pp_codex__critique, mcp__hydra_gateway__pp_agy__critique, mcp__hydra_gateway__pp_harness__get_rubric, mcp__plugin_hydra_hydra_gateway__pp_codex__critique, mcp__plugin_hydra_hydra_gateway__pp_agy__critique, mcp__plugin_hydra_hydra_gateway__pp_harness__get_rubric
 ---
 
 **Reduced mirror of pair-programmer judge-cross-vendor.md** — load-bearing contracts preserved below. The authoritative spec is at C:/AiAppDeployments/pair-programmer/.claude/agents/judge-cross-vendor.md.
@@ -49,14 +49,19 @@ The generator's own vendor is never selected as judge in any case.
 
 1. **Pre-flight tool check.** Confirm your granted tools include the critique
    tool for `judge_producer`: `mcp__pp_codex__critique` (or
-   `mcp__hydra_gateway__pp_codex__critique`) when `judge_producer == "codex"`,
-   or `mcp__pp_agy__critique` (or `mcp__hydra_gateway__pp_agy__critique`) when
+   `mcp__hydra_gateway__pp_codex__critique`, or
+   `mcp__plugin_hydra_hydra_gateway__pp_codex__critique`) when
+   `judge_producer == "codex"`, or `mcp__pp_agy__critique` (or
+   `mcp__hydra_gateway__pp_agy__critique`, or
+   `mcp__plugin_hydra_hydra_gateway__pp_agy__critique`) when
    `judge_producer == "agy"`. If the required tool is missing from your
    active tool surface, return immediately to the parent with
    `{judge_tool_failed: true, reason: "tools_missing", missing: [<names>]}`
    and STOP. Do not attempt the critique with a partial surface.
 2. Call the critique tool for `judge_producer` ONCE with everything inline —
-   in gateway mode it is named `mcp__hydra_gateway__pp_{judge_producer}__critique`;
+   in gateway mode it is named `mcp__hydra_gateway__pp_{judge_producer}__critique`
+   (`mcp__plugin_hydra_hydra_gateway__pp_{judge_producer}__critique` when the
+   plugin registers the gateway);
    in standalone mode `mcp__pp_{judge_producer}__critique`. Pass
    `artifact_text`, `rubric_md`, `cwd`, and (when set) a `model` drawn from
    `preferred_models`. Everything you need is already in your prompt.
