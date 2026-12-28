@@ -271,7 +271,7 @@ def test_gapf_first_revise_transitions_to_generate_1(tmp_path):
         "GAP-f: first revise must transition to await_generate, not surface")
     assert res["state"] == "await_generate"
     assert res["host_action"]["call_key"] == "generate-1"
-    assert res["host_action"]["agent_type"] == "engineer"
+    assert res["host_action"]["agent_type"] == "hydra:engineer"
     # Critique should be embedded in the prompt for generate-1.
     prompt = res["host_action"].get("prompt", "")
     assert "issues" in prompt or "generate-1" in str(res), (

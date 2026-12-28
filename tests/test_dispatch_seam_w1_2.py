@@ -932,7 +932,7 @@ class TestM4StepWiring:
         ticket = _ticket(root, wf, res["run_id"], "generate-0")
         assert ticket["kind"] == "engineer"
         assert ticket["call_key"] == res["host_action"]["call_key"]
-        assert ticket["head"] == "engineer"
+        assert ticket["head"] == "hydra:engineer"
         assert res["dispatch_ticket"] == str(
             dispatch_seam.ticket_path(root, wf, res["run_id"], "generate-0"))
 

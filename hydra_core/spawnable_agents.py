@@ -11,8 +11,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-# Types host_bridge.py emits as ``agent_type`` (engineer, the two judges) and
-# the planning lead named in native_packs.py.
+# The names host_bridge.py puts in a host_action's ``agent_type``. They are the
+# plugin-qualified forms Claude Code spawns. The pp ``record_attempt`` ledger
+# field is a different contract and keeps the bare ``engineer``.
+ENGINEER_AGENT = "hydra:engineer"
+JUDGE_CROSS_AGENT = "hydra:judge-cross-vendor"
+JUDGE_SAME_AGENT = "hydra:judge-same-vendor"
+
+# The engine agent types (engineer, the two judges; bare, ``spawnable_names``
+# adds the prefix) and the planning lead named in native_packs.py.
 ENGINE_AGENT_TYPES: tuple[str, ...] = (
     "engineer",
     "judge-cross-vendor",

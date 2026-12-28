@@ -49,6 +49,11 @@ from .judge_vendor import (
     _judge_vendor_chain,
 )
 from .proc import run_text
+from .spawnable_agents import (
+    ENGINEER_AGENT,
+    JUDGE_CROSS_AGENT,
+    JUDGE_SAME_AGENT,
+)
 from .strict_json import dumps_strict
 from .squad_node import (
     Dispatcher,
@@ -2850,12 +2855,12 @@ def begin_stage(
         "error": None,
         "pending_action": {
             "call_key": "generate-0",
-            "agent_type": "engineer",
+            "agent_type": ENGINEER_AGENT,
             "cwd": work_path,
             "isolated_worktree": bool(worktree_path),
             "prompt": base_prompt,
             "instructions": (
-                "Spawn the visible `engineer` subagent in cwd to implement the "
+                f"Spawn the visible `{ENGINEER_AGENT}` subagent in cwd to implement the "
                 "request, editing files directly. Then call submit-host-result "
                 "with {call_key, result:{text, cost_usd, tokens_in, tokens_out, "
                 "model}} where `text` summarizes the change."),
@@ -3050,7 +3055,7 @@ def _apply_generate(dispatcher: Dispatcher, cursor: dict[str, Any],
     # producer is "claude": a sanctioned same-vendor Claude judge is allowed only
     # when cross-vendor is NOT required; otherwise the host must spawn the
     # cross-vendor judge (codex/agy critique).
-    judge_agent = "judge-cross-vendor" if required_cross else "judge-same-vendor"
+    judge_agent = JUDGE_CROSS_AGENT if required_cross else JUDGE_SAME_AGENT
     # B2: select the judge PRODUCER, not just the agent type. For a
     # cross-vendor gate the mapping is authoritative (judge-cross-vendor.md);
     # for a same-vendor gate the judge is the generator's own vendor by
@@ -4238,13 +4243,13 @@ def _apply_judge(dispatcher: Dispatcher, cursor: dict[str, Any],
         cursor["state"] = "await_generate"
         cursor["pending_action"] = {
             "call_key": "generate-1",
-            "agent_type": "engineer",
+            "agent_type": ENGINEER_AGENT,
             "cwd": work_path,
             "isolated_worktree": bool(cursor.get("worktree_path")),
             "prompt": aug_prompt,
             "retry_index": 1,
             "instructions": (
-                "Spawn the visible `engineer` subagent to revise the implementation "
+                f"Spawn the visible `{ENGINEER_AGENT}` subagent to revise the implementation "
                 "addressing the critique embedded in the prompt. Then call "
                 "submit-host-result with {call_key, result:{text, cost_usd, "
                 "tokens_in, tokens_out, model}}."),
