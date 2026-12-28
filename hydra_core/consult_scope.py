@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from . import boundary, gateway_baseline
+from .tool_names import to_direct
 
 PINNED_READONLY_BUILTINS: frozenset[str] = frozenset(
     {"Read", "Grep", "Glob", "WebSearch", "WebFetch"})
@@ -34,7 +35,6 @@ READONLY_NAME_HINTS: tuple[str, ...] = (
     "get", "list", "read", "search", "status", "describe", "ping", "query",
     "recall")
 
-_GATEWAY_PREFIX = "mcp__hydra_gateway__"
 _WRITE_CMD_RE = re.compile(
     r"(>|\btee\b|\brm\b|\bmv\b|\bcp\b|\bsed\s+-i|\bgit\s+(commit|add|push)\b"
     r"|\bSet-Content\b|\bOut-File\b)", re.IGNORECASE)
@@ -87,8 +87,7 @@ def normalize_tool_ref(entry: Any) -> tuple[str | None, str, str | None]:
         command = None if cmd is None else str(cmd)
     else:
         name = str(entry)
-    if name.startswith(_GATEWAY_PREFIX):
-        name = "mcp__" + name[len(_GATEWAY_PREFIX):]
+    name = to_direct(name)
     if name.startswith("hydra-mem."):
         return "hydra_memory", name, command
     if name.startswith("mcp__"):

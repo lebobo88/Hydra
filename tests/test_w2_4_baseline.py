@@ -65,6 +65,15 @@ def test_baseline_responses_match_capture(cap, tmp_path):
     want = _load(_IDENTITY)
     assert sorted(want) == ["engineering", "one_head", "one_ready_of_two_heads",
                             "zero_head"]
+    # Hydra#272 S3 renamed the engineer in host_action. The fixture stays the
+    # 8ad24e5 capture; only those two fields are translated here, so any other
+    # difference still fails.
+    action = want["engineering"]["step"]["host_action"]
+    assert action["agent_type"] == "engineer"
+    action["agent_type"] = "hydra:engineer"
+    assert action["instructions"].count("`engineer`") == 1
+    action["instructions"] = action["instructions"].replace(
+        "`engineer`", "`hydra:engineer`")
     got = cap["capture_identity"](tmp_path)
     assert got == want
 

@@ -1,7 +1,7 @@
 ---
 name: engineer
 model: sonnet
-description: Code-generator sub-agent for Hydra attended engineering. Spawned by hydra.workflow.step/submit_host_result to implement engineering tasks in an isolated worktree. Use ONLY inside an active attended Hydra engineering stage (host_action.agent_type == "engineer").
+description: Code-generator sub-agent for Hydra attended engineering. Spawned by hydra.workflow.step/submit_host_result to implement engineering tasks in an isolated worktree. Use ONLY inside an active attended Hydra engineering stage (host_action.agent_type == "hydra:engineer").
 tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 

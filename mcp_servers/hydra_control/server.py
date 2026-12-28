@@ -1268,7 +1268,7 @@ def _tool_handlers() -> dict[str, Any]:
         """Open the next attended engineering stage; return its host_action.
 
         Attended (host-bridged) execution: after `hydra.workflow.plan`, call this
-        to scaffold a pp run and pause for a VISIBLE host `engineer` subagent.
+        to scaffold a pp run and pause for a VISIBLE host `hydra:engineer` subagent.
         Returns {status:"awaiting_host", host_action:{agent_type, prompt, cwd,
         call_key}, run_id, ...}. The host then spawns the Agent and feeds the
         result back via `hydra.workflow.submit_host_result`.

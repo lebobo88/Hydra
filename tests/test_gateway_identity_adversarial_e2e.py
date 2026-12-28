@@ -20,6 +20,7 @@ import pytest
 
 from hydra_core import gateway_identity as gi
 from hydra_core import gateway_runtime as gr
+from hydra_core import tool_names
 from tests.test_gateway_identity_audit import Harness
 
 REPO = Path(__file__).resolve().parents[1]
@@ -191,7 +192,8 @@ def test_hook_internal_exception_exit_2(monkeypatch, tmp_path, capsys):
 
 def test_hooks_json_gateway_entry_onfailure_block():
     groups = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-    entries = [g for g in groups if g.get("matcher") == "^mcp__hydra_gateway__.+$"]
+    matcher = "^" + tool_names.GATEWAY_PREFIX_FRAGMENT + ".+$"
+    entries = [g for g in groups if g.get("matcher") == matcher]
     assert len(entries) == 1
     assert [x["onFailure"] for x in entries[0]["hooks"]] == ["block"]
 

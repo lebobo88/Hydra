@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from hydra_core import tool_names
 from hydra_core.native_packs import NATIVE_PACKS
 from hydra_core.toolshed import build_default_shed
 
@@ -37,6 +38,11 @@ def _sanitise(name: str) -> str:
 _CATALOG = build_default_shed()._catalog
 GATEWAY_NAMES = {
     _sanitise(f"mcp__hydra_gateway__{server}__{entry.name}")
+    for server, entries in _CATALOG.items()
+    for entry in entries
+}
+PLUGIN_NAMES = {
+    _sanitise(f"{tool_names.plugin_prefix('hydra')}{server}__{entry.name}")
     for server, entries in _CATALOG.items()
     for entry in entries
 }
@@ -76,14 +82,17 @@ M_SCOPE = ".*"
 PRE_SCOPE = 'python "${CLAUDE_PLUGIN_ROOT}/hooks/hydra_hook.py" scope'
 
 # W3.2 / OD5: the gateway identity-stamping PreToolUse entry.
-M_GW_STAMP = "^mcp__hydra_gateway__.+$"
-M_MEM = "^mcp__(hydra_gateway__)?hydra_memory__.+$"
-M_ES = "^mcp__(hydra_gateway__)?executive_suite__.+$"
-M_RLM = "^mcp__(hydra_gateway__)?rlm_creative__.+$"
-M_SENATE = "mcp__(hydra_gateway__)?senate__.*"
-M_POST_MEM = "^mcp__(hydra_gateway__)?hydra_memory__hydra-mem_write_.+$"
+# Hydra#272: every gateway group is derived from the one fragment in tool_names,
+# so a hooks.json matcher that drifts from it fails here.
+GW_GROUP = "(" + tool_names.GATEWAY_PREFIX_FRAGMENT.removeprefix("mcp__") + ")?"
+M_GW_STAMP = "^" + tool_names.GATEWAY_PREFIX_FRAGMENT + ".+$"
+M_MEM = f"^mcp__{GW_GROUP}hydra_memory__.+$"
+M_ES = f"^mcp__{GW_GROUP}executive_suite__.+$"
+M_RLM = f"^mcp__{GW_GROUP}rlm_creative__.+$"
+M_SENATE = f"^mcp__{GW_GROUP}senate__.*"
+M_POST_MEM = f"^mcp__{GW_GROUP}hydra_memory__hydra-mem_write_.+$"
 M_POST_OUT = (
-    "^mcp__(hydra_gateway__)?"
+    f"^mcp__{GW_GROUP}"
     "(executive_suite__es|rlm_creative__rlm|senate__senate)_output_write$"
 )
 
@@ -146,7 +155,7 @@ def test_name_sets_and_dispatch_helper():
 # ---------------------------------------------------------------- (b)
 
 
-def test_every_mcp_matcher_fires_on_gateway_and_direct():
+def test_every_mcp_matcher_fires_on_gateway_plugin_and_direct():
     selected = [
         (ev, g["matcher"])
         for ev in ("PreToolUse", "PostToolUse")
@@ -154,12 +163,17 @@ def test_every_mcp_matcher_fires_on_gateway_and_direct():
         if "mcp__" in g.get("matcher", "")
     ]
     matchers = {m for _, m in selected}
-    # W3.2 / OD5: M_GW_STAMP added to the expected set.
-    assert matchers == {M_GW_STAMP, M_MEM, M_ES, M_RLM, M_SENATE, M_POST_MEM, M_POST_OUT}, matchers
     servers = ("hydra_memory", "executive_suite", "rlm_creative", "senate")
     for ev, matcher in selected:
         assert any(hook_fires(matcher, n) for n in GATEWAY_NAMES), (
             f"{ev} matcher {matcher!r} fires on no gateway tool name"
+        )
+        assert any(hook_fires(matcher, n) for n in PLUGIN_NAMES), (
+            f"{ev} matcher {matcher!r} fires on no 'hydra' plugin-form tool name"
+        )
+        other = [n.replace("mcp__plugin_hydra_", "mcp__plugin_other-x_", 1) for n in PLUGIN_NAMES]
+        assert any(hook_fires(matcher, n) for n in other), (
+            f"{ev} matcher {matcher!r} fires on no other-plugin tool name"
         )
         for server in servers:
             if server not in matcher:
@@ -169,6 +183,75 @@ def test_every_mcp_matcher_fires_on_gateway_and_direct():
             assert any(hook_fires(matcher, n) for n in own), (
                 f"{ev} matcher {matcher!r} fires on no direct {server} name"
             )
+    # W3.2 / OD5: M_GW_STAMP added to the expected set. Checked after the loop
+    # so a drifted matcher is first reported by name.
+    assert matchers == {M_GW_STAMP, M_MEM, M_ES, M_RLM, M_SENATE, M_POST_MEM, M_POST_OUT}, matchers
+
+
+@pytest.mark.parametrize("name", [
+    "mcp__plugin__hydra_gateway__hydra_memory__a",
+    "mcp__hydra_gatewayx__hydra_memory__a",
+    "mcp__plugin_x_evil__hydra_memory__a",
+    "mcp__plugin_x_evil__hydra_gateway__hydra_memory__a",
+])
+def test_no_mcp_matcher_fires_on_lookalike_names(name):
+    for ev in ("PreToolUse", "PostToolUse"):
+        for g in _groups(ev):
+            if "mcp__" in g.get("matcher", ""):
+                assert not hook_fires(g["matcher"], name), (ev, g["matcher"], name)
+
+
+def test_every_gateway_group_is_the_tool_names_fragment():
+    fragment = tool_names.GATEWAY_PREFIX_FRAGMENT
+    optional = "^mcp__(" + fragment.removeprefix("mcp__") + ")?"
+    checked = 0
+    for ev in ("PreToolUse", "PostToolUse"):
+        for g in _groups(ev):
+            matcher = g.get("matcher", "")
+            if "mcp__" not in matcher:
+                continue
+            checked += 1
+            assert matcher.count("hydra_gateway__") == 1, matcher
+            # gateway-only group: the fragment verbatim; server-specific: optional
+            assert matcher.startswith(("^" + fragment, optional)), (
+                f"{ev} matcher {matcher!r} does not embed GATEWAY_PREFIX_FRAGMENT"
+            )
+    assert checked == 7
+
+
+# ---------------------------------------------------------------- agents
+
+
+AGENTS_DIR = REPO / "plugins" / "hydra" / "agents"
+_AGENT_LITERAL = re.compile(
+    r"mcp__(?:plugin_hydra_)?hydra_gateway__[A-Za-z0-9_{}-]*[A-Za-z0-9}]")
+
+
+@pytest.mark.parametrize("name", ["judge-cross-vendor.md", "judge-same-vendor.md"])
+def test_judge_tools_line_pairs_gateway_and_plugin_names(name):
+    text = (AGENTS_DIR / name).read_text(encoding="utf-8")
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("tools:")]
+    tools = {t.strip() for t in line.removeprefix("tools:").split(",")}
+    gateway = {t for t in tools if t.startswith("mcp__hydra_gateway__")}
+    plugin = {t for t in tools if t.startswith("mcp__plugin_")}
+    assert gateway, name
+    assert plugin == {tool_names.gateway_twin(t, "hydra") for t in gateway}, name
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted(AGENTS_DIR.glob("*.md")) + [HOOKS_DIR / "hydra-route-directive.ps1"],
+    ids=lambda p: p.name,
+)
+def test_body_gateway_literals_are_paired_with_plugin_twins(path):
+    text = path.read_text(encoding="utf-8")
+    if text.startswith("---"):
+        text = text.split("---", 2)[2]  # body only; tools: is checked above
+    found = set(_AGENT_LITERAL.findall(text))
+    gateway = {t for t in found if t.startswith("mcp__hydra_gateway__")}
+    prefix = tool_names.plugin_prefix("hydra")
+    assert found - gateway == {
+        prefix + t.removeprefix("mcp__hydra_gateway__") for t in gateway}
 
 
 # ---------------------------------------------------------------- (c)
@@ -292,7 +375,7 @@ def test_unchanged_matchers_byte_identical():
         "Write|Edit|NotebookEdit": 'pwsh -NoProfile -File "${CLAUDE_PLUGIN_ROOT}/hooks/hydra-block-direct-write.ps1"',
         "Bash": 'pwsh -NoProfile -File "${CLAUDE_PLUGIN_ROOT}/hooks/hydra-block-bash-writes.ps1"',
         "Skill": 'pwsh -NoProfile -File "${CLAUDE_PLUGIN_ROOT}/hooks/hydra-block-direct-pp.ps1"',
-        "mcp__(hydra_gateway__)?senate__.*": PRE_DOCTOR,
+        M_SENATE: PRE_DOCTOR,
     }
     for matcher, command in expected.items():
         assert matcher in pre, matcher
@@ -303,7 +386,11 @@ def test_unchanged_matchers_byte_identical():
     total = sum(len(g["hooks"]) for groups in hooks.values() for g in groups)
     assert total == 22  # W4.2 s2a: +1 consult scope entry; W3.2 / OD5: 18 + the gateway stamping entry; W3.4: +2 gate-shell hooks
     assert sum(len(groups) for groups in hooks.values()) == 17  # W4.2 s2a: +1 consult scope entry; W3.2 / OD5: 14 + 1; W3.4: +1 PowerShell entry
-    assert not any("plugin_" in g.get("matcher", "") for gs in hooks.values() for g in gs)
+    # Hydra#272: only the MCP matchers know about the plugin form.
+    assert not any(
+        "plugin_" in g.get("matcher", "") and "mcp__" not in g.get("matcher", "")
+        for gs in hooks.values() for g in gs
+    )
 
 
 # ---------------------------------------------------------------- scripts
@@ -430,3 +517,20 @@ def test_iolaus_log_non_dict_payload_writes_nothing(project):
         r = _run(LOG, stdin, project)
         assert r.returncode == 0, (stdin, r.stderr)
     assert not (project / ".hydra").exists()
+
+
+# ---------------------------------------------------------------- (n)
+
+
+def test_senate_matcher_is_anchored_at_the_start():
+    (matcher,) = [
+        g["matcher"] for g in _groups("PreToolUse")
+        if "senate__" in g.get("matcher", "")
+    ]
+    assert not hook_fires(matcher, "prefix_mcp__senate__a")
+    for name in (
+        "mcp__senate__senate_output_write",
+        _gw("senate", "senate.output.write"),
+        _sanitise(f"{tool_names.plugin_prefix('hydra')}senate__senate.output.write"),
+    ):
+        assert hook_fires(matcher, name), name

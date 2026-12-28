@@ -212,6 +212,8 @@ In-repo MCP servers under `mcp_servers/`:
 
 In gateway mode, tool names are `mcp__hydra_gateway__<server>__<tool>`. Each connected system can also be registered directly, without the gateway. Setup, migration and rollback are in [`docs/MCP_SETUP.md`](docs/MCP_SETUP.md); the per-squad tool surface is in [`docs/MCP-PER-CROWN.md`](docs/MCP-PER-CROWN.md).
 
+Both prefixes name the same gateway tool: `mcp__hydra_gateway__<server>__<tool>` and, when the gateway is registered by the plugin, `mcp__plugin_hydra_hydra_gateway__<server>__<tool>` (see `hydra_core/tool_names.py`).
+
 ---
 
 ## Prerequisites

@@ -60,9 +60,10 @@ only through the structured `repos` param (>=2 distinct allow-listed ids).
       engineering task and returns `{status:"awaiting_host", host_action, run_id}`
       — or `{status:"ready_to_finalize"}` when every task is attended-done
       (exit the loop and go to step 5).
-   b. The `host_action.agent_type` is `engineer` (first) or
-      `judge-cross-vendor`/`judge-same-vendor` (after the attempt). **Spawn that
-      visible `Agent` subagent** with the provided `prompt`/`artifact_text` and
+   b. The `host_action.agent_type` is `hydra:engineer` (first) or
+      `hydra:judge-cross-vendor`/`hydra:judge-same-vendor` (after the attempt);
+      a cursor opened before this naming change still carries the bare name.
+      **Spawn that visible `Agent` subagent** with the provided `prompt`/`artifact_text` and
       `cwd` (an isolated worktree under `resolve_worktree_root()` — default
       `<AIAPP_BASE>/.hydra-worktrees/<repo_id>/`, overridable via
       `HYDRA_WORKTREE_ROOT`, outside the target repo — write-safe under the

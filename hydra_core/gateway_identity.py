@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .dispatch_seam import TICKET_SCHEMA
+from .tool_names import DEFAULT_PLUGIN, GATEWAY_PREFIX, plugin_prefix
 
 IDENTITY_MODE_ENV: str = "HYDRA_GATEWAY_IDENTITY_MODE"
 PATH_ENV_NAME: str = "HYDRA_GATEWAY_IDENTITY_KEY_PATH"
@@ -58,7 +59,7 @@ STAMP_FIELD = "_hydra_ctx"
 ID_FILENAME = "gateway_identity.key"
 ID_SIZE = 32
 STAMP_VERSION = 1
-TOOL_PREFIX = "mcp__hydra_gateway__"
+TOOL_PREFIX = GATEWAY_PREFIX
 _MODES = ("off", "audit", "enforce")
 _FALLBACK_MAIN_AGENTS = frozenset({"hydra-plaza"})
 _TICKET_ID_RE = re.compile(r"^[0-9a-f]{32,128}$")
@@ -260,10 +261,15 @@ class StampCheck:
     claims: dict[str, Any] | None = None
 
 
-def expected_tool_names(name: str) -> tuple[str, ...]:
-    raw = TOOL_PREFIX + name
-    sanitised = re.sub(r"[^A-Za-z0-9_-]", "_", raw)
-    return (raw,) if sanitised == raw else (raw, sanitised)
+def expected_tool_names(name: str,
+                        plugin: str = DEFAULT_PLUGIN) -> tuple[str, ...]:
+    """Host-visible names for gateway tool ``name``: gateway form, then
+    ``plugin``'s plugin form, each followed by its sanitised variant."""
+    names: list[str] = []
+    for prefix in (TOOL_PREFIX, plugin_prefix(plugin)):
+        raw = prefix + name
+        names += (raw, re.sub(r"[^A-Za-z0-9_-]", "_", raw))
+    return tuple(dict.fromkeys(names))
 
 
 _REQUIRED_KEYS = ("v", "caller", "ticket_id", "agent_type", "agent_id",

@@ -212,7 +212,7 @@ def test_attended_submit_queues_engineering_and_step_drives_it(
                             lambda *a, **k: str(hermetic / "repo"))
     before = len(disp.calls)
     step = _call(cli._cmd_attended_step, workflow_id=wf)
-    assert step["host_action"]["agent_type"] == "engineer", step
+    assert step["host_action"]["agent_type"] == "hydra:engineer", step
     starts = [a for s, t, a, _q in disp.calls[before:] if t == "start_run"]
     assert len(starts) == 1
     assert starts[0]["hydra_envelope_type"] == etype
@@ -359,7 +359,7 @@ def test_no_pii_in_stored_envelope_task_or_engineer_request(
                             lambda *a, **k: str(hermetic / "repo"))
     before = len(disp.calls)
     step = _call(cli._cmd_attended_step, workflow_id=wf)
-    assert step["host_action"]["agent_type"] == "engineer", step
+    assert step["host_action"]["agent_type"] == "hydra:engineer", step
     (start,) = [a for _s, t, a, _q in disp.calls[before:] if t == "start_run"]
     assert _EMAIL not in json.dumps(start)
     assert _EMAIL not in json.dumps(step)
