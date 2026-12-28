@@ -54,7 +54,7 @@ import { writeFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { HydraMemClient } from './hydra-mem-client.js';
-import { HydraControlClient } from './hydra-control-client.js';
+import { sharedHydraControlClient, type HydraControlClient } from './hydra-control-client.js';
 import { allowTool, READ_HYDRA_TOOLS } from './whitelist.js';
 import { sessionToken, verifyToken, cockpitEnvelope } from './operator.js';
 import { launchWorkflow, LaunchValidationError, WORKFLOW_ID_RE } from './launch.js';
@@ -169,10 +169,10 @@ function getClient(): HydraMemClient {
 }
 
 // ---------------------------------------------------------------------------
-// hydra-control client singleton (write path — resume actions only)
+// hydra-control client singleton (write path — resume, audit, live launch)
 // ---------------------------------------------------------------------------
 
-const hydraControl = new HydraControlClient();
+const hydraControl = sharedHydraControlClient;
 
 // Allow injection of a fake hydra-control client for unit tests
 let _hydraControlOverride: HydraControlClient | null = null;
@@ -341,7 +341,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
         }
       }
 
-      // C5: file an eights audit envelope before spawning (after nonce/CSRF validation).
+      // C5: file an eights audit envelope before dispatching (after nonce/CSRF validation).
       // Audit fires here: request is validated (CSRF + nonce for live), not yet dispatched.
       // Order: validate → audit → dispatch (per COCKPIT-DESIGN.md §2.6).
       // cockpitEnvelope() is fixed server-side (actor='hydra-cockpit', project='Hydra').
@@ -374,14 +374,43 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
 
-      const launchResp: Record<string, unknown> = {
-        workflow_id: result.workflow_id,
-        pid: result.pid,
-        log: result.log,
-      };
+      let launchStatus: number;
+      let launchResp: Record<string, unknown>;
+      switch (result.status) {
+        case 'started':
+          launchStatus = 202;
+          launchResp = {
+            workflow_id: result.workflow_id,
+            pid: result.pid,
+            log: result.log,
+          };
+          break;
+        case 'refused':
+          launchStatus = 409;
+          launchResp = {
+            refused: true,
+            workflow_id: result.workflow_id,
+            error: result.error,
+            reason: result.reason,
+            detail: result.detail,
+            remediation: result.remediation,
+          };
+          break;
+        case 'unknown':
+          // The engine may be running this workflow: neither refused nor started.
+          launchStatus = 504;
+          launchResp = {
+            refused: false,
+            outcome_unknown: true,
+            workflow_id: result.workflow_id,
+            error: result.error,
+            detail: result.detail,
+          };
+          break;
+      }
       // Surface audit degradation to caller (degraded-mode doctrine: surface, don't block)
       if (_launchAuditNote === 'degraded') launchResp['audit'] = 'degraded';
-      json(res, 202, launchResp);
+      json(res, launchStatus, launchResp);
       return;
     }
 

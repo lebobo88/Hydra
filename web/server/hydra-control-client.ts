@@ -31,10 +31,12 @@
  * Browser input NEVER touches envelope fields.
  *
  * WRITE surface:
- *   This client is the WRITE transport for the five gate-resume actions.
- *   It exposes only two tool calls:
+ *   This client is the WRITE transport for the five gate-resume actions and
+ *   for live workflow launch. Its typed tool calls are:
  *     - ping()         → hydra.control.ping (liveness probe)
- *     - resume(...)    → hydra.workflow.resume (the only write tool)
+ *     - resume(...)    → hydra.workflow.resume (write)
+ *     - launch(...)    → hydra.workflow.launch (write; the engine gates it)
+ *     - audit(...)     → hydra.cockpit.audit (audit envelope)
  *   No read tools are accessible through this client — the read/write split
  *   is structural: reads go through HydraMemClient, writes through this client.
  */
@@ -68,6 +70,22 @@ export interface ResumeResult {
 }
 
 // ---------------------------------------------------------------------------
+// Launch result shape (mirrors hydra_control/server.py _launch_run return)
+// ---------------------------------------------------------------------------
+
+export interface LaunchToolResult {
+  ok: boolean;
+  launched?: boolean;
+  pid?: number;
+  workflow_id?: string;
+  log?: string;
+  error?: string;
+  reason?: string;
+  detail?: string;
+  remediation?: string;
+}
+
+// ---------------------------------------------------------------------------
 // C5: Audit result shape (hydra.cockpit.audit return)
 // ---------------------------------------------------------------------------
 
@@ -93,11 +111,27 @@ export interface AuditArgs {
 }
 
 // ---------------------------------------------------------------------------
+// Transport errors
+// ---------------------------------------------------------------------------
+
+/**
+ * The tool request was never written to the child, so the engine cannot have
+ * acted on it. Any OTHER error from call() leaves the outcome unknown.
+ */
+export class HydraControlNotSentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HydraControlNotSentError';
+  }
+}
+
+// ---------------------------------------------------------------------------
 // HydraControlClient — stdio MCP child client
 // ---------------------------------------------------------------------------
 
 const CALL_TIMEOUT_MS = 15_000;
 const BUSY_RETRY_DELAY_MS = 150;
+const LAUNCH_TOOL = 'hydra.workflow.launch';
 
 export class HydraControlClient {
   private proc: (ChildProcess & { stdin: Writable; stdout: Readable }) | null = null;
@@ -190,14 +224,22 @@ export class HydraControlClient {
   /**
    * Call a hydra_control tool.
    * Args are merged with the fixed cockpit envelope — browser cannot override envelope fields.
+   *
+   * A busy reply is retried once, except for launch: it is not idempotent, and
+   * a failed resend (HydraControlNotSentError) would hide the first dispatch.
    */
   async call<T = unknown>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
-    await this.ensureConnected();
+    try {
+      await this.ensureConnected();
+    } catch (e) {
+      // Child start or handshake failed: no tools/call has been written.
+      throw new HydraControlNotSentError(e instanceof Error ? e.message : String(e));
+    }
     return this.serialize<T>(async () => {
       try {
         return await this._callRaw<T>(tool, args);
       } catch (e) {
-        if (isBusy(e)) {
+        if (isBusy(e) && tool !== LAUNCH_TOOL) {
           await sleep(BUSY_RETRY_DELAY_MS);
           return this._callRaw<T>(tool, args);
         }
@@ -232,6 +274,21 @@ export class HydraControlClient {
       args['option'] = option;
     }
     return this.call<ResumeResult>('hydra.workflow.resume', args);
+  }
+
+  /**
+   * Typed launch helper — calls hydra.workflow.launch. The engine decides
+   * whether a detached launch is allowed; callers must check the result.
+   *
+   * @param args - goal, server-minted workflow_id, optional squad and budget
+   */
+  async launch(args: {
+    goal: string;
+    workflow_id: string;
+    squad?: string;
+    budget?: number;
+  }): Promise<LaunchToolResult> {
+    return this.call<LaunchToolResult>(LAUNCH_TOOL, args);
   }
 
   /**
@@ -329,7 +386,9 @@ export class HydraControlClient {
   }
 
   private send(method: string, params: Record<string, unknown>): Promise<unknown> {
-    if (!this.proc) return Promise.reject(new Error('hydra-control client not connected'));
+    if (!this.proc) {
+      return Promise.reject(new HydraControlNotSentError('hydra-control client not connected'));
+    }
     const id = this.nextId++;
     const payload = { jsonrpc: '2.0', id, method, params };
     return new Promise((resolve, reject) => {
@@ -401,6 +460,9 @@ export class HydraControlClient {
     }
   }
 }
+
+/** The bridge's one control-server client (resume, audit and live launch). */
+export const sharedHydraControlClient = new HydraControlClient();
 
 const isBusy = (e: unknown): boolean =>
   e instanceof Error && /busy executing a query/i.test(e.message);

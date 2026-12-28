@@ -11,6 +11,9 @@ import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import type { CockpitDialogState } from '../cockpit/types.ts';
 import type { SquadPack } from '../api/client.ts';
 import { previewNonce, launchWorkflow, CockpitWriteError } from '../api/client.ts';
+import type { LaunchRefused, LaunchResult, LaunchUnknown } from '../api/client.ts';
+import { trackLaunch } from '../cockpit/launch-tracker.ts';
+import { LaunchNotice } from '../components/LaunchNotice.tsx';
 import { OfflineBanner } from '../components/StateScreens.tsx';
 import { ViewHeader } from '../components/ViewHeader.tsx';
 
@@ -36,6 +39,17 @@ export function LaunchComposerView({ initialGoal = '', initialSquads = [], onlin
   const [dialog, setDialog] = useState<CockpitDialogState | null>(null);
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [notStarted, setNotStarted] = useState<LaunchRefused | LaunchUnknown | null>(null);
+
+  /** Attach to the workflow only on a 202. */
+  function handleLaunchResult(result: LaunchResult): void {
+    if (result.outcome !== 'started') {
+      setNotStarted(result);
+      return;
+    }
+    trackLaunch(result.workflow_id, { log: result.log });
+    onLaunched(result.workflow_id);
+  }
 
   useEffect(() => {
     // Load squads for routing hints
@@ -83,14 +97,14 @@ export function LaunchComposerView({ initialGoal = '', initialSquads = [], onlin
 
   async function handleDryRun(): Promise<void> {
     setLaunchError(null);
+    setNotStarted(null);
     setBusy(true);
     try {
       const launchArgs1: Parameters<typeof launchWorkflow>[0] = { goal: goal.trim(), live: false };
       if (selectedSquads.length > 0) launchArgs1.squads = selectedSquads;
       const budgetNum1 = Number(budget);
       if (budget && !isNaN(budgetNum1) && budgetNum1 > 0) launchArgs1.budgetUsd = budgetNum1;
-      const result = await launchWorkflow(launchArgs1);
-      onLaunched(result.workflow_id);
+      handleLaunchResult(await launchWorkflow(launchArgs1));
     } catch (e) {
       setLaunchError(e instanceof CockpitWriteError ? e.detail.error : String(e));
     } finally {
@@ -100,6 +114,7 @@ export function LaunchComposerView({ initialGoal = '', initialSquads = [], onlin
 
   async function handleLaunchClick(): Promise<void> {
     setLaunchError(null);
+    setNotStarted(null);
     try {
       // Fetch a confirm nonce for this high-risk write
       const nonceData = await previewNonce('launch');
@@ -134,7 +149,7 @@ export function LaunchComposerView({ initialGoal = '', initialSquads = [], onlin
       if (budget && !isNaN(budgetNum2) && budgetNum2 > 0) launchArgs2.budgetUsd = budgetNum2;
       const result = await launchWorkflow(launchArgs2);
       setDialog(null);
-      onLaunched(result.workflow_id);
+      handleLaunchResult(result);
     } catch (e) {
       setLaunchError(e instanceof CockpitWriteError ? e.detail.error : String(e));
     } finally {
@@ -160,11 +175,23 @@ export function LaunchComposerView({ initialGoal = '', initialSquads = [], onlin
     );
   }
 
+  // Unknown outcome is its own state: no form, so nothing here can relaunch.
+  if (notStarted?.outcome === 'unknown') {
+    return (
+      <div className="launch-composer">
+        <ViewHeader title="Launch Composer" />
+        <LaunchNotice result={notStarted} />
+      </div>
+    );
+  }
+
   return (
     <div className="launch-composer">
       {!online ? <OfflineBanner /> : null}
 
       <ViewHeader title="Launch Composer" />
+
+      {notStarted ? <LaunchNotice result={notStarted} /> : null}
 
       {launchError ? (
         <div className="inline-error" role="alert" aria-live="assertive">
@@ -333,7 +360,7 @@ export function LaunchComposerView({ initialGoal = '', initialSquads = [], onlin
             disabled={!canLaunch || busy}
             aria-label="Run dry-run: validate routing and plan without dispatching"
           >
-            {busy && !isLive ? 'Running…' : 'Dry-run'}
+            {busy && !isLive ? 'Launching…' : 'Dry-run'}
           </button>
           <button
             type="button"

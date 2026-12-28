@@ -163,7 +163,7 @@ The HITL request is rendered **verbatim** — `reason`, `summary`, `options`, `d
 1. Launchpad → **New Run** → Launch Composer.
 2. Enter goal; **Preview routing** (read-only) confirms squad selection.
 3. Leave **Dry-run** selected → click **Dry-run**: bridge returns the router decision + flat plan; nothing dispatched. Operator reviews.
-4. Switch to **Live**, click **Launch (live)** → ConfirmDialog (confirm + nonce) → bridge launches a **detached `hydra run` subprocess**, returns `{workflow_id, pid, log}` immediately, and the UI **navigates to `#/workflow/:id`** ("fire-and-attach").
+4. Switch to **Live**, click **Launch (live)** → ConfirmDialog (confirm + nonce) → bridge calls **`hydra.workflow.launch`** (§2.3.3); on 202 it returns `{workflow_id, pid, log}` and the UI **navigates to `#/workflow/:id`** showing **Launching…** ("fire-and-attach"). A refusal (409) or unknown outcome (504) does not navigate.
 5. Live Workflow view opens an **SSE stream**; phases animate; envelopes append.
 6. At the `approval` interrupt the workflow pauses; a **gate badge** appears; UI offers **Open gate**.
 7. Gate Cockpit renders the request verbatim; operator picks **approve**, writes a resolution note, (types the workflow id if high-risk), confirms.
@@ -287,9 +287,32 @@ RESUME_ACTIONS = approve | reject | modify-budget | force-dispatch | change-squa
 
 (Confirmed against `Hydra\mcp_servers\hydra_control\server.py` lines 50–55. Keeping these identical bridge↔Python prevents a request the bridge accepts but Python rejects, or vice-versa.)
 
-### 2.3.3 Launch / replay → detached CLI subprocess ("fire-and-attach")
+### 2.3.3 Launch / replay ("fire-and-attach")
 
-`launch` and `replay` spawn a **detached `hydra` CLI subprocess** with a **fixed, validated argv** (no shell, no string interpolation of user input — argv tokens only, each matched against the validation alphabet so no shell metacharacters can appear), a **per-workflow log file**, and return `{workflow_id, pid, log}` **immediately**. The UI then attaches via SSE. This mirrors `_launch_resume()` in `hydra_control\server.py` (detached `Popen` with fixed argv, log file).
+**Live launch goes through the engine.** `POST /api/launch` with `live:true` calls the `hydra.workflow.launch` MCP tool on `hydra_control` with `{goal, workflow_id, squad?, budget?}`. The bridge validates input and mints `workflow_id`; it never spawns a process on this path and never retries. The engine's detached-launch gate decides.
+
+> **In a normal operator session, live cockpit launches are refused by design.** The `hydra_control` child inherits the bridge's environment, and without `HYDRA_ALLOW_DETACHED=1` the engine refuses (`error: detached_disabled`, `reason: no_authorization`). The bridge does not set the variable.
+
+| Status | Body | Meaning |
+|---|---|---|
+| **202** | `{workflow_id, pid, log}` | Accepted. `log` is the engine's own path, verbatim. Not yet proof the run is running. |
+| **409** | `{refused:true, workflow_id, error, reason?, detail?, remediation?}` | Nothing started. Engine fields are verbatim. Bridge errors: `malformed_launch_result` (incomplete success reply), `launch_transport_error` (request never sent). |
+| **504** | `{refused:false, outcome_unknown:true, workflow_id, error:'launch_transport_error', detail}` | The engine may be running it. The UI shows **Launch outcome unknown** with the detail and id, says to check that workflow before retrying, and offers no retry. |
+| **400** | `{error, code}` | Input validation; nothing dispatched. |
+
+**Dry-run is local and ungated**, because it dispatches nothing: a detached `hydra run` subprocess without the live flag (fixed validated argv, no shell, per-workflow log), returning 202.
+
+**After a 202.** The engine can still refuse asynchronously: a non-trivial detached run without an approved plan parks with `pending_hitl.reason == 'plan_required'`. The bridge classifies this (`launchOutcome` in `server/sse.ts`) and adds `launch_outcome` to the SSE `state` frame and the poll state; the `gate` frame carries `next_action`.
+
+| `launch_outcome.kind` | When | UI |
+|---|---|---|
+| `pending` | phase absent, `intake`, `planning`, terminal, or unrecognized | **Launching…** |
+| `running` | a phase past the planner, no `plan_required` park | **Launching…** → **Running** |
+| `refused` | `pending_hitl.reason == 'plan_required'` | **Launching…** → **Launch refused: plan required**, with `pending_hitl.next_action` verbatim |
+
+A terminal workflow shows its phase instead of either launch label. A `plan_required` park is never offered for approval: no Open-gate link or budget control in the Live view, and Gate Cockpit offers reject only.
+
+**Replay** still spawns a detached `hydra` CLI subprocess with a fixed, validated argv and a per-workflow log file, returning `{workflow_id, pid, log}` immediately.
 
 > **Why fire-and-attach:** a `hydra run` can take minutes and pauses at HITL gates. Blocking the HTTP request would hang the bridge. Returning the id + pid + log immediately lets the UI navigate to `#/workflow/:id` and stream.
 
@@ -327,7 +350,7 @@ The bridge exposes a **frozen, server-side write whitelist of exactly 8 tools**.
 
 | # | Write | Risk class | Extra gate | Transport |
 |---|---|---|---|---|
-| 1 | `launch` | **High** (dry-run is the default; live launch is High) | confirm nonce | detached CLI |
+| 1 | `launch` | **High** (dry-run is the default; live launch is High) | confirm nonce | `hydra.workflow.launch` (dry-run: local CLI) |
 | 2 | `approve` | **Med** | confirm nonce | `hydra_control` resume |
 | 3 | `reject` | **Low** | — | `hydra_control` resume |
 | 4 | `modify-budget` | **High** | confirm nonce + typed challenge | `hydra_control` resume |
@@ -444,7 +467,7 @@ The bridge wires to it (fire-and-attach, venom-gated when `--live`).
 |---|---|---|---|
 | **C0** | Scaffold: `web/package.json` (vite **5185**), tsconfigs, vitest, dir layout | — | **Blocking** — everything waits on it |
 | **C1** | Bridge core + read path: 5 invariants, `hydra_memory` client, session/health/workflows/squads/memory routes, read whitelist | C0 | **Freezes the read contracts** C7 builds against |
-| **C2** | Launch contract: `launch.ts`, `POST /api/launch`, **add `--workflow-id` to `_cmd_run`** (gap a), dry-run default, fire-and-attach | C1 | ∥ C3, C4 |
+| **C2** | Launch contract: `launch.ts`, `POST /api/launch`, **add `--workflow-id` to `_cmd_run`** (gap a), dry-run default, fire-and-attach. Hydra#104: live launches use `hydra.workflow.launch` with 202 / 409 / 504 (§2.3.3) | C1 | ∥ C3, C4 |
 | **C3** | Gate writes: write-whitelist (8), `hydra_control` client, `POST /api/resume` (×5 actions), confirm-nonce, typed challenge, venom/Cerberus for force-dispatch | C1 | ∥ C2, C4. Validation alphabet identical to `hydra_control` |
 | **C4** | SSE streaming: checkpoint-mtime reader, trace tail (`fs.watch` + cursor), event schema (`trace/state/gate/ping/done`), poll fallback | C1 | ∥ C2, C3 |
 | **C5** | eights audit (`hydra.cockpit.audit` tool in `hydra_control` — **implemented**, spool-safe, `COCKPIT_WRITE` envelopes) + register `hydra-cockpit.mesh-manifest.yaml` | **C2 + C3** | One eights envelope per write |

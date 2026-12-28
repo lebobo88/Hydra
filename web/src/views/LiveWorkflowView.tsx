@@ -20,6 +20,8 @@ import { ErrorScreen, DegradedBanner, OfflineBanner } from '../components/StateS
 import type { CockpitDialogState, HitlGate } from '../cockpit/types.ts';
 import { PHASES } from '../cockpit/types.ts';
 import { openWorkflowStream, previewNonce, resumeGate, replayWorkflow, CockpitWriteError } from '../api/client.ts';
+import type { LaunchOutcome } from '../api/client.ts';
+import { trackedLaunch } from '../cockpit/launch-tracker.ts';
 import { useSynthesis } from '../cockpit/SynthesisContext.ts';
 
 // ---------------------------------------------------------------------------
@@ -792,15 +794,32 @@ export function LiveWorkflowView({ workflowId, online }: LiveWorkflowViewProps):
   // Oracle synthesis wiring (R3 — wire to shell)
   const { setSynthesis } = useSynthesis();
 
+  // Launch confirmation: 'running' / 'refused' only come from the server's
+  // launch_outcome (or the plan_required park itself), never from the 202.
+  const [confirmed, setConfirmed] = useState<{ workflowId: string; outcome: LaunchOutcome } | null>(null);
+
   // Derive phase info
   const currentPhase = wfState.phase;
+  const outcome = confirmed?.workflowId === workflowId ? confirmed.outcome : null;
+  const planRefusal = outcome?.kind === 'refused'
+    ? outcome
+    : wfState.gate?.reason === 'plan_required' ? wfState.gate : null;
+  const launch = trackedLaunch(workflowId);
+  const ended = !!wfState.terminal || currentPhase === 'done' || currentPhase === 'surfaced';
+  const launchStatus: 'refused' | 'running' | 'launching' | null = planRefusal
+    ? 'refused'
+    : !launch || ended
+      ? null
+      : outcome?.kind === 'running' ? 'running' : 'launching';
   const isDispatchOrLater = !!currentPhase && (
     PHASES.indexOf(currentPhase as typeof PHASES[number]) >= PHASES.indexOf('dispatch')
   );
   const synthesisDone = !!currentPhase && (
     PHASES.indexOf(currentPhase as typeof PHASES[number]) > PHASES.indexOf('synthesis')
   );
-  const isExecuting = !!currentPhase && !wfState.terminal;
+  // A launch that is unconfirmed or refused is not executing.
+  const isExecuting = !!currentPhase && !wfState.terminal
+    && launchStatus !== 'launching' && launchStatus !== 'refused';
   const budgetPct = calcBudgetPct(wfState.budget?.spent_usd ?? 0, wfState.budget?.budget_usd ?? 0);
 
   // Push synthesis up to Oracle via context
@@ -875,6 +894,15 @@ export function LiveWorkflowView({ workflowId, online }: LiveWorkflowViewProps):
         setLoadError(null);
         if (event.type === 'state') {
           dispatch({ type: 'state', data: event.data as StateData });
+          const next = event.data.launch_outcome;
+          if (next && next.kind !== 'pending') {
+            // A refusal is final; 'pending' never downgrades a confirmation.
+            setConfirmed((prev) => (
+              prev?.workflowId === workflowId && prev.outcome.kind === 'refused'
+                ? prev
+                : { workflowId, outcome: next }
+            ));
+          }
         } else if (event.type === 'gate') {
           dispatch({ type: 'gate', data: event.data as HitlGate });
         } else if (event.type === 'trace') {
@@ -1061,7 +1089,8 @@ export function LiveWorkflowView({ workflowId, online }: LiveWorkflowViewProps):
     return <ErrorScreen message={loadError} />;
   }
 
-  const hasGate = !!wfState.gate;
+  // A plan_required park is a refusal, not a gate to approve.
+  const hasGate = !!wfState.gate && !planRefusal;
   const isTerminal = !!wfState.terminal;
 
   // Track which entries are "new" for the inscription animation
@@ -1121,6 +1150,23 @@ export function LiveWorkflowView({ workflowId, online }: LiveWorkflowViewProps):
       {actionError ? (
         <div className="inline-error" role="alert" aria-live="assertive">
           <span aria-hidden="true">▲</span> {actionError}
+        </div>
+      ) : null}
+
+      {/* ---- Launch confirmation ---- */}
+      {planRefusal ? (
+        <div className="inline-error" role="alert" data-testid="launch-status">
+          <strong>Launch refused: plan required</strong>
+          {planRefusal.next_action ? <p>{planRefusal.next_action}</p> : null}
+        </div>
+      ) : launchStatus ? (
+        <div role="status" data-testid="launch-status">
+          {launchStatus === 'running' ? 'Running' : 'Launching…'}
+        </div>
+      ) : null}
+      {launch?.log ? (
+        <div className="text-muted text-sm">
+          Log: <code className="mono" data-testid="launch-log">{launch.log}</code>
         </div>
       ) : null}
 
@@ -1297,14 +1343,16 @@ export function LiveWorkflowView({ workflowId, online }: LiveWorkflowViewProps):
       <div className="living-run-bottom-actions" role="group" aria-label="Workflow actions">
         {!isTerminal && online ? (
           <>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => { void openModifyBudget(); }}
-              disabled={busy}
-            >
-              Modify budget
-            </button>
+            {planRefusal ? null : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => { void openModifyBudget(); }}
+                disabled={busy}
+              >
+                Modify budget
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-danger btn-sm"

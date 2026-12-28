@@ -23,7 +23,9 @@ import {
   OfflineBanner,
 } from '../components/StateScreens.tsx';
 import { launchWorkflow, previewNonce, fetchSquads, fetchWorkflows } from '../api/client.ts';
-import type { WorkflowSummary, SquadPack, LaunchResult } from '../api/client.ts';
+import type { WorkflowSummary, SquadPack, LaunchResult, LaunchRefused, LaunchUnknown } from '../api/client.ts';
+import { trackLaunch } from '../cockpit/launch-tracker.ts';
+import { LaunchNotice } from '../components/LaunchNotice.tsx';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import type { CockpitDialogState } from '../cockpit/types.ts';
 import { crownOf, crownColorVar as crownColor } from '../cockpit/crowns.ts';
@@ -173,6 +175,7 @@ export function LaunchpadView({ live, offline, offlineSince }: LaunchpadViewProp
   const [intentHistory, setIntentHistory] = useState<string[]>(loadIntentHistory);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [notStarted, setNotStarted] = useState<LaunchRefused | LaunchUnknown | null>(null);
   const intentRef = useRef<HTMLTextAreaElement>(null);
 
   // ---- confirm dialog state (live launch nonce flow) ----------------------
@@ -341,9 +344,27 @@ export function LaunchpadView({ live, offline, offlineSince }: LaunchpadViewProp
     return active;
   }, [intentText, headSlugs, headMap]);
 
+  /** Attach to the workflow only on a 202. */
+  const handleLaunchResult = useCallback((goal: string, result: LaunchResult): void => {
+    if (result.outcome !== 'started') {
+      setNotStarted(result);
+      if (result.outcome === 'unknown') {
+        // Keep the goal in history but clear the box, so one click cannot relaunch.
+        setIntentHistory(addToIntentHistory(goal));
+        setIntentText('');
+      }
+      return;
+    }
+    trackLaunch(result.workflow_id, { log: result.log });
+    setIntentHistory(addToIntentHistory(goal));
+    setIntentText('');
+    window.location.hash = `#/workflow/${encodeURIComponent(result.workflow_id)}`;
+  }, []);
+
   const handleIntentSubmit = useCallback(async (): Promise<void> => {
     const goal = intentText.trim();
     if (!goal || !online) return;
+    setNotStarted(null);
 
     if (launchMode === 'live') {
       // Fetch nonce for live launch
@@ -374,18 +395,14 @@ export function LaunchpadView({ live, offline, offlineSince }: LaunchpadViewProp
       setLaunching(true);
       setLaunchError(null);
       try {
-        const result: LaunchResult = await launchWorkflow({ goal, live: false });
-        setIntentHistory(addToIntentHistory(goal));
-        setIntentText('');
-        // Navigate to the new workflow
-        window.location.hash = `#/workflow/${encodeURIComponent(result.workflow_id)}`;
+        handleLaunchResult(goal, await launchWorkflow({ goal, live: false }));
       } catch (e) {
         setLaunchError(e instanceof Error ? e.message : String(e));
       } finally {
         setLaunching(false);
       }
     }
-  }, [intentText, online, launchMode]);
+  }, [intentText, online, launchMode, handleLaunchResult]);
 
   const handleConfirmLaunch = useCallback(async (): Promise<void> => {
     if (!confirmNonce || !pendingLaunchGoal) return;
@@ -397,17 +414,15 @@ export function LaunchpadView({ live, offline, offlineSince }: LaunchpadViewProp
         live: true,
         confirmNonce,
       });
-      setIntentHistory(addToIntentHistory(pendingLaunchGoal));
-      setIntentText('');
       setDialogState(null);
       setConfirmNonce(null);
-      window.location.hash = `#/workflow/${encodeURIComponent(result.workflow_id)}`;
+      handleLaunchResult(pendingLaunchGoal, result);
     } catch (e) {
       setLaunchError(e instanceof Error ? e.message : String(e));
     } finally {
       setLaunching(false);
     }
-  }, [confirmNonce, pendingLaunchGoal]);
+  }, [confirmNonce, pendingLaunchGoal, handleLaunchResult]);
 
   // Direct-jump S → focus speak-intent
   useEffect(() => {
@@ -556,6 +571,7 @@ export function LaunchpadView({ live, offline, offlineSince }: LaunchpadViewProp
           setLaunchMode={setLaunchMode}
           intentRef={intentRef}
         />
+        {notStarted ? <LaunchNotice result={notStarted} /> : null}
 
         {/* ---- Recent-intent arc chips ----------------------------------- */}
         {intentHistory.length > 0 ? (
