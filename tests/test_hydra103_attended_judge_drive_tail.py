@@ -899,3 +899,118 @@ def test_id_less_skeleton_record_does_not_hide_an_id_less_revise(
 
     assert payload["status"] == "pending_hitl", payload
     assert "REVISE" in payload["pending_hitl"]["summary"], payload
+
+
+# -- rubrics the severity check cannot classify --------------------------------
+
+_UNCLASSIFIABLE = [
+    "   ", 7, ["x"], "unknown@1", " constitution-alignment@1", "",
+]
+_UNCLASSIFIABLE_IDS = [
+    "blank", "number", "list", "unregistered", "unstripped", "empty"]
+
+
+@pytest.mark.parametrize("rubric", _UNCLASSIFIABLE, ids=_UNCLASSIFIABLE_IDS)
+def test_stored_fail_with_unclassifiable_rubric_gates(
+        hermetic, monkeypatch, rubric) -> None:
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"outcome": "fail", "rubric_id": rubric})
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["gate_node"] == "judge_per_squad"
+    assert len(payload["pending_hitl"]["verdict_ids"]) == 1
+    assert payload["pending_hitl"]["options"] == ["approve_override", "reject"]
+
+
+def test_stored_fail_on_a_registered_low_severity_rubric_does_not_gate(
+        hermetic, monkeypatch) -> None:
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"outcome": "fail", "rubric_id": "brand-consistency@1"})
+
+    assert payload["status"] == "finalized", payload
+
+
+def _damage_fresh_verdicts(monkeypatch, origin: str, **damage) -> None:
+    """Damage the verdicts the judge node gets back for one origin's results."""
+    from hydra_core import supervisor
+
+    real = supervisor.dispatch_judge_with_fallback
+
+    def damaged(**kw):
+        verdict, attempts = real(**kw)
+        if kw["envelope"].get("origin_squad") == origin:
+            verdict = verdict.model_copy(update=damage)
+        return verdict, attempts
+
+    monkeypatch.setattr(supervisor, "dispatch_judge_with_fallback", damaged)
+
+
+def _fresh_gate(monkeypatch, gate: str, **damage) -> tuple[str, dict]:
+    """Finalize into a fail gate at `gate` built from damaged fresh verdicts."""
+    from uuid import uuid4
+
+    if gate == "judge_per_squad":
+        critic = _PerSquadCritic({"executive": "fail"})
+        monkeypatch.setattr(cli, "_finalize_critique_client", lambda _d: critic)
+        _damage_fresh_verdicts(monkeypatch, "executive", **damage)
+        wf, _tasks = _seed_workflow()
+    else:
+        _inject_critic(monkeypatch, "fail")
+        _damage_fresh_verdicts(monkeypatch, "hydra", **damage)
+        wf = str(uuid4())
+        sup, config = _open(wf)
+        sup.update_state(config, HydraState(
+            workflow_id=wf, root_goal="no squad results",
+            phase="synthesis").model_dump(mode="json"), as_node="judge_per_squad")
+    _rc, payload = _finalize(wf)
+    return wf, payload
+
+
+_GATES = ["judge_per_squad", "judge_synthesis"]
+
+
+@pytest.mark.parametrize("gate", _GATES)
+@pytest.mark.parametrize("rubric", [["x"], "unknown@1"],
+                         ids=["list", "unregistered"])
+def test_fresh_fail_with_unclassifiable_rubric_gates(
+        hermetic, monkeypatch, gate, rubric) -> None:
+    _wf, payload = _fresh_gate(monkeypatch, gate, rubric_id=rubric)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"]["gate_node"] == gate
+    assert payload["pending_hitl"]["options"] == ["approve_override", "reject"]
+
+
+# -- a gate that covers nothing can only be rejected ---------------------------
+
+def _uncoverable_gate(monkeypatch, kind: str) -> tuple[str, dict]:
+    if kind == "judge_synthesis":
+        return _fresh_gate(monkeypatch, kind, id=None)
+    outcome = "fail" if kind == "per_squad_fail" else "revise"
+    payload = _finalize_with_verdicts(
+        monkeypatch, {"outcome": outcome, "id": None})
+    return str(payload["pending_hitl"]["workflow_id"]), payload
+
+
+@pytest.mark.parametrize(
+    "kind", ["per_squad_fail", "attended_revise", "judge_synthesis"])
+def test_uncoverable_gate_offers_only_reject_and_rejecting_ends_the_run(
+        hermetic, monkeypatch, kind) -> None:
+    wf, payload = _uncoverable_gate(monkeypatch, kind)
+
+    assert payload["status"] == "pending_hitl", payload
+    gate = payload["pending_hitl"]
+    assert gate["verdict_ids"] == []
+    assert gate["options"] == ["reject"]
+    assert gate["default_option"] == "reject"
+    assert "cannot be overridden" in gate["summary"]
+    assert "re-run" in gate["summary"]
+
+    _resume_cli(monkeypatch, wf, "--action", "reject", "--gate-only")
+    for _ in range(2):  # no loop: the same terminal answer every time
+        _rc, payload = _finalize(wf)
+        assert payload["status"] == "workflow_terminal", payload
+    state = _state(wf)
+    assert state.phase == "surfaced"
+    assert state.pending_hitl is None
+    assert state.attended_finalized_record_id is None

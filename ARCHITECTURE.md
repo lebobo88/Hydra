@@ -116,7 +116,9 @@ a verdict dict or a critique response can claim it. A judge gate records the
 `approve_override`) stops those verdicts from gating again. A gate filed
 without `verdict_ids` covers only the one `fail` verdict it named (by rubric),
 and only if that verdict existed when the gate was filed. A missing or
-unreadable field covers nothing; a `fail` with no rubric gates.
+unreadable field covers nothing; a `fail` whose rubric is missing, malformed or
+unknown to the registry gates. A judge gate that covers no usable verdict offers
+only `reject`: the run is rejected and re-run.
 
 The gate wins: while any HITL gate is pending, including one `postcheck`
 filed, finalize returns it (`status: "pending_hitl"`), persists no
