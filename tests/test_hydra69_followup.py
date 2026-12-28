@@ -1206,7 +1206,7 @@ def test_e2e_plan_to_decision_record_real_checkpointer(monkeypatch, tmp_path):
         rc = _cmd_attended_step(step_args2)
     step2_out = json.loads(buf.getvalue())
     assert rc == 0, step2_out
-    assert step2_out["host_action"]["agent_type"] == "engineer", step2_out
+    assert step2_out["host_action"]["agent_type"] == "hydra:engineer", step2_out
     assert step2_out["task_id"] == str(step_task.task_id), step2_out
     gen_run_id = step2_out["run_id"]
 

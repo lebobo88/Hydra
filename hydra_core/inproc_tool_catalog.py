@@ -121,10 +121,10 @@ HYDRA_CONTROL_TOOL_SPECS: dict[str, dict[str, Any]] = {
     "hydra.workflow.step": {
         "description": (
             "Attended (host-bridged) execution: open the NEXT engineering stage "
-            "and pause for a visible host `engineer` subagent. Scaffolds a pp run "
+            "and pause for a visible host `hydra:engineer` subagent. Scaffolds a pp run "
             "off the planned task ledger and returns {status:'awaiting_host', "
-            "host_action:{agent_type:'engineer', prompt, cwd, call_key}, run_id, "
-            "stage_id}. The host spawns Agent(engineer) in cwd, then calls "
+            "host_action:{agent_type:'hydra:engineer', prompt, cwd, call_key}, run_id, "
+            "stage_id}. The host spawns Agent(hydra:engineer) in cwd, then calls "
             "hydra.workflow.submit_host_result. Requires a prior hydra.workflow.plan "
             "(shares its workflow_id checkpoint). Returns "
             "{status:'no_pending_engineering_task'} when engineering is done."),

@@ -103,7 +103,7 @@ def test_begin_pauses_for_engineer(tmp_path):
     res = _begin(disp, tmp_path)
     assert res["status"] == "awaiting_host"
     assert res["state"] == "await_generate"
-    assert res["host_action"]["agent_type"] == "engineer"
+    assert res["host_action"]["agent_type"] == "hydra:engineer"
     assert res["host_action"]["call_key"] == "generate-0"
     assert res["host_action"]["cwd"] == str(tmp_path)
     # start_stage ran under the engineering RBAC scope; nothing else yet.
@@ -126,7 +126,7 @@ def test_generate_then_judge_then_finalize_complete(tmp_path):
                 "tokens_in": 100, "tokens_out": 50, "model": "claude-opus-4-8"})
     assert res["status"] == "awaiting_host"
     assert res["state"] == "await_judge"
-    assert res["host_action"]["agent_type"] == "judge-cross-vendor"
+    assert res["host_action"]["agent_type"] == "hydra:judge-cross-vendor"
     assert res["host_action"]["call_key"] == "judge-run-1-stage-1-att-1-0"
     assert disp.count("record_attempt") == 1
     assert disp.count("gate_eligible_judges") == 1
@@ -216,7 +216,7 @@ def test_same_vendor_judge_routing(tmp_path):
     res = host_bridge.submit_host_result(
         disp, cursor_file=res["cursor_path"], call_key="generate-0",
         result={"text": "edited foo.py"})
-    assert res["host_action"]["agent_type"] == "judge-same-vendor"
+    assert res["host_action"]["agent_type"] == "hydra:judge-same-vendor"
 
 
 def test_duplicate_submit_is_exactly_once(tmp_path):
