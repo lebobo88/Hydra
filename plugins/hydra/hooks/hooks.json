@@ -97,7 +97,7 @@
         ]
       },
       {
-        "matcher": "^mcp__hydra_gateway__.+$",
+        "matcher": "^mcp__(?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__.+$",
         "hooks": [
           {
             "type": "command",
@@ -119,7 +119,7 @@
         ]
       },
       {
-        "matcher": "^mcp__(hydra_gateway__)?hydra_memory__.+$",
+        "matcher": "^mcp__((?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__)?hydra_memory__.+$",
         "hooks": [
           {
             "type": "command",
@@ -129,7 +129,7 @@
         ]
       },
       {
-        "matcher": "^mcp__(hydra_gateway__)?executive_suite__.+$",
+        "matcher": "^mcp__((?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__)?executive_suite__.+$",
         "hooks": [
           {
             "type": "command",
@@ -139,7 +139,7 @@
         ]
       },
       {
-        "matcher": "^mcp__(hydra_gateway__)?rlm_creative__.+$",
+        "matcher": "^mcp__((?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__)?rlm_creative__.+$",
         "hooks": [
           {
             "type": "command",
@@ -149,7 +149,7 @@
         ]
       },
       {
-        "matcher": "mcp__(hydra_gateway__)?senate__.*",
+        "matcher": "^mcp__((?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__)?senate__.*",
         "hooks": [
           {
             "type": "command",
@@ -176,7 +176,7 @@
         ]
       },
       {
-        "matcher": "^mcp__(hydra_gateway__)?hydra_memory__hydra-mem_write_.+$",
+        "matcher": "^mcp__((?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__)?hydra_memory__hydra-mem_write_.+$",
         "hooks": [
           {
             "type": "command",
@@ -186,7 +186,7 @@
         ]
       },
       {
-        "matcher": "^mcp__(hydra_gateway__)?(executive_suite__es|rlm_creative__rlm|senate__senate)_output_write$",
+        "matcher": "^mcp__((?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__)?(executive_suite__es|rlm_creative__rlm|senate__senate)_output_write$",
         "hooks": [
           {
             "type": "command",
