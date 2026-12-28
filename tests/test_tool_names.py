@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -119,9 +120,31 @@ def test_hook_readonly_names_carry_all_three_forms() -> None:
             assert name in hook.READONLY_TOOL_NAMES, name
 
 
-def test_hook_plugin_form_pre_is_routed_but_unbound(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("name", [
+    "mcp__plugin_x_evil__hydra_gateway__s__t",
+    "mcp__plugin__hydra_gateway__s__t",
+    "mcp__plugin___hydra_gateway__s__t",
+    "mcp__plugin__x_hydra_gateway__s__t",
+    "mcp__plugin_x__hydra_gateway__s__t",
+    "mcp__plugin_a__b_hydra_gateway__s__t",
+])
+def test_regex_itself_rejects_delimiter_spanning_plugin_names(name: str) -> None:
+    for pattern in (tn.GATEWAY_PREFIX_RE, hook.GATEWAY_PREFIX_RE):
+        assert pattern.match(name) is None
+    # as hooks.json embeds the un-anchored fragment
+    assert re.search("^" + tn.GATEWAY_PREFIX_FRAGMENT + ".+$", name) is None
+
+
+@pytest.mark.parametrize("plugin", ["hydra", "my-plug", "a_b"])
+def test_regex_accepts_plugin_names(plugin: str) -> None:
+    name = f"mcp__plugin_{plugin}_hydra_gateway__s__t"
+    for pattern in (tn.GATEWAY_PREFIX_RE, hook.GATEWAY_PREFIX_RE):
+        assert pattern.match(name) is not None
+    parts = tn.split_gateway_tool(name)
+    assert parts is not None and parts.plugin == plugin
+
+
+def _spy_gateway_pre(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     calls: list[str] = []
     real = hook._handle_gateway_pre
 
@@ -130,30 +153,77 @@ def test_hook_plugin_form_pre_is_routed_but_unbound(
         return real(payload, tool_name, environ)
 
     monkeypatch.setattr(hook, "_handle_gateway_pre", spy)
-    name = "mcp__plugin_hydra_hydra_gateway__hydra_memory__hydra-mem_semantic_search"
+    return calls
+
+
+def _run_pre(
+    tmp_path: Path, name: str, server: str, source: str,
+    tool_input: dict[str, Any],
+) -> tuple[int, Path, list[tuple[str, str | None]]]:
+    """``(rc, key path, [(decision, reason)])`` for one hook 'pre' call."""
     root = tmp_path / "proj"
     root.mkdir()
     key = tmp_path / "keys" / "gateway_identity.key"
     env = {"CLAUDE_PROJECT_DIR": str(root),
            "HYDRA_GATEWAY_IDENTITY_KEY_PATH": str(key)}
-    payload = {
-        "hook_event_name": "PreToolUse",
-        "tool_name": name,
-        "tool_input": {"query": "status"},
-        "mcp_server": {"name": "plugin:hydra:hydra_gateway", "source": "plugin"},
-    }
-
+    payload = {"hook_event_name": "PreToolUse", "tool_name": name,
+               "tool_input": tool_input,
+               "mcp_server": {"name": server, "source": source}}
     rc = hook.main(["hydra_hook.py", "pre"], json.dumps(payload), env)
+    audit = root / ".hydra" / "hydra_hook.audit.jsonl"
+    lines = audit.read_text(encoding="utf-8").splitlines() if audit.exists() else []
+    return rc, key, [(x["decision"], x.get("reason"))
+                     for x in map(json.loads, lines)
+                     if x.get("event") == "gateway_stamp"]
 
+
+def _memory_tool(prefix: str) -> str:
+    return prefix + "hydra_memory__hydra-mem_semantic_search"
+
+
+def test_hook_does_not_route_foreign_server_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _spy_gateway_pre(monkeypatch)
+    rc, key, stamps = _run_pre(
+        tmp_path, "mcp__plugin_x_evil__hydra_gateway__s__t", "hydra_gateway", "user",
+        {"_hydra_ctx": "the foreign tool's own argument"})
+    assert rc == 0
+    assert calls == []
+    assert capsys.readouterr().out == ""  # input not rewritten
+    assert not key.exists()
+    assert stamps == []
+
+
+@pytest.mark.parametrize("server,source", [
+    ("plugin:hydra:hydra_gateway", "plugin"),
+    ("hydra_gateway", "user"),
+])
+def test_hook_plugin_form_pre_is_routed_but_unbound(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    server: str, source: str,
+) -> None:
+    calls = _spy_gateway_pre(monkeypatch)
+    name = _memory_tool(tn.plugin_prefix())
+    rc, key, stamps = _run_pre(tmp_path, name, server, source, {"query": "status"})
     assert rc == 0
     assert calls == [name]
     assert capsys.readouterr().out == ""  # no updatedInput, so no _hydra_ctx
     assert not key.exists()
-    audit = (root / ".hydra" / "hydra_hook.audit.jsonl").read_text(encoding="utf-8")
-    stamps = [x for x in map(json.loads, audit.splitlines())
-              if x.get("event") == "gateway_stamp"]
-    assert [(x["decision"], x["reason"]) for x in stamps] == [
-        ("unbound", "mcp_server_name")]
+    assert stamps == [("unbound", "plugin_form_deferred")]
+
+
+def test_hook_gateway_form_control_still_stamps(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc, key, stamps = _run_pre(
+        tmp_path, _memory_tool(tn.GATEWAY_PREFIX), "hydra_gateway", "user",
+        {"query": "status"})
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "_hydra_ctx" in out["hookSpecificOutput"]["updatedInput"]
+    assert key.exists()
+    assert stamps == [("orchestrator", None)]
 
 
 def test_migrate_hooks_leaves_plugin_form_untouched(

@@ -16,9 +16,12 @@ from typing import Literal, NamedTuple
 GATEWAY_SERVER: str = "hydra_gateway"
 DEFAULT_PLUGIN: str = "hydra"
 
-#: Un-anchored, for hooks.json matchers and tests.
+#: Un-anchored, for hooks.json matchers and tests. A plugin name is runs of
+#: letters, digits and ``-`` joined by single ``_``, so it cannot span the
+#: ``__`` delimiter: ``mcp__plugin_x_y__hydra_gateway__...`` is a tool of
+#: server ``plugin_x_y``, not a gateway name.
 GATEWAY_PREFIX_FRAGMENT: str = (
-    r"mcp__(?:plugin_[A-Za-z0-9_-]+?_)?hydra_gateway__")
+    r"mcp__(?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__")
 GATEWAY_PREFIX_RE: re.Pattern[str] = re.compile("^" + GATEWAY_PREFIX_FRAGMENT)
 
 GATEWAY_PREFIX: str = f"mcp__{GATEWAY_SERVER}__"
@@ -41,11 +44,7 @@ def plugin_prefix(plugin: str = DEFAULT_PLUGIN) -> str:
 
 
 def _match_prefix(name: object) -> tuple[Kind, str | None, str] | None:
-    """``(kind, plugin, remainder)`` when ``name`` carries a gateway prefix.
-
-    The fragment alone lets the plugin part span a ``__`` delimiter, so that
-    ``mcp__plugin_x_y__hydra_gateway__s__t`` (server ``plugin_x_y``) would
-    pass as a gateway name. Such a plugin part is refused here."""
+    """``(kind, plugin, remainder)`` when ``name`` carries a gateway prefix."""
     if not isinstance(name, str):
         return None
     m = GATEWAY_PREFIX_RE.match(name)
@@ -54,10 +53,7 @@ def _match_prefix(name: object) -> tuple[Kind, str | None, str] | None:
     rest = name[m.end():]
     if m.group() == GATEWAY_PREFIX:
         return "gateway", None, rest
-    plugin = m.group()[len(_PLUGIN_HEAD):-len(_PLUGIN_TAIL)]
-    if "__" in plugin or plugin.endswith("_"):
-        return None
-    return "plugin", plugin, rest
+    return "plugin", m.group()[len(_PLUGIN_HEAD):-len(_PLUGIN_TAIL)], rest
 
 
 def split_gateway_tool(name: object) -> GatewayToolName | None:

@@ -542,7 +542,7 @@ GATEWAY_TOOL_PREFIX: str = "mcp__hydra_gateway__"
 GATEWAY_PLUGIN_TOOL_PREFIX: str = "mcp__plugin_hydra_hydra_gateway__"
 # Mirrors hydra_core.tool_names.GATEWAY_PREFIX_RE (Hydra#272): both forms.
 GATEWAY_PREFIX_RE: re.Pattern[str] = re.compile(
-    r"^mcp__(?:plugin_[A-Za-z0-9_-]+?_)?hydra_gateway__")
+    r"^mcp__(?:plugin_[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*_)?hydra_gateway__")
 GATEWAY_SERVER_NAME: str = "hydra_gateway"
 STAMP_FIELD: str = "_hydra_ctx"
 IDENTITY_MODE_ENV: str = "HYDRA_GATEWAY_IDENTITY_MODE"
@@ -723,6 +723,11 @@ def _classify_gateway_call(
 ) -> tuple[str, str | None, dict[str, Any]]:
     """Returns ``(decision, reason, claims)``; decision is ``orchestrator``,
     ``subagent`` or ``unbound``."""
+    # Plugin-form names never bind, whatever mcp_server claims (Hydra#273).
+    name = payload.get("tool_name")
+    if (isinstance(name, str) and GATEWAY_PREFIX_RE.match(name)
+            and not name.startswith(GATEWAY_TOOL_PREFIX)):
+        return "unbound", "plugin_form_deferred", {}
     server = payload.get("mcp_server")
     if (not isinstance(server, dict) or not isinstance(server.get("name"), str)
             or not server.get("name")):
