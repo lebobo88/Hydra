@@ -128,6 +128,8 @@ class HydraEnvelope(BaseModel):
 
 In **gateway mode**, Claude Code registers one server, `hydra_gateway`, which proxies the backends declared in `~/.hydra/backends.json`. Tool names are `mcp__hydra_gateway__<server>__<tool>`. In **standalone mode**, each server is registered directly in `~/.claude.json`.
 
+Both prefixes name the same gateway tool: `mcp__hydra_gateway__<server>__<tool>` and, when the gateway is registered by the plugin, `mcp__plugin_hydra_hydra_gateway__<server>__<tool>` (see `hydra_core/tool_names.py`).
+
 RBAC: tools are whitelisted per squad in `squad.yaml#tools`, and `MCPStdioDispatcher` enforces the allow-list on squad-originated calls made through the engine. The gateway itself is a flat passthrough for calls made from a Claude Code session; it does not arbitrate per-squad privilege (Hydra#94 and #95 change this).
 
 ---

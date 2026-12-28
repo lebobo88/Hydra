@@ -123,6 +123,8 @@ In gateway mode (tool names prefixed with `mcp__hydra_gateway__`):
 - **Hydra Memory** (mcp__hydra_gateway__hydra_memory__*) — episodic recall, semantic search, workflow history
 - **Gateway Meta-Tools** (gateway.*) — search, describe, navigate, scope, health across all backends
 
+Both prefixes name the same gateway tool: `mcp__hydra_gateway__<server>__<tool>` and, when the gateway is registered by the plugin, `mcp__plugin_hydra_hydra_gateway__<server>__<tool>` (see `hydra_core/tool_names.py`).
+
 In standalone mode (without gateway, each system registered individually):
 - **AgentSmith** (mcp__agentsmith__*), **TheEights** (mcp__eights__*), **ExecutiveSuite** (mcp__executive_suite__*), **Hydra Memory** (mcp__hydra_memory__*)
 
