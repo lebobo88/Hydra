@@ -597,6 +597,8 @@ The gateway reads `backends.json`, connects to each backend via stdio,
 and re-exposes their tools under namespaced names:
 `{server}__{tool_name}` → Claude sees `mcp__hydra_gateway__{server}__{tool_name}`.
 
+Both prefixes name the same gateway tool: `mcp__hydra_gateway__{server}__{tool_name}` and, when the gateway is registered by the plugin, `mcp__plugin_hydra_hydra_gateway__{server}__{tool_name}` (see `hydra_core/tool_names.py`).
+
 Hydra's internal dispatcher (`MCPStdioDispatcher`) also reads
 `backends.json` as a fallback, so supervisor/judge/squad_node calls
 still work when backends are absent from `~/.claude.json`.

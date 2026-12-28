@@ -517,3 +517,20 @@ def test_iolaus_log_non_dict_payload_writes_nothing(project):
         r = _run(LOG, stdin, project)
         assert r.returncode == 0, (stdin, r.stderr)
     assert not (project / ".hydra").exists()
+
+
+# ---------------------------------------------------------------- (n)
+
+
+def test_senate_matcher_is_anchored_at_the_start():
+    (matcher,) = [
+        g["matcher"] for g in _groups("PreToolUse")
+        if "senate__" in g.get("matcher", "")
+    ]
+    assert not hook_fires(matcher, "prefix_mcp__senate__a")
+    for name in (
+        "mcp__senate__senate_output_write",
+        _gw("senate", "senate.output.write"),
+        _sanitise(f"{tool_names.plugin_prefix('hydra')}senate__senate.output.write"),
+    ):
+        assert hook_fires(matcher, name), name
