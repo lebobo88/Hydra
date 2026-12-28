@@ -39,6 +39,8 @@ export interface WriteError {
   status: number;
   code?: string | undefined;
   error: string;
+  /** Parsed JSON response body, for writes whose refusals carry more fields. */
+  body?: Record<string, unknown> | undefined;
 }
 
 export class CockpitWriteError extends Error {
@@ -112,7 +114,7 @@ export async function apiPost<T>(
     const detail2: WriteError = errCode2 !== undefined
       ? { ok: false, status: res.status, code: errCode2, error: errMsg2 }
       : { ok: false, status: res.status, error: errMsg2 };
-    throw new CockpitWriteError(detail2);
+    throw new CockpitWriteError({ ...detail2, body: p });
   }
   return parsed as T;
 }
@@ -167,6 +169,8 @@ export interface HitlGate {
   default_option?: string | null;
   gate_node?: string;
   expires_at?: string | null;
+  /** Operator instruction on a plan_required park. */
+  next_action?: string | null;
 }
 
 export interface SquadPack {
@@ -202,11 +206,41 @@ export interface SearchResult {
   results?: Array<{ score?: number; content?: unknown; workflow_id?: string; cell?: string }>;
 }
 
-export interface LaunchResult {
+/** 202: the engine accepted the launch. Not yet proof that it is running. */
+export interface LaunchStarted {
+  outcome: 'started';
   workflow_id: string;
   pid?: number;
   log?: string;
   audit?: string;
+}
+
+/** 409: the engine refused; nothing was started. */
+export interface LaunchRefused {
+  outcome: 'refused';
+  workflow_id: string;
+  error: string;
+  reason?: string | undefined;
+  detail?: string | undefined;
+  remediation?: string | undefined;
+}
+
+/** 504: the engine may or may not be running this workflow. Never retry. */
+export interface LaunchUnknown {
+  outcome: 'unknown';
+  workflow_id: string;
+  error: string;
+  detail?: string | undefined;
+}
+
+export type LaunchResult = LaunchStarted | LaunchRefused | LaunchUnknown;
+
+/** Server-side classification carried on SSE / poll state (sse.ts launchOutcome). */
+export interface LaunchOutcome {
+  kind: 'refused' | 'pending' | 'running';
+  reason?: string | undefined;
+  next_action?: string | null | undefined;
+  summary?: string | null | undefined;
 }
 
 export interface ResumeResult {
@@ -286,7 +320,30 @@ export async function launchWorkflow(params: LaunchParams): Promise<LaunchResult
   if (params.budgetUsd !== undefined) body['budgetUsd'] = params.budgetUsd;
   body['live'] = params.live ?? false;
   if (params.confirmNonce) body['confirmNonce'] = params.confirmNonce;
-  return apiPost<LaunchResult>('/launch', body);
+  try {
+    const started = await apiPost<Omit<LaunchStarted, 'outcome'>>('/launch', body);
+    return { ...started, outcome: 'started' };
+  } catch (e) {
+    if (!(e instanceof CockpitWriteError)) throw e;
+    const { status, body: reply = {} } = e.detail;
+    const text = (key: string): string | undefined =>
+      typeof reply[key] === 'string' ? (reply[key] as string) : undefined;
+    const workflowId = text('workflow_id') ?? '';
+    if (status === 409 && reply['refused'] === true) {
+      return {
+        outcome: 'refused',
+        workflow_id: workflowId,
+        error: e.detail.error,
+        reason: text('reason'),
+        detail: text('detail'),
+        remediation: text('remediation'),
+      };
+    }
+    if (status === 504 && reply['outcome_unknown'] === true) {
+      return { outcome: 'unknown', workflow_id: workflowId, error: e.detail.error, detail: text('detail') };
+    }
+    throw e;
+  }
 }
 
 export interface ResumeParams {
@@ -353,7 +410,7 @@ export interface SseTraceEvent {
 }
 export interface SseStateEvent {
   type: 'state';
-  data: { phase?: string; selected_squads?: string[]; budget?: { budget_usd?: number; spent_usd?: number }; workflow_id?: string };
+  data: { phase?: string; selected_squads?: string[]; budget?: { budget_usd?: number; spent_usd?: number }; workflow_id?: string; launch_outcome?: LaunchOutcome };
 }
 export interface SseGateEvent {
   type: 'gate';

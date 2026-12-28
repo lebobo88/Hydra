@@ -702,6 +702,14 @@ export function GateCockpitView({ workflowId, online }: GateCockpitViewProps): J
             </pre>
           </section>
 
+          {/* A plan_required park is a refused launch: there is nothing to approve. */}
+          {gate.reason === 'plan_required' ? (
+            <div className="inline-error" role="alert" data-testid="plan-required-refusal">
+              <strong>Launch refused: plan required</strong>
+              {gate.next_action ? <p>{gate.next_action}</p> : null}
+            </div>
+          ) : null}
+
           {/* Default option notice */}
           {gate.default_option ? (
             <div className="default-option-notice" aria-label="Default option notice">
@@ -718,13 +726,14 @@ export function GateCockpitView({ workflowId, online }: GateCockpitViewProps): J
             <h2 id="resume-heading" className="section-heading">Resume action</h2>
             <div className="resume-action-list" role="group" aria-label="Resume actions">
               {RESUME_ACTIONS
-                .filter((a) =>
-                  !gate.options ||
-                  gate.options.includes(a.action) ||
-                  gate.options.length === 0 ||
-                  a.action === 'approve' ||
-                  a.action === 'reject'
-                )
+                .filter((a) => (gate.reason === 'plan_required'
+                  ? a.action === 'reject'
+                  : !gate.options ||
+                    gate.options.includes(a.action) ||
+                    gate.options.length === 0 ||
+                    a.action === 'approve' ||
+                    a.action === 'reject'
+                ))
                 .map((meta) => {
                   const isDefault = gate.default_option === meta.action;
                   const isVenom = meta.risk === 'venom';
@@ -773,14 +782,16 @@ export function GateCockpitView({ workflowId, online }: GateCockpitViewProps): J
               Ghost text — "Approving inscribes your name…"
               aria-describedby wired to approve button via the enclosing region.
           ---------------------------------------------------------------- */}
-          <p
-            className="gate-inscription-ghost"
-            id="gate-inscription-desc"
-            aria-label="Covenant notice"
-            data-testid="gate-inscription-ghost"
-          >
-            Approving inscribes your name and timestamp into the codex. This cannot be undone.
-          </p>
+          {gate.reason === 'plan_required' ? null : (
+            <p
+              className="gate-inscription-ghost"
+              id="gate-inscription-desc"
+              aria-label="Covenant notice"
+              data-testid="gate-inscription-ghost"
+            >
+              Approving inscribes your name and timestamp into the codex. This cannot be undone.
+            </p>
+          )}
         </div>
       ) : null}
     </div>
