@@ -162,11 +162,67 @@ def test_g5_non_breach_surface_files_no_gate(hermetic):
 
 
 def test_g6_second_finalize_is_idempotent(hermetic):
+    """Hydra#103, operator decision "the gate wins": while the breach gate is
+    open, finalize is non-finalized and writes no record id, however often it
+    runs, and it keeps returning that same gate."""
     wf, sup, config, first = _breach_workflow()
-    rid = first["decision_record_id"]
-    assert rid
-    assert sup.get_state(config).values["attended_finalized_record_id"] == rid
+    for payload in (first, _finalize(wf)[1]):
+        assert payload["ok"] is False
+        assert payload["status"] == "pending_hitl", payload
+        assert payload["decision_record_id"] is None
+        assert payload["pending_hitl"]["reason"] == BREACH_CODE
     rc, again = _finalize(wf)
     assert rc == 0, again
+    assert again["pending_hitl"] == first["pending_hitl"]
+    values = sup.get_state(config).values
+    assert values.get("attended_finalized_record_id") is None
+    assert values["pending_hitl"] == first["pending_hitl"]
+
+
+def test_g7_finalize_persists_the_record_once_the_gate_is_resolved(hermetic):
+    wf, sup, config, _first = _breach_workflow()
+    rc, body = _resume(wf, "approve", "approve_override")
+    assert rc == 0, body
+
+    rc, payload = _finalize(wf)
+
+    assert rc == 0, payload
+    assert payload["status"] == "finalized", payload
+    rid = payload["decision_record_id"]
+    assert rid
+    values = sup.get_state(config).values
+    assert values["attended_finalized_record_id"] == rid
+    assert values["phase"] == "done"
+    assert len([e for e in values["envelopes"]
+                if e.get("type") == "DECISION_RECORD"
+                and e.get("origin_squad") == "hydra"]) == 1
+    rc, again = _finalize(wf)
     assert again["status"] == "already_finalized"
     assert again["decision_record_id"] == rid
+
+
+def test_g8_already_finalized_does_not_mask_a_pending_gate(hermetic):
+    """A checkpoint holding both a record id and an open gate (what the
+    pre-fix finalize wrote) reports the gate."""
+    wf, sup, config, first = _breach_workflow()
+    sup.update_state(config, {"attended_finalized_record_id": "r-1"},
+                     as_node="postcheck")
+
+    _rc, payload = _finalize(wf)
+
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"] == first["pending_hitl"]
+
+
+def test_g9_finalize_keeps_a_gate_no_judge_filed(hermetic):
+    """Finalize never clears a gate, whichever node filed it."""
+    gate = {"reason": "over_budget", "gate_node": "dispatch",
+            "summary": "seeded", "options": ["approve_override", "abort"]}
+    wf, sup, config = _seed("ship the feature", pending_hitl=gate)
+
+    rc, payload = _finalize(wf)
+
+    assert rc == 0, payload
+    assert payload["status"] == "pending_hitl", payload
+    assert payload["pending_hitl"] == gate
+    assert sup.get_state(config).values["pending_hitl"] == gate
