@@ -85,6 +85,43 @@ function engineSuccess(args: LaunchArgs): LaunchToolResult {
   };
 }
 
+/**
+ * A real client whose child answers the first request with a retryable busy
+ * error and exits at once, so any resend finds no child.
+ */
+function busyThenExitClient(): { client: HydraControlClient; written: string[] } {
+  const written: string[] = [];
+  const client = new HydraControlClient();
+  const internals = client as unknown as {
+    proc: unknown;
+    handshakeComplete: boolean;
+    onChunk(chunk: string): void;
+  };
+  internals.handshakeComplete = true;
+  internals.proc = {
+    stdin: {
+      write: (line: string) => {
+        written.push(line);
+        const { id } = JSON.parse(line) as { id: number };
+        queueMicrotask(() => {
+          const error = { message: 'server busy executing a query' };
+          internals.onChunk(JSON.stringify({ jsonrpc: '2.0', id, error }) + '\n');
+          // What the client's exit handler does.
+          internals.proc = null;
+          internals.handshakeComplete = false;
+        });
+      },
+    },
+  };
+  return { client, written };
+}
+
+/** The workflow_id carried by a written tools/call line. */
+function sentWorkflowId(line: string): string {
+  return (JSON.parse(line) as { params: { arguments: { workflow_id: string } } })
+    .params.arguments.workflow_id;
+}
+
 /** Capture spawner: records calls and returns a fake pid. */
 function makeCaptureSpawner(store: Array<{ cmd: string; argv: string[] }>): import('../../server/launch.js').SpawnFn {
   return (cmd, args, _opts): SpawnResult => {
@@ -863,6 +900,21 @@ describe('launchWorkflow — live launch goes through the engine', () => {
     }
   });
 
+  it('(e) busy reply then child exit stays unknown: launch is never resent', async () => {
+    const { client, written } = busyThenExitClient();
+    _setLaunchClientForTest(client);
+
+    const result = await launchWorkflow({ goal: 'live', live: true });
+
+    expect(result).toMatchObject({
+      status: 'unknown',
+      workflow_id: sentWorkflowId(written[0]!),
+      error: 'launch_transport_error',
+    });
+    expect(written).toHaveLength(1);
+    expect(spawns).toHaveLength(0);
+  });
+
   it.each<[string, Record<string, unknown>]>([
     ['handshake failure', { connect: async () => { throw new Error('handshake failed'); } }],
     ['no child at send time', { connect: async () => {}, proc: null }],
@@ -1002,6 +1054,22 @@ describe('POST /api/launch — live results', () => {
       error: 'launch_transport_error',
       detail: expect.stringContaining(`may have started workflow ${minted}`),
     });
+    expect(spawns).toHaveLength(0);
+  });
+
+  it('(f) busy reply then child exit answers 504 outcome_unknown', async () => {
+    const { client, written } = busyThenExitClient();
+    _setLaunchClientForTest(client);
+
+    const res = await postLaunch(liveBody());
+
+    expect(res.status).toBe(504);
+    expect(res.body).toMatchObject({
+      refused: false,
+      outcome_unknown: true,
+      workflow_id: sentWorkflowId(written[0]!),
+    });
+    expect(written).toHaveLength(1);
     expect(spawns).toHaveLength(0);
   });
 

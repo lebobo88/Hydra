@@ -131,6 +131,7 @@ export class HydraControlNotSentError extends Error {
 
 const CALL_TIMEOUT_MS = 15_000;
 const BUSY_RETRY_DELAY_MS = 150;
+const LAUNCH_TOOL = 'hydra.workflow.launch';
 
 export class HydraControlClient {
   private proc: (ChildProcess & { stdin: Writable; stdout: Readable }) | null = null;
@@ -223,6 +224,9 @@ export class HydraControlClient {
   /**
    * Call a hydra_control tool.
    * Args are merged with the fixed cockpit envelope — browser cannot override envelope fields.
+   *
+   * A busy reply is retried once, except for launch: it is not idempotent, and
+   * a failed resend (HydraControlNotSentError) would hide the first dispatch.
    */
   async call<T = unknown>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
     try {
@@ -235,7 +239,7 @@ export class HydraControlClient {
       try {
         return await this._callRaw<T>(tool, args);
       } catch (e) {
-        if (isBusy(e)) {
+        if (isBusy(e) && tool !== LAUNCH_TOOL) {
           await sleep(BUSY_RETRY_DELAY_MS);
           return this._callRaw<T>(tool, args);
         }
@@ -284,7 +288,7 @@ export class HydraControlClient {
     squad?: string;
     budget?: number;
   }): Promise<LaunchToolResult> {
-    return this.call<LaunchToolResult>('hydra.workflow.launch', args);
+    return this.call<LaunchToolResult>(LAUNCH_TOOL, args);
   }
 
   /**
