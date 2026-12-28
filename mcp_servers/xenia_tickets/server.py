@@ -18,6 +18,7 @@ Constitution enforcement (defense-in-depth, Article V):
 
 Tools surface as mcp__hydra_gateway__xenia_tickets__* (server name "xenia-tickets" matches
 hook matcher mcp__.*ticket.*).
+(Plugin form: mcp__plugin_<plugin>_hydra_gateway__xenia_tickets__*.)
 """
 from __future__ import annotations
 

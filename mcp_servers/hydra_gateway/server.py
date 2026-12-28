@@ -6,6 +6,7 @@ registers only `hydra_gateway`; it discovers backends from
 
 Backend tools are exposed under their original server-qualified names:
 ``{server}__{tool_name}`` → Claude sees ``mcp__hydra_gateway__{server}__{tool_name}``.
+(Plugin-provided, it is ``mcp__plugin_<plugin>_hydra_gateway__...``; see ``hydra_core.tool_names``.)
 
 Also exposes 6 gateway meta-tools for search/describe/navigate/health.
 
@@ -784,6 +785,7 @@ def _build_static_tool_list(
     No live connections needed — the toolshed catalogs tools across
     16 backends. Tools are namespaced as ``{server}__{tool_name}`` so
     Claude sees ``mcp__hydra_gateway__{server}__{tool_name}``.
+    (Plugin form: ``mcp__plugin_<plugin>_hydra_gateway__{server}__{tool_name}``.)
 
     Only tools whose server has a matching entry in ``backends.json``
     (the ``specs`` dict) are advertised. If no backends are configured,
