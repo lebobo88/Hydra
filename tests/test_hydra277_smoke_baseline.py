@@ -215,6 +215,99 @@ def test_rerun_that_raises_stays_fail(tmp_path, monkeypatch, traces):
     assert _decisions(traces)[-1]["decision"] == "not_excused"
 
 
+def _git_out(repo, *args):
+    return subprocess.run(["git", *args], cwd=repo, check=True,
+                          capture_output=True, text=True).stdout
+
+
+def _xenia(tmp_path, monkeypatch, base_files):
+    """Base commit with no tests/ and no pytest config; returns the repo and the
+    cursor begin_stage would write. ``pytest.ini`` sits above the repo, so it
+    stops rootdir discovery without making detection see a pytest project."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    monkeypatch.setenv("HYDRA_WORKTREE_ROOT", str(tmp_path / "wt"))
+    repo = _repo(tmp_path, base_files, marker=("README.md", "base\n"))
+    cursor = _cursor(repo)
+    assert cursor["baseline_command"] is None and cursor["baseline_exit_code"] is None
+    cursor["repo_root"] = str(repo)
+    cursor["baseline_base_sha"] = _git_out(repo, "rev-parse", "HEAD").strip()
+    return repo, cursor
+
+
+def _assert_no_base_tree(tmp_path, repo):
+    assert _git_out(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert list((tmp_path / "wt").rglob("baseline-*")) == []
+
+
+def test_xenia_shape_excused_from_base_tree(tmp_path, monkeypatch, traces):
+    repo, cursor = _xenia(tmp_path, monkeypatch, {"scripts/test_tool.py": _CRASH})
+    _write(repo, "tests/test_ok.py", _OK)
+    calls = _record_pytest_runs(monkeypatch)
+    status, reason = _excuse(cursor, repo)
+    assert status == "pass", (reason, _decisions(traces))
+    decision = _decisions(traces)[-1]
+    assert decision["baseline_source"] == "base_tree"
+    assert decision["exit_code"] == decision["baseline_exit_code"] != 0
+    assert calls[0][0] == calls[1][0] and calls[0][1] != calls[1][1]
+    _assert_no_base_tree(tmp_path, repo)
+    # Second stage on the same base: served from the cache, no base run.
+    assert _excuse(cursor, repo)[0] == "pass"
+    assert len(calls) == 3
+
+
+def test_xenia_shape_new_crash_not_excused(tmp_path, monkeypatch, traces):
+    repo, cursor = _xenia(tmp_path, monkeypatch, {"scripts/tool.py": "x = 1\n"})
+    _write(repo, "tests/test_ok.py", _OK)
+    _write(repo, "scripts/test_tool.py", _CRASH)
+    assert _excuse(cursor, repo)[0] == "fail"
+    assert _decisions(traces)[-1]["baseline_source"] == "base_tree"
+    _assert_no_base_tree(tmp_path, repo)
+
+
+def test_base_tree_run_that_raises_stays_fail_and_cleans_up(
+        tmp_path, monkeypatch, traces):
+    repo, cursor = _xenia(tmp_path, monkeypatch, {"scripts/test_tool.py": _CRASH})
+    _write(repo, "tests/test_ok.py", _OK)
+    real = host_bridge.run_text
+    seen: list[str] = []
+
+    def _raise_in_base_tree(cmd, **kwargs):
+        if cmd[0] != "git" and "baseline-" in str(kwargs.get("cwd")):
+            seen.append(kwargs["cwd"])
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(host_bridge, "run_text", _raise_in_base_tree)
+    assert _excuse(cursor, repo)[0] == "fail"
+    assert len(seen) == 1
+    assert _decisions(traces)[-1]["baseline_source"] == "none"
+    _assert_no_base_tree(tmp_path, repo)
+    assert list((repo / ".harness" / "baseline").glob("*.base-*")) == []
+
+
+def test_base_tree_that_cannot_be_created_stays_fail(tmp_path, monkeypatch, traces):
+    """Even a re-run the unknown-exit rule would accept is refused."""
+    repo, cursor = _xenia(tmp_path, monkeypatch, {"scripts/tool.py": "x = 1\n"})
+    _write(repo, "tests/test_bad.py", _ONE_FAIL)
+    cursor["baseline_base_sha"] = "0" * 40
+    cmd, cwd = squad_node._detect_smoke_command_and_cwd(str(repo))
+    run = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    assert run.returncode == 1
+    cursor["baseline_failures"] = sorted(host_bridge._parse_failing_tests(run.stdout))
+    assert cursor["baseline_failures"]
+    assert _excuse(cursor, repo)[0] == "fail"
+    decision = _decisions(traces)[-1]
+    assert decision["current_failing"] == cursor["baseline_failures"]
+    assert decision["baseline_source"] == "none"
+
+
+def test_retry_restamped_generate_base_sha_is_not_a_base(tmp_path):
+    cursor = {"generate_base_sha": "a" * 40, "generate_index": 1}
+    assert host_bridge._baseline_base_sha(cursor) is None
+    cursor["baseline_base_sha"] = "b" * 40
+    assert host_bridge._baseline_base_sha(cursor) == "b" * 40
+
+
 def test_parse_collection_errors(tmp_path):
     outside = (tmp_path.parent / "Lib" / "site-packages" / "pluggy" / "_hooks.py")
     inside = tmp_path / "integrations" / "http_bridge" / "test_logic.py"
