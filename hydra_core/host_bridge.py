@@ -54,6 +54,7 @@ from .spawnable_agents import (
     JUDGE_CROSS_AGENT,
     JUDGE_SAME_AGENT,
 )
+from . import squad_node as _squad_node
 from .strict_json import dumps_strict
 from .squad_node import (
     Dispatcher,
@@ -2200,15 +2201,117 @@ def _parse_failing_tests(output: str) -> set[str]:
     return failing
 
 
+def _baseline_smoke_command(work_path: str) -> tuple[list[str] | None, str]:
+    """The one command the baseline and the excuse re-run share with smoke.
+
+    Hydra#277: exactly what ``smoke_job._run_smoke_tracked`` detects on the same
+    ``work_path``.
+    """
+    return _squad_node._detect_smoke_command_and_cwd(work_path)
+
+
+def _legacy_baseline_command() -> list[str]:
+    """Used only when no smoke command is detected (``cmd is None``)."""
+    import sys as _sys
+    return [_sys.executable, "-m", "pytest", "tests/", "--no-header", "-q", "--tb=no"]
+
+
+def _is_pytest_command(cmd: Sequence[str]) -> bool:
+    argv = [str(a) for a in cmd]
+    if argv[:2] in (["uv", "run"], ["poetry", "run"]):
+        argv = argv[2:]
+    if not argv:
+        return False
+    exe = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    if exe in ("pytest", "py.test"):
+        return True
+    return (exe == "py" or exe.startswith("python")) and any(
+        a == "-m" and b == "pytest" for a, b in zip(argv[1:], argv[2:]))
+
+
+_COLLECTING_RE = _re.compile(r"ERROR collecting (.+?)(?:\s+_+)?\s*$")
+# One space after ERROR: captured log records pad the level name with several.
+_SUMMARY_ERROR_RE = _re.compile(r"^ERROR (\S+?\.py(?:::.*?)?|\S*[\\/]\S*?)(?: - .*)?$")
+_QUOTED_PY_RE = _re.compile(r'File "([^"]+\.py)"')
+_BARE_PY_RE = _re.compile(r"""(?:[A-Za-z]:)?[^\s"':*?<>|()]+\.py\b""")
+
+
+def _repo_relative(raw: str, root: str | Path | None) -> str | None:
+    """Forward-slash path relative to *root*; ``None`` if absolute and outside."""
+    text = raw.strip().replace("\\", "/")
+    if not (os.path.isabs(text) or _re.match(r"[A-Za-z]:", text)):
+        return text.removeprefix("./")
+    if root is None:
+        return None
+    try:
+        rel = os.path.relpath(os.path.realpath(text), os.path.realpath(root))
+    except (OSError, ValueError):  # other drive
+        return None
+    rel = rel.replace("\\", "/")
+    return None if rel == ".." or rel.startswith("../") else rel
+
+
+def _parse_collection_errors(output: str, root: str | Path | None = None) -> set[str]:
+    """Paths pytest could not collect or crashed on (Hydra#277).
+
+    Reads ``ERROR collecting <path>`` headers, short-summary ``ERROR <path>``
+    lines and repo ``.py`` files named on ``INTERNALERROR>`` lines. A
+    ``path::test`` summary line (fixture error) is kept whole, so a new error
+    in an already-erroring file is still new.
+    """
+    errors: set[str] = set()
+    for line in output.splitlines():
+        s = line.strip()
+        if s.startswith("INTERNALERROR>"):
+            found = _QUOTED_PY_RE.findall(s) or _BARE_PY_RE.findall(s)
+            for raw in found:
+                rel = _repo_relative(raw, root)
+                if rel and "-packages/" not in rel:
+                    errors.add(rel)
+            continue
+        match = _COLLECTING_RE.search(s) or _SUMMARY_ERROR_RE.match(s)
+        if match:
+            path, sep, node = match.group(1).partition("::")
+            rel = _repo_relative(path, root) or path.replace("\\", "/")
+            errors.add(rel + sep + node)
+    return errors
+
+
+def _exit_code_of(res: Any) -> int | None:
+    code = getattr(res, "returncode", None)
+    return code if type(code) is int else None
+
+
+def _capture_baseline(project_path: str, repo_root: str | None = None) -> dict[str, Any]:
+    """Structured pre-change baseline: failing IDs, exit code, collection errors
+    and the command that produced them."""
+    record: dict[str, Any] = {}
+    failing = _capture_baseline_failures(project_path, repo_root=repo_root,
+                                         record=record)
+    return {
+        "failing": failing,
+        "exit_code": record.get("exit_code"),
+        "collection_errors": record.get("collection_errors") or [],
+        "command": record.get("command"),
+        "cwd": record.get("cwd"),
+    }
+
+
 def _capture_baseline_failures(
-        project_path: str, repo_root: str | None = None) -> list[str]:
+        project_path: str, repo_root: str | None = None, *,
+        record: dict[str, Any] | None = None) -> list[str]:
     """Run pytest before engineer changes; return sorted list of failing test IDs.
 
     Called at begin_stage time (fresh worktree = no engineer changes) so
     environment-specific failures (path-sensitive tests that always fail
     inside a worktree) are captured as the baseline.  A later smoke-fail
-    is treated as clean if current failures ⊆ baseline.
+    is treated as clean only if it matches this baseline.
 
+    Hydra#277: runs the smoke command itself (``_baseline_smoke_command``).
+    ``record``, when given, receives ``exit_code``, ``collection_errors``,
+    ``command`` and ``cwd`` (see ``_capture_baseline``).
+
+    Only when no smoke command is detected, the legacy candidate loop runs:
     GAP-a2 (Fix 3): tries repo_root first when provided, since an attended
     worktree (resolved via ``resolve_worktree_root()``, outside repo_root)
     does NOT have a tests/ directory of its own — the tests live in the repo
@@ -2219,7 +2322,7 @@ def _capture_baseline_failures(
     failures are NOT excused, which is the safe default).
     """
     import json as _json
-    import sys as _sys
+    record = {} if record is None else record
     # Build candidate list: prefer repo_root > project_path > parent
     candidates: list[str] = []
     if repo_root and repo_root != project_path:
@@ -2237,7 +2340,9 @@ def _capture_baseline_failures(
     # attended step budget on large repos. Cache completed baselines per
     # (anchor, HEAD sha) under <anchor>/.harness/baseline/<sha>.json so only
     # the first stage after a new commit pays the suite cost.
-    # Completed baselines are cached as <sha>.json (a JSON list of failing tests).
+    # Completed baselines are cached as <sha>.json: a dict of failing, exit_code,
+    # collection_errors, command, cwd (Hydra#277). A legacy JSON list is read as
+    # failing tests with an unknown exit code; a dict for another command is a miss.
     # Timeouts are now cached as a degraded marker: <sha>.timeout.json containing
     # {"timeout_s": <value>}.  On entry, if the marker exists for the current HEAD
     # sha, the function returns [] immediately without re-running the suite — raise
@@ -2260,6 +2365,12 @@ def _capture_baseline_failures(
                 cached = _json.loads(_cache_file.read_text(encoding="utf-8"))
                 if isinstance(cached, list):
                     return sorted(str(t) for t in cached)
+                if (isinstance(cached, dict)
+                        and isinstance(cached.get("failing"), list)
+                        and cached.get("command")
+                        == _baseline_smoke_command(project_path)[0]):
+                    record.update(cached)
+                    return sorted(str(t) for t in cached["failing"])
             # If a timeout marker exists the suite already exceeded its budget at
             # this commit.  Skip silently; operator can delete the marker or raise
             # HYDRA_BASELINE_TIMEOUT_S.
@@ -2275,35 +2386,45 @@ def _capture_baseline_failures(
         _cache_file = None
         _timeout_marker = None
 
-    for cwd in candidates:
-        tests_dir = Path(cwd) / "tests"
-        if not tests_dir.is_dir():
-            continue
+    try:
+        cmd, smoke_cwd = _baseline_smoke_command(project_path)
+    except Exception:  # noqa: BLE001 — baseline failure is non-fatal
+        return []
+    if cmd is None:
+        attempts = [(_legacy_baseline_command(), c) for c in candidates
+                    if (Path(c) / "tests").is_dir()]
+    elif _is_pytest_command(cmd):
+        attempts = [(cmd, smoke_cwd)]
+    else:
+        # A non-pytest smoke is never excused, so a baseline run buys nothing.
+        record.update(command=cmd, cwd=smoke_cwd)
+        return []
+
+    for argv, cwd in attempts:
         try:
-            res = run_text(
-                [
-                    _sys.executable, "-m", "pytest",
-                    "tests/", "--no-header", "-q", "--tb=no",
-                ],
+            res = run_text(argv, cwd=cwd, capture_output=True, check=False,
+                           timeout=_baseline_timeout_s())
+            output = res.stdout + "\n" + res.stderr
+            failing = sorted(_parse_failing_tests(output))
+            record.update(
+                exit_code=_exit_code_of(res),
+                collection_errors=sorted(_parse_collection_errors(output, cwd)),
+                command=cmd,
                 cwd=cwd,
-                capture_output=True,
-                check=False,
-                timeout=_baseline_timeout_s(),
             )
-            failing = sorted(_parse_failing_tests(res.stdout + "\n" + res.stderr))
             # Cache the completed result (empty list is a valid baseline) so
             # subsequent stages at the same HEAD skip the suite entirely.
             if _cache_file is not None:
                 try:
                     _cache_file.parent.mkdir(parents=True, exist_ok=True)
                     # Strict: read back by `_json.loads` above and used to
-                    # skip re-running the whole baseline suite; `failing` is
-                    # a list of test-id strings so this can never actually
-                    # trip, but guarding it keeps the enforcement test from
-                    # needing an allow-list entry for a genuinely read-back
-                    # value.
+                    # skip re-running the whole baseline suite; strings, ints
+                    # and None only, so this can never actually trip, but
+                    # guarding it keeps the enforcement test from needing an
+                    # allow-list entry for a genuinely read-back value.
                     _cache_file.write_text(
-                        dumps_strict(failing, label=f"baseline cache for {_sha}"),
+                        dumps_strict({"failing": failing, **record},
+                                     label=f"baseline cache for {_sha}"),
                         encoding="utf-8",
                     )
                 except Exception:  # noqa: BLE001 — cache write is best-effort
@@ -2800,7 +2921,7 @@ def begin_stage(
     # failures here are environment-specific rather than regressions introduced
     # by the engineer's changes.  Pass repo_root so pytest runs from the right
     # directory (worktrees don't carry their own tests/ dir).
-    baseline_failures = _capture_baseline_failures(work_path, repo_root=repo_root)
+    baseline = _capture_baseline(work_path, repo_root=repo_root)
     root = project_root or project_path
     _landing = _current_landing_ref(repo_root) if repo_root else {}
     cursor: dict[str, Any] = {
@@ -2839,7 +2960,13 @@ def begin_stage(
         # Reflexion×1 retry transition below so a retry attributes only its
         # own new commits, not the first attempt's.
         "generate_base_sha": _git_head_sha(work_path),
-        "baseline_failures": baseline_failures,
+        "baseline_failures": baseline["failing"],
+        # Hydra#277: a cursor without these reads as exit code unknown.
+        "baseline_exit_code": baseline["exit_code"],
+        "baseline_collection_errors": baseline["collection_errors"],
+        "baseline_command": baseline["command"],
+        # The stage's base tree; never re-stamped (generate_base_sha is).
+        "baseline_base_sha": _git_head_sha(work_path),
         "producer": "claude",
         "generate_index": 0,   # GAP-f: tracks Reflexion×1 — 0=first attempt, 1=retry
         "reflexion_critique": "",
@@ -3147,12 +3274,142 @@ def _attended_smoke_mode() -> str:
     return "sync" if raw == "sync" else "async"
 
 
+def _baseline_base_sha(cursor: dict[str, Any]) -> str | None:
+    """The stage's base commit. ``generate_base_sha`` is re-stamped on a
+    Reflexion retry (to a tree holding attempt 0's commits), so it stands in
+    only while no retry has happened."""
+    sha = cursor.get("baseline_base_sha")
+    if not sha and not cursor.get("generate_index"):
+        sha = cursor.get("generate_base_sha")
+    return sha if isinstance(sha, str) and _BASE_SHA_RE.match(sha) else None
+
+
+def _unlink_dir_link(link: Path) -> None:
+    """Remove a directory symlink or junction, never its target's contents."""
+    if os.path.islink(link):
+        os.unlink(link)
+    else:  # a Windows junction is removed as a directory
+        os.rmdir(link)
+
+
+def _remove_base_tree(repo_root: str, tree: Path, links: Sequence[str]) -> None:
+    """Remove the temporary base worktree without ``--force``; on refusal, log
+    it and leave it on disk."""
+    # Unlink mirrored squad links first so git never walks into a target. A
+    # link that will not go is logged and the worktree removal still runs.
+    for name in links:
+        try:
+            link = tree / "squads" / name
+            if _is_link_or_junction(link):
+                _unlink_dir_link(link)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("baseline base tree link %s not removed: %r", name, exc)
+    try:
+        res = _git(["worktree", "remove", str(tree)], repo_root)
+        if tree.exists():
+            _log.warning("baseline base tree left at %s: %s", tree,
+                         (res.stderr or "").strip()[:300])
+        elif res.returncode != 0:
+            # Not `git worktree prune`: repo-wide, it can deregister another
+            # stage's live worktree (see _remove_worktree).
+            _prune_single_worktree_admin_dir(repo_root, str(tree))
+    except Exception as exc:  # noqa: BLE001 — cleanup never changes a verdict
+        _log.warning("baseline base tree left at %s: %r", tree, exc)
+
+
+def _base_tree_baseline(cmd: list[str], smoke_cwd: str, work_path: str,
+                        repo_root: str | None, base_sha: str) -> dict[str, Any] | None:
+    """Run the CURRENT smoke command on the stage's base tree (Hydra#277).
+
+    Covers the baselines begin_stage could not take with this command, e.g. a
+    change that adds the first ``tests/`` folder. Returns ``{failing,
+    exit_code, collection_errors}``, cached per base sha and command, or
+    ``None`` when the tree or the run cannot be had.
+    """
+    import hashlib
+    import shlex
+    import tempfile
+    import uuid
+    try:
+        top = _git(["rev-parse", "--show-toplevel"], work_path).stdout.strip()
+        if not top:
+            return None
+        rel = os.path.relpath(os.path.realpath(smoke_cwd), os.path.realpath(top))
+        if rel == ".." or rel.startswith(".." + os.sep):
+            return None
+        # An argv that names the changed tree would test the change, not the base.
+        changed = os.path.normcase(os.path.realpath(top))
+        if any(changed in os.path.normcase(os.path.normpath(a)) for a in cmd):
+            return None
+        anchor = repo_root or top
+        key = hashlib.sha256(
+            json.dumps([cmd, rel], allow_nan=False).encode("utf-8")).hexdigest()[:16]
+        cache = Path(anchor) / ".harness" / "baseline" / f"{base_sha}.base-{key}.json"
+        if cache.is_file():
+            return json.loads(cache.read_text(encoding="utf-8"))
+        tree = (resolve_worktree_root(anchor)
+                / f"baseline-{base_sha[:8]}-{uuid.uuid4().hex[:8]}")
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        links: list[str] = []
+        try:
+            added = _git(["worktree", "add", "--detach", str(tree), base_sha], anchor)
+            if added.returncode != 0:
+                _log.warning("baseline base tree not created: %s",
+                             (added.stderr or "").strip()[:300])
+                return None
+            links = _mirror_squad_links(anchor, str(tree))
+            # Keep byproducts out of the tree so a plain remove succeeds.
+            with tempfile.TemporaryDirectory(
+                    prefix="hydra-base-cache-", ignore_cleanup_errors=True) as cache_dir:
+                env = dict(os.environ)
+                env["PYTHONDONTWRITEBYTECODE"] = "1"
+                # pytest shlex-splits PYTEST_ADDOPTS, so the path is quoted.
+                # Not `-p no:cacheprovider`: that removes the `cache` fixture.
+                option = shlex.quote(f"cache_dir={Path(cache_dir).as_posix()}")
+                env["PYTEST_ADDOPTS"] = (
+                    f"{env.get('PYTEST_ADDOPTS', '')} -o {option}").strip()
+                res = run_text(cmd, cwd=str(tree / rel), env=env,
+                               capture_output=True, check=False,
+                               timeout=_baseline_timeout_s())
+            output = res.stdout + "\n" + res.stderr
+            record = {
+                "failing": sorted(_parse_failing_tests(output)),
+                "exit_code": _exit_code_of(res),
+                "collection_errors": sorted(
+                    _parse_collection_errors(output, tree / rel)),
+            }
+        finally:
+            if tree.exists():
+                _remove_base_tree(anchor, tree, links)
+        if record["exit_code"] is None:
+            return None
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(
+                dumps_strict(record, label=f"base-tree baseline for {base_sha}"),
+                encoding="utf-8")
+        except Exception:  # noqa: BLE001 — cache write is best-effort
+            pass
+        return record
+    except Exception as exc:  # noqa: BLE001 — no base baseline excuses nothing
+        _log.warning("base-tree baseline failed: %r", exc)
+        return None
+
+
 def _apply_smoke_baseline_excuse(cursor: dict[str, Any], work_path: str,
                                  smoke_status: str, smoke_reason: str) -> tuple[str, str]:
     """GAP-a2 / Rider (a): compare a `fail` smoke against the baseline
-    failures captured before the engineer's change. If every currently-
-    failing test was ALREADY failing before the change, the smoke failure is
-    not attributable to this change — excuse it (Finding 6: bounded set).
+    captured before the engineer's change, and excuse it when it is not
+    attributable to the change (Finding 6: bounded set).
+
+    Hydra#277: re-runs the smoke command itself. With a known baseline exit
+    code, the re-run must exit with the same non-zero code, add no collection
+    error and fail only excusable tests. A baseline that is unusable (no
+    command detected, exit code unknown, or another command) is taken again on
+    the stage's base tree; if that fails the smoke stays ``fail``. With no base
+    commit recorded, or nothing measured, the exit code stays unknown: the
+    re-run must exit 1 with no collection error and a non-empty set of
+    excusable failures.
 
     Split out of ``_apply_judge`` (Hydra#70) so both the sync inline path and
     the async job-completion path apply the SAME excuse logic."""
@@ -3165,52 +3422,125 @@ def _apply_smoke_baseline_excuse(cursor: dict[str, Any], work_path: str,
         if _env_bl_raw else None
     )
     _captured_set = set(_captured_baseline)
-    if _env_allowlist is not None:
-        _excusable = (_captured_set & _env_allowlist) if _captured_set else _env_allowlist
-    else:
-        _excusable = _captured_set
 
-    if not _excusable:
-        return smoke_status, smoke_reason
+    def _excusable_from(captured: set[str], baseline_exit: int | None) -> set[str]:
+        # The allowlist only narrows a measured baseline; it stands in for one
+        # only when the exit code is unknown and nothing was captured.
+        if _env_allowlist is None:
+            return captured
+        if captured or baseline_exit is not None:
+            return captured & _env_allowlist
+        return _env_allowlist
 
-    _max_excuse = int(os.environ.get("HYDRA_SMOKE_BASELINE_MAX", "10"))
-    if len(_excusable) > _max_excuse:
+    _baseline_exit = cursor.get("baseline_exit_code")
+    _excusable = _excusable_from(_captured_set, _baseline_exit)
+    _baseline_command = cursor.get("baseline_command")
+    _baseline_errors = set(cursor.get("baseline_collection_errors") or [])
+    _decision: dict[str, Any] = {
+        "stage_id": cursor.get("stage_id"),
+        "command": None, "cwd": None,
+        "baseline_command": _baseline_command,
+        "exit_code": None, "baseline_exit_code": _baseline_exit,
+        "collection_errors": [], "new_collection_errors": [],
+        "current_failing": [], "excused": [], "new_failures": [],
+        "excusable_set_size": len(_excusable),
+        "baseline_source": "none",
+        "decision": "not_excused",
+    }
+
+    def _refuse(reason: str) -> tuple[str, str]:
+        _trace(cursor, "attended.smoke.baseline_excuse_decision", _decision)
+        return smoke_status, reason
+
+    def _too_broad() -> str | None:
+        limit = int(os.environ.get("HYDRA_SMOKE_BASELINE_MAX", "10"))
+        if len(_excusable) <= limit:
+            return None
         _trace(cursor, "attended.smoke.baseline_too_broad", {
             "stage_id": cursor.get("stage_id"),
-            "excusable_count": len(_excusable), "max": _max_excuse,
+            "excusable_count": len(_excusable), "max": limit,
         })
-        smoke_reason = (
+        return (
             f"smoke: baseline too broad ({len(_excusable)} excusable "
-            f"tests > HYDRA_SMOKE_BASELINE_MAX={_max_excuse}); "
+            f"tests > HYDRA_SMOKE_BASELINE_MAX={limit}); "
             "treating as real failure"
         )
-        return smoke_status, smoke_reason
 
-    import sys as _sys
     try:
-        _reruns = run_text(
-            [_sys.executable, "-m", "pytest", "tests/", "--no-header", "-q", "--tb=no"],
-            cwd=work_path, capture_output=True, check=False,
-            timeout=_baseline_timeout_s(),
-        )
-        _current_failing = _parse_failing_tests(_reruns.stdout + "\n" + _reruns.stderr)
-    except Exception:  # noqa: BLE001
-        _current_failing = set()
+        _cmd, _cwd = _baseline_smoke_command(work_path)
+        _argv = _cmd
+        if _cmd is None:
+            _argv, _cwd = _legacy_baseline_command(), work_path
+        _decision.update(command=_argv, cwd=_cwd)
+        if not _is_pytest_command(_argv):
+            return _refuse(smoke_reason)
+        _usable = _baseline_exit is not None and _baseline_command == _cmd
+        _base_sha = None if _usable or _cmd is None else _baseline_base_sha(cursor)
+        if _usable:
+            _decision["baseline_source"] = "cursor"
+        if _base_sha is None and (_broad := _too_broad()):
+            return _refuse(_broad)
+        _reruns = run_text(_argv, cwd=_cwd, capture_output=True, check=False,
+                           timeout=_baseline_timeout_s())
+        _output = _reruns.stdout + "\n" + _reruns.stderr
+        _exit = _exit_code_of(_reruns)
+        _current_failing = _parse_failing_tests(_output)
+        _current_errors = _parse_collection_errors(_output, _cwd)
+    except Exception:  # noqa: BLE001 — a re-run that cannot run excuses nothing
+        return _refuse(smoke_reason)
+
+    # A re-run that exits 0 can never be excused, so it needs no base run.
+    if _base_sha is not None and _exit not in (0, None):
+        _base = _base_tree_baseline(_cmd, _cwd, work_path,
+                                    cursor.get("repo_root"), _base_sha)
+        if _base is None:
+            _decision.update(exit_code=_exit,
+                             current_failing=sorted(_current_failing),
+                             collection_errors=sorted(_current_errors))
+            return _refuse(smoke_reason)
+        _captured_set = set(_base["failing"])
+        _baseline_exit = _base["exit_code"]
+        _excusable = _excusable_from(_captured_set, _baseline_exit)
+        _baseline_command = _cmd
+        _baseline_errors = set(_base["collection_errors"])
+        _decision.update(baseline_source="base_tree", baseline_command=_cmd,
+                         baseline_exit_code=_baseline_exit,
+                         excusable_set_size=len(_excusable))
+        if _broad := _too_broad():
+            return _refuse(_broad)
+
     _excused = _current_failing & _excusable
     _new_failures = _current_failing - _excusable
-    if _current_failing or _excused:
-        _trace(cursor, "attended.smoke.baseline_excuse_decision", {
-            "stage_id": cursor.get("stage_id"),
-            "current_failing": sorted(_current_failing),
-            "excused": sorted(_excused),
-            "new_failures": sorted(_new_failures),
-            "excusable_set_size": len(_excusable),
-        })
-    if not _new_failures:
+    _new_errors = _current_errors - _baseline_errors
+    # A non-zero code from another command says nothing about this one. A clean
+    # baseline is never downgraded: after it, any smoke failure is new.
+    _exit_unknown = (
+        _baseline_exit is None
+        or (_baseline_command != _cmd and _baseline_exit != 0)
+    )
+    if _exit_unknown:
+        _ok = (_exit == 1 and not _current_errors and bool(_current_failing)
+               and not _new_failures)
+    else:
+        _ok = (_exit == _baseline_exit != 0 and not _new_errors
+               and not _new_failures
+               # Exit 1 naming nothing (summary suppressed) proves nothing.
+               and (_exit != 1 or bool(_current_failing or _current_errors)))
+    _decision.update(
+        exit_code=_exit,
+        collection_errors=sorted(_current_errors),
+        new_collection_errors=sorted(_new_errors),
+        current_failing=sorted(_current_failing),
+        excused=sorted(_excused),
+        new_failures=sorted(_new_failures),
+        decision="excused" if _ok else "not_excused",
+    )
+    _trace(cursor, "attended.smoke.baseline_excuse_decision", _decision)
+    if _ok:
         smoke_status = "pass"
         smoke_reason = (
             f"smoke: {len(_current_failing)} failure(s) all pre-existed in "
-            f"baseline ({len(_excused)} excused); treated as pass"
+            f"baseline ({len(_excused)} excused, pytest exit {_exit}); treated as pass"
         )
     return smoke_status, smoke_reason
 
