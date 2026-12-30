@@ -308,6 +308,93 @@ def test_retry_restamped_generate_base_sha_is_not_a_base(tmp_path):
     assert host_bridge._baseline_base_sha(cursor) == "b" * 40
 
 
+def test_allowlist_does_not_override_clean_baseline(tmp_path, monkeypatch, traces):
+    repo = _repo(tmp_path, {"tests/test_x.py": _OK})
+    cursor = _cursor(repo)
+    assert cursor["baseline_exit_code"] == 0
+    monkeypatch.setenv("HYDRA_SMOKE_BASELINE_TESTS", "tests/test_x.py::test_ok")
+    _write(repo, "tests/test_x.py", "def test_ok():\n    assert False\n")
+    assert _excuse(cursor, repo)[0] == "fail"
+    decision = _decisions(traces)[-1]
+    assert decision["exit_code"] == 1 and decision["baseline_exit_code"] == 0
+    assert decision["excusable_set_size"] == 0
+
+
+def test_clean_baseline_from_another_command_is_not_downgraded(tmp_path):
+    repo = _repo(tmp_path, {"tests/test_bad.py": _ONE_FAIL})
+    cursor = {"stage_id": "s",
+              "baseline_failures": ["tests/test_bad.py::test_bad"],
+              "baseline_exit_code": 0, "baseline_command": ["other"]}
+    assert _excuse(cursor, repo)[0] == "fail"
+
+
+def test_allowlist_does_not_widen_a_measured_baseline(tmp_path, monkeypatch):
+    """Baseline exit 1 from a fixture error only: no FAILED id was captured, so
+    an allowlisted test that now fails is still new."""
+    fixture_error = "def test_needs(no_such_fixture):\n    pass\n"
+    repo = _repo(tmp_path, {"tests/test_fixture.py": fixture_error,
+                            "tests/test_x.py": _OK})
+    cursor = _cursor(repo)
+    assert cursor["baseline_exit_code"] == 1 and cursor["baseline_failures"] == []
+    monkeypatch.setenv("HYDRA_SMOKE_BASELINE_TESTS", "tests/test_x.py::test_ok")
+    _write(repo, "tests/test_x.py", "def test_ok():\n    assert False\n")
+    assert _excuse(cursor, repo)[0] == "fail"
+
+
+def _linked_base_tree(tmp_path, link):
+    """A detached worktree holding ``squads/pack`` -> an outside directory."""
+    repo = _repo(tmp_path, {".gitignore": "squads/\n"})
+    target = tmp_path / "pack"
+    _write(target, "keep.txt", "keep\n")
+    tree = tmp_path / "base-tree"
+    _git_out(repo, "worktree", "add", "-q", "--detach", str(tree), "HEAD")
+    (tree / "squads").mkdir()
+    link(target, tree / "squads" / "pack")
+    return repo, tree, target
+
+
+def _assert_tree_removed(repo, tree, target):
+    assert not tree.exists()
+    assert _git_out(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="directory junctions")
+def test_base_tree_cleanup_with_junction(tmp_path, caplog):
+    import _winapi
+
+    repo, tree, target = _linked_base_tree(
+        tmp_path, lambda to, at: _winapi.CreateJunction(str(to), str(at)))
+    host_bridge._remove_base_tree(str(repo), tree, ["pack"])
+    _assert_tree_removed(repo, tree, target)
+    assert "not removed" not in caplog.text
+
+
+def test_base_tree_removed_when_link_removal_fails(tmp_path, monkeypatch, caplog):
+    repo, tree, target = _linked_base_tree(tmp_path, host_bridge._create_dir_link)
+
+    def _boom(link):
+        raise PermissionError("held open")
+
+    monkeypatch.setattr(host_bridge, "_unlink_dir_link", _boom)
+    host_bridge._remove_base_tree(str(repo), tree, ["pack"])
+    assert "not removed" in caplog.text
+    _assert_tree_removed(repo, tree, target)
+
+
+def test_base_tree_run_with_space_in_temp_dir(tmp_path, monkeypatch, traces):
+    import tempfile
+
+    repo, cursor = _xenia(tmp_path, monkeypatch, {"scripts/test_tool.py": _CRASH})
+    _write(repo, "tests/test_ok.py", _OK)
+    spaced = tmp_path / "temp dir"
+    spaced.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(spaced))
+    assert _excuse(cursor, repo)[0] == "pass", _decisions(traces)
+    decision = _decisions(traces)[-1]
+    assert decision["baseline_exit_code"] == decision["exit_code"] != 4
+
+
 def test_parse_collection_errors(tmp_path):
     outside = (tmp_path.parent / "Lib" / "site-packages" / "pluggy" / "_hooks.py")
     inside = tmp_path / "integrations" / "http_bridge" / "test_logic.py"

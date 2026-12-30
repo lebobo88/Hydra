@@ -3284,15 +3284,27 @@ def _baseline_base_sha(cursor: dict[str, Any]) -> str | None:
     return sha if isinstance(sha, str) and _BASE_SHA_RE.match(sha) else None
 
 
+def _unlink_dir_link(link: Path) -> None:
+    """Remove a directory symlink or junction, never its target's contents."""
+    if os.path.islink(link):
+        os.unlink(link)
+    else:  # a Windows junction is removed as a directory
+        os.rmdir(link)
+
+
 def _remove_base_tree(repo_root: str, tree: Path, links: Sequence[str]) -> None:
     """Remove the temporary base worktree without ``--force``; on refusal, log
     it and leave it on disk."""
-    try:
-        # Unlink mirrored squad links first so git never walks into a target.
-        for name in links:
+    # Unlink mirrored squad links first so git never walks into a target. A
+    # link that will not go is logged and the worktree removal still runs.
+    for name in links:
+        try:
             link = tree / "squads" / name
             if _is_link_or_junction(link):
-                os.unlink(link)
+                _unlink_dir_link(link)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("baseline base tree link %s not removed: %r", name, exc)
+    try:
         res = _git(["worktree", "remove", str(tree)], repo_root)
         if tree.exists():
             _log.warning("baseline base tree left at %s: %s", tree,
@@ -3315,6 +3327,7 @@ def _base_tree_baseline(cmd: list[str], smoke_cwd: str, work_path: str,
     ``None`` when the tree or the run cannot be had.
     """
     import hashlib
+    import shlex
     import tempfile
     import uuid
     try:
@@ -3350,9 +3363,11 @@ def _base_tree_baseline(cmd: list[str], smoke_cwd: str, work_path: str,
                     prefix="hydra-base-cache-", ignore_cleanup_errors=True) as cache_dir:
                 env = dict(os.environ)
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
+                # pytest shlex-splits PYTEST_ADDOPTS, so the path is quoted.
+                # Not `-p no:cacheprovider`: that removes the `cache` fixture.
+                option = shlex.quote(f"cache_dir={Path(cache_dir).as_posix()}")
                 env["PYTEST_ADDOPTS"] = (
-                    f"{env.get('PYTEST_ADDOPTS', '')} -o "
-                    f"cache_dir={Path(cache_dir).as_posix()}").strip()
+                    f"{env.get('PYTEST_ADDOPTS', '')} -o {option}").strip()
                 res = run_text(cmd, cwd=str(tree / rel), env=env,
                                capture_output=True, check=False,
                                timeout=_baseline_timeout_s())
@@ -3392,7 +3407,7 @@ def _apply_smoke_baseline_excuse(cursor: dict[str, Any], work_path: str,
     error and fail only excusable tests. A baseline that is unusable (no
     command detected, exit code unknown, or another command) is taken again on
     the stage's base tree; if that fails the smoke stays ``fail``. With no base
-    commit recorded, or an env allowlist only, the exit code stays unknown: the
+    commit recorded, or nothing measured, the exit code stays unknown: the
     re-run must exit 1 with no collection error and a non-empty set of
     excusable failures.
 
@@ -3408,13 +3423,17 @@ def _apply_smoke_baseline_excuse(cursor: dict[str, Any], work_path: str,
     )
     _captured_set = set(_captured_baseline)
 
-    def _excusable_from(captured: set[str]) -> set[str]:
+    def _excusable_from(captured: set[str], baseline_exit: int | None) -> set[str]:
+        # The allowlist only narrows a measured baseline; it stands in for one
+        # only when the exit code is unknown and nothing was captured.
         if _env_allowlist is None:
             return captured
-        return (captured & _env_allowlist) if captured else _env_allowlist
+        if captured or baseline_exit is not None:
+            return captured & _env_allowlist
+        return _env_allowlist
 
-    _excusable = _excusable_from(_captured_set)
     _baseline_exit = cursor.get("baseline_exit_code")
+    _excusable = _excusable_from(_captured_set, _baseline_exit)
     _baseline_command = cursor.get("baseline_command")
     _baseline_errors = set(cursor.get("baseline_collection_errors") or [])
     _decision: dict[str, Any] = {
@@ -3480,8 +3499,8 @@ def _apply_smoke_baseline_excuse(cursor: dict[str, Any], work_path: str,
                              collection_errors=sorted(_current_errors))
             return _refuse(smoke_reason)
         _captured_set = set(_base["failing"])
-        _excusable = _excusable_from(_captured_set)
         _baseline_exit = _base["exit_code"]
+        _excusable = _excusable_from(_captured_set, _baseline_exit)
         _baseline_command = _cmd
         _baseline_errors = set(_base["collection_errors"])
         _decision.update(baseline_source="base_tree", baseline_command=_cmd,
@@ -3493,12 +3512,11 @@ def _apply_smoke_baseline_excuse(cursor: dict[str, Any], work_path: str,
     _excused = _current_failing & _excusable
     _new_failures = _current_failing - _excusable
     _new_errors = _current_errors - _baseline_errors
-    # A baseline taken with another command says nothing about this exit code.
-    # A clean or missing baseline with only an env allowlist is the lazy fallback.
+    # A non-zero code from another command says nothing about this one. A clean
+    # baseline is never downgraded: after it, any smoke failure is new.
     _exit_unknown = (
         _baseline_exit is None
-        or _baseline_command != _cmd
-        or (not _captured_set and _env_allowlist is not None and _baseline_exit == 0)
+        or (_baseline_command != _cmd and _baseline_exit != 0)
     )
     if _exit_unknown:
         _ok = (_exit == 1 and not _current_errors and bool(_current_failing)
