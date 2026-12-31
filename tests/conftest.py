@@ -133,14 +133,15 @@ def pytest_collection_modifyitems(config, items):
     a default run never spawns a daemon.
     """
     selected = config.getoption("markexpr", default="") or ""
-    if LIVE_DAEMON_MARKER in selected:
-        return
-    skip = pytest.mark.skip(
-        reason="needs a live MCP daemon; run with -m live_daemon"
-    )
-    for item in items:
-        if item.get_closest_marker(LIVE_DAEMON_MARKER) is not None:
-            item.add_marker(skip)
+    for marker, reason in (
+        (LIVE_DAEMON_MARKER, "needs a live MCP daemon; run with -m live_daemon"),
+        ("network", "fetches from GitHub; run with -m network"),
+    ):
+        if marker in selected:
+            continue
+        for item in items:
+            if item.get_closest_marker(marker) is not None:
+                item.add_marker(pytest.mark.skip(reason=reason))
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -1,12 +1,62 @@
 {
   "name": "hydra-local",
   "owner": { "name": "rob" },
-  "description": "Local marketplace wrapping the Hydra enterprise agent mesh plugin.",
+  "description": "Hydra and its squad packs: the supervisor plugin from this checkout, each pack from its release tag.",
   "plugins": [
     {
       "name": "hydra",
       "source": "./plugins/hydra",
       "description": "Hydra — supervisor that routes work across executive/engineering/creative squads."
+    },
+    {
+      "name": "agentsmith",
+      "source": { "source": "github", "repo": "lebobo88/AgentSmith", "ref": "v0.1.0" },
+      "description": "AgentSmith meta-governance and agent-factory pack."
+    },
+    {
+      "name": "pp",
+      "source": { "source": "github", "repo": "lebobo88/pair-programmer", "ref": "v0.1.0" },
+      "description": "pair-programmer engineering harness pack."
+    },
+    {
+      "name": "xenia",
+      "source": { "source": "github", "repo": "lebobo88/Xenia-Support", "ref": "v1.1.0" },
+      "description": "Xenia customer-support pack."
+    },
+    {
+      "name": "rlm-creative",
+      "source": { "source": "github", "repo": "lebobo88/RLM-Creative", "ref": "v1.0.0" },
+      "description": "RLM Creative Studio (garland) pack. v1.0.0 does not install on Claude Code 2.1.358 (invalid plugin.json), so it is not a Hydra dependency."
+    },
+    {
+      "name": "senate",
+      "source": { "source": "github", "repo": "lebobo88/Senate", "ref": "v1.0.0" },
+      "description": "Senate legal and compliance pack. v1.0.0 does not install on Claude Code 2.1.358 (invalid plugin.json), so it is not a Hydra dependency."
+    },
+    {
+      "name": "rlm-gaming",
+      "source": { "source": "github", "repo": "lebobo88/RLM-Gaming", "ref": "v0.1.0" },
+      "description": "RLM-Gaming game-development pack."
+    },
+    {
+      "name": "executive-suite",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/lebobo88/ExecutiveSuite.git",
+        "path": "plugins/executive-suite",
+        "ref": "v1.0.0"
+      },
+      "description": "ExecutiveSuite C-suite pack."
+    },
+    {
+      "name": "marketbliss",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/lebobo88/MarketBliss.git",
+        "path": "plugins/marketbliss",
+        "ref": "v1.0.0"
+      },
+      "description": "MarketBliss marketing pack."
     }
   ]
 }

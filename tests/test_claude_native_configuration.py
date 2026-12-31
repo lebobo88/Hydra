@@ -157,7 +157,7 @@ def test_plugin_and_project_contexts_have_documented_activation_boundary() -> No
     manifest = json.loads((PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "0.1.7"
+    assert manifest["version"] == "0.2.0"
     assert manifest["author"]["name"] == "rob"
     assert "hooks" not in manifest
     assert len(manifest["agents"]) == 6
