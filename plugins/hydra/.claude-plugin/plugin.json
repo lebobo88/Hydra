@@ -3,8 +3,16 @@
   "author": {
     "name": "rob"
   },
-  "description": "Hydra — Enterprise Agent Mesh supervisor with native Claude Code host surfaces; routes work across executive, engineering, creative, legal, customer-support, and governed squad packs.",
-  "version": "0.1.7",
+  "description": "Hydra — Enterprise Agent Mesh supervisor with native Claude Code host surfaces; routes work across executive, engineering, creative, legal, customer-support, and governed squad packs. Installing it does not install the rlm-creative (creative) or senate (legal) packs, whose v1.0.0 manifests fail to load (lebobo88/RLM-Creative#25, lebobo88/Senate#17).",
+  "version": "0.2.0",
+  "dependencies": [
+    "agentsmith",
+    "pp",
+    "xenia",
+    "rlm-gaming",
+    "executive-suite",
+    "marketbliss"
+  ],
   "agents": [
     "./agents/hydra.md",
     "./agents/hydra-plaza.md",

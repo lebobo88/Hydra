@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "hydra_gateway": {
+      "type": "stdio",
+      "command": "${HYDRA_PYTHON:-python}",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/gateway_launch.py"]
+    }
+  }
+}

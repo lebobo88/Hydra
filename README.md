@@ -130,7 +130,7 @@ The five `marketing-*` squad directories are filesystem symlinks into the Market
 
 - `claude-native`: the squad runs as a plugin-scoped Claude Code subagent. Today only each squad's lead agent is mapped (`hydra_core/native_packs.py`); the lead adopts the other heads' perspectives in-process.
 - `mcp`: the engineering squad. Hydra drives pair-programmer's stage protocol; it never fans out raw engineer subagents.
-- `claude-skill`: the squad is driven through its pack's skill. `customer-support` has no plugin yet, so its work runs in a general-purpose subagent.
+- `claude-skill`: the squad is driven through its pack's skill. `customer-support` work runs in a general-purpose subagent.
 - `stub`: declared so the router and governance know the squad; it does no work.
 
 **Head names.** Squads carry a mythic naming overlay in `squads/<slug>/heads.yaml` (roster code: `hydra_core/heads.py`). Engineering's overlay names eight heads (Daedalus, Prometheus, Argus, Hygeia, Cerberus, Charon, Mnemosyne, Asclepius). Garland's names eight (Calliope, Erato, Polyhymnia, Terpsichore, Euterpe, Clio, Urania, Helios) plus seven Helios sub-crew roles (video-synth, audio-foley, music-score, dialogue-mix, blender-model, blender-rig, governance-c2pa). Mythic names are for prose; slugs are what envelopes, schemas and logs use (`docs/BRAND.md`).
@@ -249,7 +249,7 @@ python -m hydra_core.cli doctor
 
 ### 3. Register the plugin with Claude Code
 
-The repo is its own local marketplace (`.claude-plugin/marketplace.json`, plugin source `plugins/hydra`). From the repo directory, inside Claude Code:
+The repo is its own local marketplace (`.claude-plugin/marketplace.json`). It lists Hydra and every squad pack, each pack pinned to a release tag. Installing `hydra` also installs its [plugin dependencies](https://code.claude.com/docs/en/plugins/dependencies): `agentsmith`, `pp`, `xenia`, `rlm-gaming`, `executive-suite` and `marketbliss`. From the repo directory, inside Claude Code:
 
 ```
 /plugin marketplace add .
@@ -259,14 +259,19 @@ The repo is its own local marketplace (`.claude-plugin/marketplace.json`, plugin
 
 The plugin sets `hydra:hydra` as the session's main agent (`plugins/hydra/settings.json`).
 
-### 4. Register the gateway
+Two packs are listed but not installed. The v1.0.0 `plugin.json` of `rlm-creative` and of `senate` fails to load on Claude Code 2.1.358 (`claude plugin validate` rejects its component paths), and one failing dependency fails the whole install. This install therefore gives you no `rlm-creative:*` or `senate:*` agents, which the garland and legal-compliance squads need.
 
-The MCP gateway is a separate, machine-local registration and is not shipped by the plugin. Follow [`docs/MCP_SETUP.md`](docs/MCP_SETUP.md).
+`pp` v0.1.0 installs, but its tag does not contain the built daemon (`daemon/dist`), so that plugin's own MCP servers and hooks fail until you run `npm ci && npm run build` in the `daemon` folder of its install path (`claude plugin list --json`). The Hydra gateway does not use that copy; it uses the backends in `~/.hydra/backends.json`.
+
+### 4. Point the gateway at this checkout
+
+The plugin registers the MCP gateway (`hydra_gateway`). Set `HYDRA_ROOT` to this checkout, or `AIAPP_BASE` to its parent, before starting Claude Code. If you registered the gateway by hand before, remove that copy: `claude mcp remove hydra_gateway -s user`. Details: [`docs/MCP_SETUP.md`](docs/MCP_SETUP.md).
 
 ### Verify
 
 ```
-/mcp              # expect hydra_gateway connected
+hydra doctor      # warns if the gateway is also registered by hand
+/mcp              # expect plugin:hydra:hydra_gateway connected
 /hydra:squads     # expect 15 squads: 12 active, 3 stubs
 ```
 
@@ -362,7 +367,7 @@ These are verified against the code and tracked in the [unified orchestration pl
 - **Seven in-repo tools are not advertised by the gateway catalog**, and several plugin hook matchers use outdated tool names and never fire ([#81](https://github.com/lebobo88/Hydra/issues/81), [#82](https://github.com/lebobo88/Hydra/issues/82)).
 - **Engineering emitted by a squad pack runs headless**, not through the visible engineer and judge ([#87](https://github.com/lebobo88/Hydra/issues/87)).
 - **Eight plugin agents are never spawned** (`hydra-supervisor`, `hydra-router`, `hydra-planner`, `hydra-synthesizer`, `hydra-hitl-gate`, `hydra-cfo-gate`, `plan-critic`, `plan-scribe`); the engine does their work in Python. The two plan agents are generated from `covenant/plan-*.cov`, and the flow in `covenant/plan.cov` that would run them is not called by the engine (`docs/covenant-pilot.md`) ([#93](https://github.com/lebobo88/Hydra/issues/93)).
-- **Packaging is manual.** The gateway is hand-registered, and Xenia, pair-programmer, AgentSmith and TheEights have no plugin manifest ([#105](https://github.com/lebobo88/Hydra/issues/105)).
+- **Packaging is incomplete.** `rlm-creative` and `senate` do not install as plugins at v1.0.0, `pp` v0.1.0 ships no built daemon, and TheEights has no plugin manifest ([#105](https://github.com/lebobo88/Hydra/issues/105)).
 - **Some documents lag the code**, including the squad table in `AGENTS.md` ([#106](https://github.com/lebobo88/Hydra/issues/106)).
 
 ---

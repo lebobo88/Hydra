@@ -30,7 +30,55 @@ Tools appear as `mcp__pp_harness__start_run`, `mcp__eights__memory_add`, etc.
 
 ### Gateway Mode (with Hydra)
 
-Register only `hydra_gateway` in `~/.claude.json`. The gateway proxies all backend servers:
+Install the Hydra plugin. It ships the gateway in `plugins/hydra/.mcp.json`, so
+there is nothing to register by hand:
+
+```bash
+claude plugin marketplace add <path-to>/Hydra
+claude plugin install hydra@hydra-local
+```
+
+Claude Code copies an installed plugin into its own cache, so the launcher
+(`plugins/hydra/scripts/gateway_launch.py`) has to find your Hydra checkout. It
+uses `HYDRA_ROOT` when it is set, and fails if that path holds no gateway
+instead of trying another checkout. When `HYDRA_ROOT` is unset it uses its own
+`../../..` folder (a `--plugin-dir` session on the checkout), then
+`AIAPP_BASE/Hydra`. Set one of the two variables before starting Claude Code. It runs `python`; set `HYDRA_PYTHON` to use another
+interpreter. That interpreter needs Hydra's dependencies
+(`pip install -e ".[langgraph,mcp]"`).
+
+The plugin file holds no credential. Backend specs stay in
+`~/.hydra/backends.json` and the operator key stays where
+`hydra operator-key init` put it.
+
+Tools from this registration are named
+`mcp__plugin_hydra_hydra_gateway__pp_harness__start_run`
+([MCP: plugin-provided servers](https://code.claude.com/docs/en/mcp#plugin-provided-mcp-servers)).
+Hydra's hooks accept both prefixes. Permission rules or hook matchers you wrote
+yourself for `mcp__hydra_gateway__*` need the new prefix.
+
+#### Migrating from the hand registration
+
+```bash
+claude plugin marketplace update hydra-local
+claude plugin install hydra@hydra-local
+claude mcp remove hydra_gateway -s user
+hydra doctor
+```
+
+`hydra doctor` warns while the gateway is registered both by the plugin and by
+hand (`~/.claude.json`, a project `.mcp.json`, or a settings file), and prints
+the removal step for each copy. From those files it takes only the `mcpServers`
+server names. With a user-scope plugin it reports local-scope registrations of
+every project, each labelled with its project, because the plugin gateway is
+active in all of them.
+
+`hydra doctor` also warns about squad packs the plugin does not install, and
+about an installed `pp` plugin with no built daemon.
+
+#### Registering by hand (without the plugin)
+
+Do not combine this with the plugin.
 
 ```json
 {
@@ -46,7 +94,8 @@ Register only `hydra_gateway` in `~/.claude.json`. The gateway proxies all backe
 }
 ```
 
-Tools appear as `mcp__hydra_gateway__pp_harness__start_run`, etc. The gateway:
+Tools appear as `mcp__hydra_gateway__pp_harness__start_run`, etc. Under either
+registration, the gateway:
 - Discovers backends from `~/.hydra/backends.json`
 - Proxies tool calls with RBAC enforcement
 - Adds analytics tracking on every call
@@ -57,8 +106,8 @@ Tools appear as `mcp__hydra_gateway__pp_harness__start_run`, etc. The gateway:
 | Scenario | Mode | Registration |
 |---|---|---|
 | Single system (e.g., just pair-programmer) | Standalone | Register that system directly |
-| Hydra + all connected systems | Gateway | Register only `hydra_gateway` |
-| Hydra + some systems | Gateway | Register `hydra_gateway`; only installed backends appear |
+| Hydra + all connected systems | Gateway | Install the Hydra plugin |
+| Hydra + some systems | Gateway | Install the Hydra plugin; only installed backends appear |
 | Mixed (not recommended) | — | Duplicate tools and ambiguous hook matching |
 
 ## Migration: Standalone → Gateway
@@ -70,14 +119,15 @@ python -m hydra_core.cli gateway-backup
 # 2. Export backend specs to ~/.hydra/backends.json
 python -m hydra_core.cli gateway-export-backends
 
-# 3. Register gateway via Claude Code /mcp dialog
-#    Add: hydra_gateway → python -m mcp_servers.hydra_gateway
+# 3. Install the Hydra plugin, which registers the gateway
+#    claude plugin marketplace add <path-to>/Hydra
+#    claude plugin install hydra@hydra-local
 
 # 4. Update hook matchers for gateway prefix
 python -m hydra_core.cli gateway-migrate-hooks
 
 # 5. Verify gateway health (start a new Claude Code session)
-#    Call: mcp__hydra_gateway__gateway.health
+#    Call: mcp__plugin_hydra_hydra_gateway__gateway_health
 
 # 6. Remove old backend entries from ~/.claude.json
 python -m hydra_core.cli gateway-remove-old-backends
@@ -124,7 +174,7 @@ python -m hydra_core.cli gateway-setup
 | Claude-visible | `~/.claude.json` mcpServers | Claude Code (tool discovery) |
 | Backend registry | `~/.hydra/backends.json` | Hydra gateway + internal dispatcher |
 
-In gateway mode, `~/.claude.json` contains only `hydra_gateway`. The actual backend specs live in `~/.hydra/backends.json`, which the gateway reads to discover and proxy to backends. Hydra's internal dispatcher (supervisor, judge, squad_node) also reads `backends.json` as a fallback, so internal Python-level calls still work.
+In gateway mode, `~/.claude.json` contains no backend servers, and with the plugin installed no `hydra_gateway` either. The actual backend specs live in `~/.hydra/backends.json`, which the gateway reads to discover and proxy to backends. Hydra's internal dispatcher (supervisor, judge, squad_node) also reads `backends.json` as a fallback, so internal Python-level calls still work.
 
 `~/.hydra/backends.json` is machine-local and **never committed** (it holds resolved absolute paths). The committed source of truth is `scripts/backends.template.json`, which uses `{{AIAPP_BASE}}` / `{{HYDRA_ROOT}}` placeholders. Regenerate it by re-running `scripts/setup.{ps1,sh}` — never hand-edit absolute paths into the registry. See [`PORTABILITY.md`](./PORTABILITY.md).
 

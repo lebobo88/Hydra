@@ -39,6 +39,7 @@ include = ["hydra_core*"]
 testpaths = ["tests"]
 norecursedirs = [".*", "build", "dist", "node_modules", "maf-template", "web", ".tmp*", ".harness", ".hydra"]
 markers = [
+  "network: test fetches from GitHub. Skipped by default; run with `pytest -m network` (the plugin install test also needs live_daemon).",
   "live_daemon: test needs a real MCP stdio daemon (TheEights / pair-programmer / AgentSmith). Skipped by default; run with `pytest -m live_daemon`, which also lifts the HYDRA_TEST_NO_DAEMONS spawn guard (E2-26).",
 ]
 

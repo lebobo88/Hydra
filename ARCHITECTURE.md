@@ -911,6 +911,20 @@ is `rlm-creative:calliope`, dispatched the same way. The garland squad emits
 `SHOT_LIST`, `ASSET_JOB`, and `DECISION_RECORD`. Outputs land under
 `RLM/output/{phase}/{topic}-{date}.md` per the squad yaml.
 
+**Packaging (Hydra#273).** Claude Code is the install and load interface;
+the Python engine stays authoritative for state, HITL, budgets and governance.
+The `hydra` plugin declares the packs as
+[plugin dependencies](https://code.claude.com/docs/en/plugins/dependencies)
+and ships the gateway in `.mcp.json`. `.claude-plugin/marketplace.json` pins
+each pack to a release tag with a
+[plugin source](https://code.claude.com/docs/en/plugins/marketplace-reference#plugin-sources)
+`ref` (`git-subdir` for ExecutiveSuite and MarketBliss). The dependencies carry
+no `version` range, because ranges resolve against `{name}--v{version}` git tags
+and the packs are tagged `vX.Y.Z`. `rlm-creative` and `senate` are listed but
+are not dependencies (their tagged manifests do not load). Installing a pack
+does not change how it is dispatched: `claude-native` leads still resolve
+through `hydra_core/native_packs.py`. TheEights has no plugin manifest.
+
 ## 8a. Cross-repo fleet dispatch (WS8)
 
 A single workflow can fan out engineering work across *distinct sibling

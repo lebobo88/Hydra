@@ -8,6 +8,10 @@ public-API boundary.
 
 ## [Unreleased]
 
+### Added - one-command install (plugin 0.2.0)
+
+- Hydra#273: the plugin now ships the gateway in `plugins/hydra/.mcp.json` (`scripts/gateway_launch.py` finds the checkout through `HYDRA_ROOT` or `AIAPP_BASE`; no credential is in the plugin). Gateway tools installed this way are named `mcp__plugin_hydra_hydra_gateway__*`. `plugin.json` depends on `agentsmith`, `pp`, `xenia`, `rlm-gaming`, `executive-suite` and `marketbliss`, and the `hydra-local` marketplace pins each pack to its release tag. `rlm-creative` and `senate` are listed but are not dependencies: their v1.0.0 `plugin.json` does not load on Claude Code 2.1.358. `hydra doctor` warns when the gateway is also registered by hand and says how to remove that copy. It also warns about the packs the plugin does not install (lebobo88/RLM-Creative#25, lebobo88/Senate#17) and an unbuilt `pp` daemon (lebobo88/pair-programmer#119). A set `HYDRA_ROOT` with no gateway fails the launcher; it does not fall back to another checkout. See [`docs/MCP_SETUP.md`](docs/MCP_SETUP.md).
+
 ### Changed - cockpit live launches go through the engine's launch gate
 
 - Hydra#104: the web cockpit's `POST /api/launch` no longer spawns `python -m hydra_core.cli run --live`; live launches call `hydra.workflow.launch`. It answers **202** `{workflow_id, pid, log}` (the engine's log path), **409** `{refused:true, workflow_id, error, reason, detail, remediation}` when nothing started, or **504** `{refused:false, outcome_unknown:true, workflow_id, error, detail}` when the engine may be running it; a launch is never auto-retried. **A normal operator session without `HYDRA_ALLOW_DETACHED=1` now gets a refusal, by design.** Dry-run stays a local, ungated spawn that dispatches nothing. After a 202 the UI shows "Launching…" until the stream reports `launch_outcome` `running`, or "Launch refused: plan required" with `pending_hitl.next_action` verbatim for a `plan_required` park, which is never offered for approval.
