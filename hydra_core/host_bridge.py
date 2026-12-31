@@ -681,6 +681,20 @@ def _is_judge_pin_error(exc: Exception | None) -> bool:
     return False
 
 
+def _is_judge_producer_error(exc: Exception | None) -> bool:
+    """True when a record_verdict failure is pp refusing a non-vendor
+    ``judge_producer`` (Hydra#286: the ``unknown`` of an unreported one)."""
+    if exc is None:
+        return False
+    text = str(exc).lower()
+    payload = getattr(exc, "payload", None)
+    if isinstance(payload, dict):
+        text += " " + str(payload.get("error", "")).lower()
+    # pp config.ts producerRejectionMessage; runs.ts recordVerdict.
+    return any(m in text for m in (
+        "is not a vendor id", "does not map to a vendor"))
+
+
 def _judge_correction_budget_left(cursor: dict[str, Any],
                                   call_key: str | None) -> bool:
     """Whether this judge call_key may still be bounced back for a correction."""
@@ -1032,6 +1046,58 @@ def _current_landing_ref(repo_root: str) -> dict[str, Any]:
     return out
 
 
+def _landing_dirty_paths(repo_root: str) -> tuple[list[str], list[str]]:
+    """Hydra#284: ``(tracked_dirty, untracked)`` paths of the landing checkout,
+    read-only. Both empty when git cannot say; git's own merge refusal is still
+    the backstop then."""
+    tracked: list[str] = []
+    untracked: list[str] = []
+    try:
+        st = _git(["status", "--porcelain", "-z", "--untracked-files=all"],
+                  repo_root)
+        if st.returncode != 0:
+            return [], []
+        entries = iter(st.stdout.split("\0"))
+        for entry in entries:
+            if len(entry) < 4:
+                continue
+            code, path = entry[:2], entry[3:]
+            if code == "??":
+                untracked.append(path)
+                continue
+            tracked.append(path)
+            if "R" in code or "C" in code:
+                # -z puts the rename/copy source in the next field.
+                tracked.append(next(entries, ""))
+    except Exception:  # noqa: BLE001
+        return [], []
+    return sorted(p for p in tracked if p), sorted(untracked)
+
+
+def _landing_dirty_overlap(repo_root: str, branch: str) -> list[str]:
+    """Hydra#284: operator-dirty paths that merging ``branch`` would touch.
+
+    Tracked changes count against any path the branch changes; an untracked
+    file only when the branch adds that path. The branch side is measured from
+    the merge base (``HEAD...branch``), so commits that landed on HEAD since
+    the stage opened are not mistaken for the branch's own."""
+    tracked, untracked = _landing_dirty_paths(repo_root)
+    if not tracked and not untracked:
+        return []
+    try:
+        diff = _git(["diff", "--name-status", "--no-renames", "-z",
+                     f"HEAD...{branch}"], repo_root)
+        if diff.returncode != 0:
+            return []
+        fields = diff.stdout.split("\0")
+    except Exception:  # noqa: BLE001
+        return []
+    changes = list(zip(fields[0::2], fields[1::2]))
+    touched = {path for _status, path in changes}
+    added = {path for status, path in changes if status == "A"}
+    return sorted((set(tracked) & touched) | (set(untracked) & added))
+
+
 def _merge_worktree_back(repo_root: str, worktree_path: str, branch: str,
                          landing_ref: str | None = None,
                          check_landing: bool = False) -> dict[str, Any]:
@@ -1064,6 +1130,11 @@ def _merge_worktree_back(repo_root: str, worktree_path: str, branch: str,
         base = _git(["rev-parse", "HEAD"], repo_root).stdout.strip()
         if wt_sha == base:
             out["error"] = "no_changes_to_merge"
+            return out
+        overlap = _landing_dirty_overlap(repo_root, branch)
+        if overlap:
+            out["error"] = "landing_dirty_overlap"
+            out["paths"] = overlap
             return out
         # Fast-forward / merge the branch into the repo's current branch.
         mres = _git(["merge", "--no-ff", "--no-edit", branch], repo_root)
@@ -1160,6 +1231,11 @@ def _merge_branch_back(repo_root: str, branch: str) -> dict[str, Any]:
         pre_head = _git(["rev-parse", "HEAD"], repo_root).stdout.strip()
         if branch_sha == pre_head:
             out["error"] = "no_changes_to_merge"
+            return out
+        overlap = _landing_dirty_overlap(repo_root, branch)
+        if overlap:
+            out["error"] = "landing_dirty_overlap"
+            out["paths"] = overlap
             return out
         mres = _git(["merge", "--no-ff", "--no-edit", branch], repo_root)
         if mres.returncode != 0:
@@ -2999,7 +3075,15 @@ def begin_stage(
     # check. Cleared in _finalize / abort_stage.
     _write_stage_active_sentinel(root)
     _trace(cursor, "attended.stage_started", {"stage_id": stage_id})
-    return _step_result(cursor, cfile)
+    res = _step_result(cursor, cfile)
+    # Hydra#284: warn before any spend when the landing checkout has tracked
+    # uncommitted changes. Non-blocking; only a worktree stage merges back.
+    dirty = _landing_dirty_paths(repo_root)[0] if worktree_path else []
+    if dirty:
+        res["landing_dirty"] = dirty
+        _trace(cursor, "attended.landing_dirty", {
+            "stage_id": stage_id, "paths": dirty})
+    return res
 
 
 def _apply_generate(dispatcher: Dispatcher, cursor: dict[str, Any],
@@ -4204,6 +4288,18 @@ def _apply_judge(dispatcher: Dispatcher, cursor: dict[str, Any],
                  workflow_terminal=workflow_terminal)
         return None
 
+    # Hydra#286: a result without a usable outcome is malformed, not a revise.
+    # Refuse before anything is accrued or written, so the cursor is left as it
+    # was and the SAME call_key can be resubmitted.
+    outcome = result.get("outcome") or result.get("verdict")
+    if not isinstance(outcome, str) or outcome not in ("pass", "revise", "fail"):
+        _trace(cursor, "attended.judge_result_malformed", {
+            "stage_id": cursor.get("stage_id"), "call_key": call_key,
+            "reason": "missing_outcome" if not outcome else "invalid_outcome",
+        })
+        return {"ok": False, "retryable": True,
+                "error": "judge_result_missing_outcome"}
+
     cm = dispatcher.call_mcp
     producer = cursor["producer"]
     attempt_id = cursor.get("attempt_id")
@@ -4220,10 +4316,10 @@ def _apply_judge(dispatcher: Dispatcher, cursor: dict[str, Any],
     # as it was (state "await_judge"/"stalled_infra", same pending_action,
     # same call_key), so a corrected resubmit re-enters here cleanly.
     allowed_models = allowed_judge_model_ids(dispatcher)
-    _reported_producer = str(result.get("judge_producer")
-                             or ("codex" if required_cross else "claude"))
+    # Hydra#286: an unreported producer is recorded as unknown, never guessed.
+    _reported_producer = str(result.get("judge_producer") or "unknown")
     _reported_vendor = _base_judge_vendor(_reported_producer)
-    if _reported_vendor not in allowed_models:
+    if result.get("judge_producer") and _reported_vendor not in allowed_models:
         if _judge_correction_budget_left(cursor, call_key):
             n = _record_judge_correction(cursor, call_key)
             _trace(cursor, "attended.judge_producer_unsupported", {
@@ -4287,18 +4383,15 @@ def _apply_judge(dispatcher: Dispatcher, cursor: dict[str, Any],
         if call_key is not None:
             cursor["judge_cost_applied_for"] = call_key
 
-    outcome = result.get("outcome") or result.get("verdict") or "revise"
-    if outcome not in {"pass", "revise", "fail"}:
-        outcome = "revise"
     # W1.2 (d): redact once at intake -- this value feeds the persisted
     # pending_verdict_payload, the suspicious-critique trace head, the
     # Reflexion cursor field and the generate-1 prompt.
     critique_md = _outbound_text(
         str(result.get("critique_md") or result.get("critique") or ""),
         kind="judge")
-    judge_producer = str(result.get("judge_producer")
-                         or ("codex" if required_cross else "claude"))
-    cross_vendor = judge_producer != producer
+    judge_producer = _reported_producer
+    # An unknown producer is not proven cross-vendor.
+    cross_vendor = judge_producer not in ("unknown", producer)
     degraded = required_cross and not cross_vendor
     # LV-3 defense-in-depth: when same-vendor judging is allowed (not
     # required_cross) and the judge producer is identical to the generator,
@@ -4368,12 +4461,16 @@ def _apply_judge(dispatcher: Dispatcher, cursor: dict[str, Any],
     # F26+M8) vs a genuine artifact defect.  Infra failures must surface
     # immediately — Reflexion is reserved for code defects the engineer can fix.
     _infra_downgrade = False
+    _error_before_verdict = cursor.get("error")
 
     # F31: required cross-vendor but got same-vendor judge → downgrade pass to surfaced.
     if degraded and outcome == "pass":
         outcome = "revise"   # treat as revise so non-pass path runs
         _infra_downgrade = True
-        cursor["error"] = ("required_cross_vendor=true but judge was same-vendor "
+        _why = ("judge_producer was not reported, so cross-vendor is not proven"
+                if judge_producer == "unknown"
+                else "judge was same-vendor")
+        cursor["error"] = (f"required_cross_vendor=true but {_why} "
                            "(degraded); stage downgraded to surfaced")
 
     cursor["outcome"] = outcome
@@ -4459,6 +4556,29 @@ def _apply_judge(dispatcher: Dispatcher, cursor: dict[str, Any],
     # double-write).
     _is_pin_error = _is_judge_pin_error(_record_verdict_exc)
     _is_provenance_error = _is_judge_provenance_error(_record_verdict_exc)
+    # Hydra#286: pp refuses the unknown producer. That is host-correctable too,
+    # and must not surface a passing stage.
+    if (not _record_verdict_ok
+            and judge_producer == "unknown"
+            and _is_judge_producer_error(_record_verdict_exc)
+            and _judge_correction_budget_left(cursor, call_key)):
+        n = _record_judge_correction(cursor, call_key)
+        _trace(cursor, "attended.judge_producer_missing_rejected", {
+            "stage_id": cursor.get("stage_id"), "call_key": call_key,
+            "attempt_id": attempt_id, "correction_attempt": n,
+        })
+        cursor["outcome"] = None
+        cursor["error"] = _error_before_verdict
+        if cursor_file is not None:
+            save_cursor(cursor_file, cursor)
+        return {
+            "ok": False,
+            "retryable": True,
+            "error": ("pp rejected the verdict because judge_producer was not "
+                      "reported; resubmit the SAME call_key with "
+                      "judge_producer and judge_model_id"),
+            "allowed_judge_model_ids": allowed_models,
+        }
     if not _record_verdict_ok and (_is_pin_error or _is_provenance_error):
         # W1.2: pp's rejection text is redacted once; classification above
         # already ran on the raw exception.
@@ -4850,6 +4970,12 @@ def _finalize(dispatcher: Dispatcher, cursor: dict[str, Any], *,
                     cursor["outcome"] = "pass_unlanded"
                     cursor["error"] = (cursor.get("error") or "") + \
                         f" merge-back failed: {merge.get('error')}"
+                    if merge.get("paths"):
+                        # Hydra#284: name what the operator must commit/stash.
+                        cursor["error"] += f" {merge['paths']}"
+                        _trace(cursor, "attended.landing_dirty_overlap", {
+                            "branch": branch, "run_id": run_id,
+                            "paths": merge["paths"]})
                     # MU12: _merge_worktree_back already committed any uncommitted
                     # work to the branch before attempting the merge — advertise the
                     # branch so the operator can pick it up without a new commit.
@@ -5876,6 +6002,8 @@ def recover_stalled_stage(dispatcher: Dispatcher, *,
             )
         else:
             out["error"] = f"recovery merge failed: {merge.get('error')}"
+            if merge.get("paths"):
+                out["error"] += f" {merge['paths']}"
         return out
 
     if outcome == "pass" and cursor.get("smoke_status") not in ("pass", "fail"):
@@ -6163,7 +6291,9 @@ def submit_host_result(
                                   cursor_file=cursor_file, call_key=call_key,
                                   workflow_terminal=workflow_terminal)
         if _judge_err is not None:
-            save_cursor(cursor_file, cursor)
+            # Hydra#286: a malformed result leaves the cursor file untouched.
+            if _judge_err["error"] != "judge_result_missing_outcome":
+                save_cursor(cursor_file, cursor)
             out = _step_result(cursor, cursor_file)
             out.update(_judge_err)
             return out

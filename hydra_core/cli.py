@@ -4652,6 +4652,18 @@ def _seam_failure_response(
     }
 
 
+def _budget_amounts(budget: object) -> tuple[float, float]:
+    """Hydra#285: ``(budget_usd, spent_usd)`` from a checkpointed budget, which
+    is a ``BudgetLedger`` model or its dict dump. Raises when there is no
+    numeric ``budget_usd``."""
+    if isinstance(budget, dict):
+        total, spent = budget.get("budget_usd"), budget.get("spent_usd")
+    else:
+        total = getattr(budget, "budget_usd", None)
+        spent = getattr(budget, "spent_usd", None)
+    return float(total), float(spent or 0.0)
+
+
 def _apply_dispatch_seam(
     project: Path, wf: str, res: dict, *, kind: str, pack: object,
     squad_slug: str | None, budget_usd: float | None,
@@ -7222,10 +7234,9 @@ def _cmd_attended_submit(args) -> int:
             _seam_budget: float | None = None
             _seam_remaining: float | None = None
             try:
-                _b = ((getattr(_pre_snap, "values", None) or {}).get("budget") or {})
-                _seam_budget = float(_b["budget_usd"])
-                _seam_remaining = max(
-                    _seam_budget - float(_b.get("spent_usd") or 0.0), 0.0)
+                _seam_budget, _spent = _budget_amounts(
+                    (getattr(_pre_snap, "values", None) or {}).get("budget"))
+                _seam_remaining = max(_seam_budget - _spent, 0.0)
             except Exception as _e:  # noqa: BLE001
                 # Required change (4): this used to swallow the fault with
                 # no report at all. Still fail-soft (the ticket's
