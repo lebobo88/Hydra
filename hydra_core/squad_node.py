@@ -543,6 +543,31 @@ def _parse_smoke_verdict(text: str) -> tuple[str, str]:
     return "skipped", "no parseable smoke verdict"
 
 
+def _git_can_discover(start: Path) -> bool:
+    """Filesystem-only precheck: could ``git`` find a repository from *start*?
+
+    ``False`` only when no directory git would look at (up to
+    ``GIT_CEILING_DIRECTORIES``) holds a ``.git`` entry or is a bare repo, so
+    smoke-command detection spawns no subprocess for a non-git directory.
+    """
+    if os.environ.get("GIT_DIR"):
+        return True
+    ceilings = {
+        os.path.normcase(os.path.realpath(entry))
+        for entry in (os.environ.get("GIT_CEILING_DIRECTORIES") or "").split(os.pathsep)
+        if entry
+    }
+    current = Path(os.path.realpath(start))
+    while True:
+        if (current / ".git").exists() or (
+                (current / "HEAD").is_file() and (current / "objects").is_dir()):
+            return True
+        parent = current.parent
+        if parent == current or os.path.normcase(str(parent)) in ceilings:
+            return False
+        current = parent
+
+
 def _resolve_worktree_main_root(project_path: Path) -> "Path | None":
     """Return the main repo root when *project_path* is a git linked worktree.
 
@@ -555,6 +580,8 @@ def _resolve_worktree_main_root(project_path: Path) -> "Path | None":
     Fail-soft: any exception → ``None``. Callers treat None as "not a worktree".
     """
     try:
+        if not _git_can_discover(project_path):
+            return None
         proc = run_text(
             ["git", "-C", str(project_path), "rev-parse", "--git-common-dir"],
             capture_output=True,
