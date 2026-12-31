@@ -116,6 +116,63 @@ function busyThenExitClient(): { client: HydraControlClient; written: string[] }
   return { client, written };
 }
 
+/**
+ * A real client whose child stays alive, answers the first request with a
+ * retryable busy error and any later one with success.
+ */
+function busyOnceClient(): { client: HydraControlClient; written: string[] } {
+  const written: string[] = [];
+  const client = new HydraControlClient();
+  const internals = client as unknown as {
+    proc: unknown;
+    handshakeComplete: boolean;
+    onChunk(chunk: string): void;
+  };
+  internals.handshakeComplete = true;
+  internals.proc = {
+    stdin: {
+      write: (line: string) => {
+        written.push(line);
+        const { id } = JSON.parse(line) as { id: number };
+        const reply =
+          written.length === 1
+            ? { error: { message: 'server busy executing a query' } }
+            : { result: { content: [{ text: '{"ok":true}' }] } };
+        queueMicrotask(() => {
+          internals.onChunk(JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\n');
+        });
+      },
+    },
+  };
+  return { client, written };
+}
+
+describe('HydraControlClient — busy retry is read-only allow-list only (#270)', () => {
+  it('throws a busy error on hydra.workflow.resume after exactly one send', async () => {
+    const { client, written } = busyOnceClient();
+
+    await expect(client.resume('wf-1', 'approve')).rejects.toThrow(/busy executing a query/);
+    expect(written).toHaveLength(1);
+  });
+
+  it('retries an allow-listed read-only tool once and succeeds', async () => {
+    const { client, written } = busyOnceClient();
+
+    await expect(client.ping()).resolves.toEqual({ ok: true });
+    expect(written).toHaveLength(2);
+  });
+
+  it.each(['hydra.cockpit.audit', 'hydra.workflow.launch', 'hydra.unknown.tool'])(
+    'never resends %s (default-deny)',
+    async (tool) => {
+      const { client, written } = busyOnceClient();
+
+      await expect(client.call(tool)).rejects.toThrow(/busy executing a query/);
+      expect(written).toHaveLength(1);
+    },
+  );
+});
+
 /** The workflow_id carried by a written tools/call line. */
 function sentWorkflowId(line: string): string {
   return (JSON.parse(line) as { params: { arguments: { workflow_id: string } } })

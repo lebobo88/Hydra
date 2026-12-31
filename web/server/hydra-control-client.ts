@@ -7,7 +7,8 @@
  *   - Single-flight mutex: only one tool call in flight at a time.
  *   - Line-framed JSON-RPC over stdout/stdin.
  *   - MCP initialize handshake on connect.
- *   - call() with timeout + one busy-retry.
+ *   - call() with timeout; one busy-retry for allow-listed read-only tools only
+ *     (READ_ONLY_RETRY_TOOLS). Writes are never resent (#270).
  *   - Graceful child shutdown.
  *   - Child-died surfaces as a clean degraded error; never hangs.
  *   - Handshake-gated single-flight via handshakeComplete + connectPromise
@@ -132,6 +133,8 @@ export class HydraControlNotSentError extends Error {
 const CALL_TIMEOUT_MS = 15_000;
 const BUSY_RETRY_DELAY_MS = 150;
 const LAUNCH_TOOL = 'hydra.workflow.launch';
+/** The only tools a busy reply may resend. Add a tool only if it has no side effects. */
+const READ_ONLY_RETRY_TOOLS: ReadonlySet<string> = new Set(['hydra.control.ping']);
 
 export class HydraControlClient {
   private proc: (ChildProcess & { stdin: Writable; stdout: Readable }) | null = null;
@@ -225,8 +228,10 @@ export class HydraControlClient {
    * Call a hydra_control tool.
    * Args are merged with the fixed cockpit envelope — browser cannot override envelope fields.
    *
-   * A busy reply is retried once, except for launch: it is not idempotent, and
-   * a failed resend (HydraControlNotSentError) would hide the first dispatch.
+   * A busy reply is retried once ONLY for tools in READ_ONLY_RETRY_TOOLS (#270).
+   * Every other tool (resume, launch, audit, anything new) is sent exactly once:
+   * a resend could repeat a side effect, and a failed resend
+   * (HydraControlNotSentError) would hide the first dispatch.
    */
   async call<T = unknown>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
     try {
@@ -239,7 +244,7 @@ export class HydraControlClient {
       try {
         return await this._callRaw<T>(tool, args);
       } catch (e) {
-        if (isBusy(e) && tool !== LAUNCH_TOOL) {
+        if (isBusy(e) && READ_ONLY_RETRY_TOOLS.has(tool)) {
           await sleep(BUSY_RETRY_DELAY_MS);
           return this._callRaw<T>(tool, args);
         }
