@@ -1046,6 +1046,58 @@ def _current_landing_ref(repo_root: str) -> dict[str, Any]:
     return out
 
 
+def _landing_dirty_paths(repo_root: str) -> tuple[list[str], list[str]]:
+    """Hydra#284: ``(tracked_dirty, untracked)`` paths of the landing checkout,
+    read-only. Both empty when git cannot say; git's own merge refusal is still
+    the backstop then."""
+    tracked: list[str] = []
+    untracked: list[str] = []
+    try:
+        st = _git(["status", "--porcelain", "-z", "--untracked-files=all"],
+                  repo_root)
+        if st.returncode != 0:
+            return [], []
+        entries = iter(st.stdout.split("\0"))
+        for entry in entries:
+            if len(entry) < 4:
+                continue
+            code, path = entry[:2], entry[3:]
+            if code == "??":
+                untracked.append(path)
+                continue
+            tracked.append(path)
+            if "R" in code or "C" in code:
+                # -z puts the rename/copy source in the next field.
+                tracked.append(next(entries, ""))
+    except Exception:  # noqa: BLE001
+        return [], []
+    return sorted(p for p in tracked if p), sorted(untracked)
+
+
+def _landing_dirty_overlap(repo_root: str, branch: str) -> list[str]:
+    """Hydra#284: operator-dirty paths that merging ``branch`` would touch.
+
+    Tracked changes count against any path the branch changes; an untracked
+    file only when the branch adds that path. The branch side is measured from
+    the merge base (``HEAD...branch``), so commits that landed on HEAD since
+    the stage opened are not mistaken for the branch's own."""
+    tracked, untracked = _landing_dirty_paths(repo_root)
+    if not tracked and not untracked:
+        return []
+    try:
+        diff = _git(["diff", "--name-status", "--no-renames", "-z",
+                     f"HEAD...{branch}"], repo_root)
+        if diff.returncode != 0:
+            return []
+        fields = diff.stdout.split("\0")
+    except Exception:  # noqa: BLE001
+        return []
+    changes = list(zip(fields[0::2], fields[1::2]))
+    touched = {path for _status, path in changes}
+    added = {path for status, path in changes if status == "A"}
+    return sorted((set(tracked) & touched) | (set(untracked) & added))
+
+
 def _merge_worktree_back(repo_root: str, worktree_path: str, branch: str,
                          landing_ref: str | None = None,
                          check_landing: bool = False) -> dict[str, Any]:
@@ -1078,6 +1130,11 @@ def _merge_worktree_back(repo_root: str, worktree_path: str, branch: str,
         base = _git(["rev-parse", "HEAD"], repo_root).stdout.strip()
         if wt_sha == base:
             out["error"] = "no_changes_to_merge"
+            return out
+        overlap = _landing_dirty_overlap(repo_root, branch)
+        if overlap:
+            out["error"] = "landing_dirty_overlap"
+            out["paths"] = overlap
             return out
         # Fast-forward / merge the branch into the repo's current branch.
         mres = _git(["merge", "--no-ff", "--no-edit", branch], repo_root)
@@ -1174,6 +1231,11 @@ def _merge_branch_back(repo_root: str, branch: str) -> dict[str, Any]:
         pre_head = _git(["rev-parse", "HEAD"], repo_root).stdout.strip()
         if branch_sha == pre_head:
             out["error"] = "no_changes_to_merge"
+            return out
+        overlap = _landing_dirty_overlap(repo_root, branch)
+        if overlap:
+            out["error"] = "landing_dirty_overlap"
+            out["paths"] = overlap
             return out
         mres = _git(["merge", "--no-ff", "--no-edit", branch], repo_root)
         if mres.returncode != 0:
@@ -3013,7 +3075,15 @@ def begin_stage(
     # check. Cleared in _finalize / abort_stage.
     _write_stage_active_sentinel(root)
     _trace(cursor, "attended.stage_started", {"stage_id": stage_id})
-    return _step_result(cursor, cfile)
+    res = _step_result(cursor, cfile)
+    # Hydra#284: warn before any spend when the landing checkout has tracked
+    # uncommitted changes. Non-blocking; only a worktree stage merges back.
+    dirty = _landing_dirty_paths(repo_root)[0] if worktree_path else []
+    if dirty:
+        res["landing_dirty"] = dirty
+        _trace(cursor, "attended.landing_dirty", {
+            "stage_id": stage_id, "paths": dirty})
+    return res
 
 
 def _apply_generate(dispatcher: Dispatcher, cursor: dict[str, Any],
@@ -4900,6 +4970,12 @@ def _finalize(dispatcher: Dispatcher, cursor: dict[str, Any], *,
                     cursor["outcome"] = "pass_unlanded"
                     cursor["error"] = (cursor.get("error") or "") + \
                         f" merge-back failed: {merge.get('error')}"
+                    if merge.get("paths"):
+                        # Hydra#284: name what the operator must commit/stash.
+                        cursor["error"] += f" {merge['paths']}"
+                        _trace(cursor, "attended.landing_dirty_overlap", {
+                            "branch": branch, "run_id": run_id,
+                            "paths": merge["paths"]})
                     # MU12: _merge_worktree_back already committed any uncommitted
                     # work to the branch before attempting the merge — advertise the
                     # branch so the operator can pick it up without a new commit.
@@ -5926,6 +6002,8 @@ def recover_stalled_stage(dispatcher: Dispatcher, *,
             )
         else:
             out["error"] = f"recovery merge failed: {merge.get('error')}"
+            if merge.get("paths"):
+                out["error"] += f" {merge['paths']}"
         return out
 
     if outcome == "pass" and cursor.get("smoke_status") not in ("pass", "fail"):
