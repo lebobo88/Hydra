@@ -40,9 +40,10 @@ claude plugin install hydra@hydra-local
 
 Claude Code copies an installed plugin into its own cache, so the launcher
 (`plugins/hydra/scripts/gateway_launch.py`) has to find your Hydra checkout. It
-uses `HYDRA_ROOT`, then its own `../../..` folder (a `--plugin-dir` session on
-the checkout), then `AIAPP_BASE/Hydra`. Set one of the two variables before
-starting Claude Code. It runs `python`; set `HYDRA_PYTHON` to use another
+uses `HYDRA_ROOT` when it is set, and fails if that path holds no gateway
+instead of trying another checkout. When `HYDRA_ROOT` is unset it uses its own
+`../../..` folder (a `--plugin-dir` session on the checkout), then
+`AIAPP_BASE/Hydra`. Set one of the two variables before starting Claude Code. It runs `python`; set `HYDRA_PYTHON` to use another
 interpreter. That interpreter needs Hydra's dependencies
 (`pip install -e ".[langgraph,mcp]"`).
 
@@ -68,7 +69,12 @@ hydra doctor
 `hydra doctor` warns while the gateway is registered both by the plugin and by
 hand (`~/.claude.json`, a project `.mcp.json`, or a settings file), and prints
 the removal step for each copy. From those files it takes only the `mcpServers`
-server names.
+server names. With a user-scope plugin it reports local-scope registrations of
+every project, each labelled with its project, because the plugin gateway is
+active in all of them.
+
+`hydra doctor` also warns about squad packs the plugin does not install, and
+about an installed `pp` plugin with no built daemon.
 
 #### Registering by hand (without the plugin)
 

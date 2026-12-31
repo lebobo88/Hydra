@@ -555,6 +555,14 @@ def _cmd_doctor(args) -> int:
     except Exception as _reg_exc:  # noqa: BLE001 -- doctor must show bugs
         print(f"WARN: gateway registration check raised {type(_reg_exc).__name__}")
 
+    # --- plugin install gaps (Hydra#273) ------------------------------------
+    try:
+        from .plugin_coverage import unbuilt_pp_lines, uninstalled_pack_lines
+        for _line in uninstalled_pack_lines(packs) + unbuilt_pp_lines(project):
+            print(_line)
+    except Exception as _cov_exc:  # noqa: BLE001 -- doctor must show bugs
+        print(f"WARN: plugin pack check raised {type(_cov_exc).__name__}")
+
     # --- MCP shim reachability ----------------------------------------------
     # Probe known MCP shims. Reachability is best-effort: failures warn but do
     # not fail the doctor (the dispatchers degrade gracefully).

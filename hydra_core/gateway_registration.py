@@ -53,15 +53,16 @@ def _config_paths(env: Mapping[str, str], home: Path) -> tuple[Path, Path]:
     return home / ".claude", home / ".claude.json"
 
 
-def _plugin_id(
-    config_dir: Path, project: Path, unreadable: list[Path]
-) -> str | None:
-    """Id of an installed, enabled Hydra plugin that ships the gateway."""
+def _active_installs(
+    config_dir: Path, project: Path, name: str, unreadable: list[Path]
+) -> list[tuple[str, dict[str, Any]]]:
+    """``(plugin id, install record)`` of plugin ``name`` as active in ``project``."""
     installed = _read_object(
         config_dir / "plugins" / "installed_plugins.json", unreadable
     ).get("plugins")
     if not isinstance(installed, dict):
-        return None
+        return []
+    prefix = f"{name}@"
     # Later files win, as in Claude Code's user < project < local order.
     enabled: dict[str, Any] = {}
     for settings in (
@@ -72,10 +73,11 @@ def _plugin_id(
         flags = _read_object(settings, unreadable).get("enabledPlugins")
         if isinstance(flags, dict):
             enabled.update(
-                {k: v for k, v in flags.items() if k.startswith("hydra@")}
+                {k: v for k, v in flags.items() if k.startswith(prefix)}
             )
+    found: list[tuple[str, dict[str, Any]]] = []
     for plugin_id, records in installed.items():
-        if not plugin_id.startswith("hydra@") or enabled.get(plugin_id) is False:
+        if not plugin_id.startswith(prefix) or enabled.get(plugin_id) is False:
             continue
         for record in records if isinstance(records, list) else []:
             if not isinstance(record, dict) or not record.get("installPath"):
@@ -84,20 +86,43 @@ def _plugin_id(
             owner = record.get("projectPath")
             if owner and not _same_path(str(owner), str(project)):
                 continue
-            root = Path(record["installPath"])
-            for manifest in (
-                root / ".mcp.json",
-                root / ".claude-plugin" / "plugin.json",
-            ):
-                if _has_gateway(_read_object(manifest, unreadable)):
-                    return plugin_id
-    return None
+            found.append((plugin_id, record))
+    return found
+
+
+def _gateway_plugin(
+    config_dir: Path, project: Path, unreadable: list[Path]
+) -> tuple[str | None, bool]:
+    """``(id, every_project)`` of the active Hydra plugin shipping the gateway.
+
+    ``every_project`` is true for a user-scope install.
+    """
+    plugin_id: str | None = None
+    every_project = False
+    for found_id, record in _active_installs(config_dir, project, "hydra", unreadable):
+        root = Path(record["installPath"])
+        for manifest in (root / ".mcp.json", root / ".claude-plugin" / "plugin.json"):
+            if _has_gateway(_read_object(manifest, unreadable)):
+                plugin_id = found_id
+                every_project = every_project or not record.get("projectPath")
+                break
+    return plugin_id, every_project
 
 
 def _hand_registrations(
-    config_dir: Path, claude_json: Path, project: Path, unreadable: list[Path]
+    config_dir: Path,
+    claude_json: Path,
+    project: Path,
+    unreadable: list[Path],
+    every_project: bool,
 ) -> list[str]:
-    """One ``where -- how to remove it`` line per hand registration."""
+    """One ``where -- how to remove it`` line per hand registration.
+
+    A user-scope plugin gateway is active in every project, so a local-scope
+    registration in any project runs beside it there: all are reported, each
+    labelled with its project. A plugin installed for this project only
+    duplicates nothing elsewhere.
+    """
     found: list[str] = []
     user = _read_object(claude_json, unreadable)
     if _has_gateway(user):
@@ -108,11 +133,16 @@ def _hand_registrations(
     projects = user.get("projects")
     if isinstance(projects, dict):
         for name, entry in projects.items():
-            if _has_gateway(entry):
-                found.append(
-                    f"{claude_json} (local scope of {name}): from that folder "
-                    f"run `claude mcp remove {GATEWAY_SERVER} -s local`"
-                )
+            if not _has_gateway(entry):
+                continue
+            current = _same_path(name, str(project))
+            if not (current or every_project):
+                continue
+            which = "THIS project" if current else "ANOTHER project"
+            found.append(
+                f"{claude_json} (local scope, {which}: {name}): from {name} "
+                f"run `claude mcp remove {GATEWAY_SERVER} -s local`"
+            )
     project_mcp = project / ".mcp.json"
     if _has_gateway(_read_object(project_mcp, unreadable)):
         found.append(
@@ -144,8 +174,10 @@ def duplicate_gateway_lines(
     project = project.resolve()
     config_dir, claude_json = _config_paths(env, home)
     unreadable: list[Path] = []
-    plugin_id = _plugin_id(config_dir, project, unreadable)
-    hand = _hand_registrations(config_dir, claude_json, project, unreadable)
+    plugin_id, every_project = _gateway_plugin(config_dir, project, unreadable)
+    hand = _hand_registrations(
+        config_dir, claude_json, project, unreadable, every_project
+    )
 
     lines = [
         f"WARN: gateway registration check could not parse {path}"

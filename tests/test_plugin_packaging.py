@@ -18,6 +18,8 @@ from pathlib import Path
 import pytest
 
 from hydra_core.gateway_registration import duplicate_gateway_lines
+from hydra_core.plugin_coverage import unbuilt_pp_lines, uninstalled_pack_lines
+from hydra_core.squad_loader import discover_squads
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins" / "hydra"
@@ -153,7 +155,54 @@ def test_launcher_without_a_checkout_fails_loud(tmp_path: Path) -> None:
     )
     assert proc.returncode == 127
     assert proc.stdout == ""
-    assert "set HYDRA_ROOT" in proc.stderr
+    assert "cannot locate the Hydra checkout" in proc.stderr
+    assert "Set HYDRA_ROOT" in proc.stderr
+
+
+def _fake_checkout(root: Path, launched: Path) -> None:
+    """A checkout whose "gateway" only records that it was started."""
+    package = root / "mcp_servers" / "hydra_gateway"
+    package.mkdir(parents=True)
+    (package.parent / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "server.py").write_text("", encoding="utf-8")
+    (package / "__main__.py").write_text(
+        f"open({str(launched)!r}, 'w').close()\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("fallback", ["anchor", "aiapp_base"])
+def test_invalid_hydra_root_never_launches_another_checkout(
+    tmp_path: Path, fallback: str
+) -> None:
+    launched = tmp_path / "launched"
+    other = tmp_path / "base" / "Hydra"
+    _fake_checkout(other, launched)
+    extra = {}
+    if fallback == "anchor":
+        script = other / "plugins" / "hydra" / "scripts" / "gateway_launch.py"
+        script.parent.mkdir(parents=True)
+        shutil.copy(PLUGIN / "scripts" / "gateway_launch.py", script)
+    else:
+        script = _cached_copy(tmp_path)
+        extra["AIAPP_BASE"] = str(tmp_path / "base")
+
+    def launch(**env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(script)],
+            env=_launcher_env(tmp_path, **extra, **env),
+            capture_output=True, text=True, timeout=60,
+        )
+
+    wrong = tmp_path / "no-gateway-here"
+    proc = launch(HYDRA_ROOT=str(wrong))
+    assert proc.returncode == 2, proc.stderr
+    assert "HYDRA_ROOT points at a path with no gateway" in proc.stderr
+    assert str(wrong) in proc.stderr
+    assert proc.stdout == ""
+    assert not launched.exists()
+    # Control: without HYDRA_ROOT that same checkout is what starts.
+    assert launch().returncode == 0
+    assert launched.exists()
 
 
 # --------------------------------------------------------------------------
@@ -218,6 +267,34 @@ def test_hand_registration_warns_with_removal_and_no_values(
     assert UNPRINTABLE not in out
 
 
+def test_local_registrations_are_labelled_by_project(
+    machine, tmp_path: Path
+) -> None:
+    home, project = machine
+    other = str(tmp_path / "elsewhere")
+    _write(home / ".claude.json",
+           {"projects": {str(project): HAND, other: HAND}})
+    local = [ln for ln in _lines(home, project).splitlines() if "local scope" in ln]
+    assert len(local) == 2
+    here, there = local
+    assert f"THIS project: {project}" in here and "ANOTHER" not in here
+    assert f"ANOTHER project: {other}" in there and f"from {other} run" in there
+
+
+def test_project_scope_plugin_ignores_other_projects(
+    machine, tmp_path: Path
+) -> None:
+    home, project = machine
+    _write(home / ".claude" / "plugins" / "installed_plugins.json", {
+        "plugins": {"hydra@hydra-local": [
+            {"scope": "project", "installPath": str(PLUGIN),
+             "projectPath": str(project)}]},
+    })
+    _write(home / ".claude.json",
+           {"projects": {str(tmp_path / "elsewhere"): HAND}})
+    assert "WARN" not in _lines(home, project)
+
+
 def test_claude_config_dir_is_where_it_looks(machine, tmp_path: Path) -> None:
     home, project = machine
     config = tmp_path / "cfg"
@@ -270,3 +347,49 @@ def test_doctor_prints_the_duplicate_warning(machine) -> None:
     assert "AND by hand" in proc.stdout, proc.stdout + proc.stderr
     assert "claude mcp remove hydra_gateway -s user" in proc.stdout
     assert UNPRINTABLE not in proc.stdout + proc.stderr
+    for issue in ("lebobo88/RLM-Creative#25", "lebobo88/Senate#17"):
+        assert issue in proc.stdout
+
+
+# --------------------------------------------------------------------------
+# Install gaps
+# --------------------------------------------------------------------------
+
+
+def test_every_routed_pack_left_out_is_reported() -> None:
+    lines = uninstalled_pack_lines(discover_squads(ROOT))
+    assert len(lines) == 2, lines
+    creative, legal = lines
+    assert "rlm-creative (squad garland)" in creative
+    assert "v1.0.0 plugin.json fails to load (lebobo88/RLM-Creative#25)" in creative
+    assert "senate (squad legal-compliance)" in legal
+    assert "v1.0.0 plugin.json fails to load (lebobo88/Senate#17)" in legal
+
+
+def test_a_dropped_dependency_is_reported_and_description_admits_gaps(
+    tmp_path: Path,
+) -> None:
+    manifest = _json(PLUGIN / ".claude-plugin" / "plugin.json")
+    for name in NOT_INSTALLABLE:
+        assert name in manifest["description"]
+    assert "does not install" in manifest["description"]
+    manifest["dependencies"].remove("pp")
+    _write(tmp_path / "plugin.json", manifest)
+    lines = uninstalled_pack_lines(discover_squads(ROOT), tmp_path / "plugin.json")
+    assert any("pack pp (squad engineering)" in line for line in lines), lines
+
+
+@pytest.mark.parametrize("built", [False, True])
+def test_unbuilt_pp_daemon_is_reported(machine, tmp_path: Path, built: bool) -> None:
+    home, project = machine
+    install = tmp_path / "pp"
+    (install / "daemon").mkdir(parents=True)
+    if built:
+        (install / "daemon" / "dist").mkdir()
+        (install / "daemon" / "dist" / "index.js").write_text("", encoding="utf-8")
+    _write(home / ".claude" / "plugins" / "installed_plugins.json", {
+        "plugins": {"pp@hydra-local": [
+            {"scope": "user", "installPath": str(install)}]},
+    })
+    out = "\n".join(unbuilt_pp_lines(project, env={}, home=home))
+    assert ("lebobo88/pair-programmer#119" in out) is not built

@@ -1,9 +1,11 @@
 """Start the Hydra MCP gateway from the installed plugin (Hydra#273).
 
 ``claude plugin install`` copies only ``plugins/hydra`` into the plugin cache,
-so the gateway code is not beside this file there. The Hydra checkout is
-resolved in the same order as ``bin/hydra``: ``HYDRA_ROOT``, then the
-``../../..`` anchor (``--plugin-dir`` on a checkout), then ``AIAPP_BASE/Hydra``.
+so the gateway code is not beside this file there. ``HYDRA_ROOT``, when set, is
+the only checkout considered: if it holds no gateway the launcher fails rather
+than run some other checkout's code. When it is unset or empty, the checkout is
+the ``../../..`` anchor (``--plugin-dir`` on a checkout), then
+``AIAPP_BASE/Hydra``.
 
 Nothing here reads or sets a credential. Backend specs and the operator key
 stay in ``~/.hydra``.
@@ -21,11 +23,18 @@ from pathlib import Path
 _GATEWAY = Path("mcp_servers") / "hydra_gateway" / "server.py"
 
 
+class InvalidHydraRoot(Exception):
+    """``HYDRA_ROOT`` is set to a path that holds no gateway."""
+
+
 def resolve_root(env: Mapping[str, str], script: Path) -> Path | None:
     """The Hydra checkout holding the gateway, or ``None``."""
+    explicit = env.get("HYDRA_ROOT")
+    if explicit:
+        if not (Path(explicit) / _GATEWAY).is_file():
+            raise InvalidHydraRoot(explicit)
+        return Path(explicit).resolve()
     candidates: list[Path] = []
-    if env.get("HYDRA_ROOT"):
-        candidates.append(Path(env["HYDRA_ROOT"]))
     parents = script.resolve().parents
     if len(parents) > 3:
         candidates.append(parents[3])
@@ -38,11 +47,22 @@ def resolve_root(env: Mapping[str, str], script: Path) -> Path | None:
 
 
 def main() -> int:
-    root = resolve_root(os.environ, Path(__file__))
+    try:
+        root = resolve_root(os.environ, Path(__file__))
+    except InvalidHydraRoot as exc:
+        print(
+            f"hydra-gateway: HYDRA_ROOT points at a path with no gateway: {exc} "
+            f"(expected {_GATEWAY.as_posix()} under it). Fix or unset HYDRA_ROOT, "
+            "then restart Claude Code.",
+            file=sys.stderr,
+        )
+        return 2
     if root is None:
         print(
-            "hydra-gateway: cannot locate the Hydra checkout; set HYDRA_ROOT "
-            "(or AIAPP_BASE) before starting Claude Code",
+            "hydra-gateway: cannot locate the Hydra checkout: HYDRA_ROOT is not "
+            "set, and neither the plugin folder's checkout nor AIAPP_BASE/Hydra "
+            "holds the gateway. Set HYDRA_ROOT (or AIAPP_BASE) before starting "
+            "Claude Code.",
             file=sys.stderr,
         )
         return 127
