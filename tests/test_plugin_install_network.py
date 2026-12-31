@@ -21,6 +21,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from test_plugin_packaging import NOT_INSTALLABLE, PACKS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -71,10 +72,9 @@ def test_one_install_command_brings_the_packs_and_doctor_passes(sandbox) -> None
 
     listed = {p["id"]: p for p in json.loads(run(claude, "plugin", "list", "--json"))
               if p["id"].endswith("@hydra-local")}
-    manifest = json.loads(
-        (ROOT / "plugins" / "hydra" / ".claude-plugin" / "plugin.json")
-        .read_text(encoding="utf-8"))
-    expected = {f"{n}@hydra-local" for n in ["hydra", *manifest["dependencies"]]}
+    # The fixed list, not the manifest's: a dropped dependency must fail here.
+    packs = set(PACKS) - NOT_INSTALLABLE
+    expected = {f"{n}@hydra-local" for n in {"hydra", *packs}}
     assert set(listed) == expected
     for plugin_id, record in listed.items():
         assert record["enabled"] and not record.get("errors"), (plugin_id, record)
